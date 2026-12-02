@@ -23,6 +23,9 @@ export const runCommand: Run = (file, args, cwd, input) => new Promise((resolve,
   child.stdin?.end(input);
 });
 type Worktree = { path: string; branch?: string; head: string };
+class OrchestratorBusy extends Error {
+  constructor(noticeID: string) { super(`orchestrator busy ${noticeID}`); }
+}
 type IssuePlan = { f: Facts; d: Decision; issue: any; tree?: Worktree; context?: unknown };
 type TrainTick = {
   dryRun: boolean; now: number; refs: TrainRefs; issues: any[]; localTrees: Worktree[];
@@ -50,8 +53,21 @@ export class Runner {
   }
   v2(id: string, directory = this.cwd, active = false) { return new V2Backend(id, directory, this.api.bind(this), active); }
   claude(id: string, directory: string) { return new ClaudeBackend(id, directory, this.run, this.readTranscript, this.env.HOME); }
-  cursor(id: string, directory: string) { return new CursorBackend(id, directory, this.run, this.readTranscript, this.env.HOME, this.listChats); }
+  cursor(id: string, directory: string) { return new CursorBackend(id, directory, this.run, this.readTranscript, this.env.HOME, this.listChats, this.env.ORCH_ORCHESTRATOR_SESSION); }
   backend(id: string) { return this.workers.get(id) ?? this.v2(id); }
+  orchestratorModel(): WorkerModel | undefined {
+    const value = this.env.ORCH_ORCHESTRATOR_MODEL;
+    if (value === undefined) return;
+    const match = /^cursor\/([^\s/#]+)$/.exec(value);
+    if (!match) throw new Error('ORCH_ORCHESTRATOR_MODEL must be cursor/<model> or unset.');
+    return { providerID: 'cursor', id: match[1] };
+  }
+  configureOrchestrator(directory: string) {
+    if (!this.orchestratorModel()) return;
+    const id = this.env.ORCH_ORCHESTRATOR_SESSION;
+    if (!id) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
+    this.workers.set(id, this.cursor(id, directory));
+  }
   async discover(number: number, directory: string, active: Record<string, any> = {}) {
     const local = await this.sessions(directory);
     const pattern = new RegExp(`^ses_orch_${number}(?:_([2-9]|[1-9][0-9]+))?$`);
@@ -177,15 +193,18 @@ export class Runner {
     return { pr: p, comments, checks, statuses };
   }
   async tick(dryRun: boolean, now = Date.now()) {
+    this.orchestratorModel();
     this.calls = 0;
     const failedIssues = new Set<number>();
     const failIssue = (number: number, error: unknown) => {
+      if (error instanceof OrchestratorBusy) { this.print(`#${number} deferred: ${error.message}`); return; }
       failedIssues.add(number);
       this.print(`#${number} error: ${error instanceof Error ? error.message : String(error)}`);
     };
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     const operator = trees.find(t => t.branch === 'main');
     if (!operator) throw new Error('No operator checkout on main; restore it before ticking.');
+    this.configureOrchestrator(operator.path);
     const localTrees = trees.filter(t => /^orch\/\d+$/.test(t.branch ?? ''));
     const scheduled = Math.floor(now / 60_000) % 5 === 0;
     if (scheduled) {
@@ -297,8 +316,20 @@ export class Runner {
   async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void) {
     const sessionID = this.env.ORCH_ORCHESTRATOR_SESSION;
     if (!sessionID) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
-    const messages = await this.api('session.message.list', { sessionID, type: 'idle', order: 'desc', limit: '100' });
     const end = Math.floor(now / 60_000) * 60_000;
+    const backend = this.backend(sessionID);
+    if (backend instanceof CursorBackend) {
+      const journal = await this.run('journalctl', ['--user', '-u', await backend.unit(), '--since', `@${(end - 5 * 60_000) / 1000}`, '--until', `@${end / 1000}`, '-o', 'json']);
+      for (const line of journal.split('\n').filter(Boolean)) {
+        const entry = JSON.parse(line);
+        const time = Number(entry.__REALTIME_TIMESTAMP) / 1000;
+        if (!entry.MESSAGE?.includes('Failed with result') || !Number.isFinite(time) || time < end - 5 * 60_000 || time >= end) continue;
+        try { await this.wakeArchitect(`orch-notify #0 orchestrator-failed ${entry.__REALTIME_TIMESTAMP} ${entry.MESSAGE.slice(0, 200)}`, dryRun); }
+        catch (error) { fail(error); }
+      }
+      return;
+    }
+    const messages = await this.api('session.message.list', { sessionID, type: 'idle', order: 'desc', limit: '100' });
     for (const message of messages.data) {
       if (message.type !== 'idle' || message.outcome !== 'failed' || message.time.created < end - 5 * 60_000 || message.time.created >= end) continue;
       const error = message.error == null ? '' : ` ${String(typeof message.error === 'string' ? message.error : message.error.message ?? JSON.stringify(message.error)).slice(0, 200)}`;
@@ -542,7 +573,14 @@ export class Runner {
 
   async prompt(sessionID: string | undefined, id: string, text: string, skills?: { id: string }[]) {
     if (!sessionID) throw new Error('Missing destination session; set ORCH_ORCHESTRATOR_SESSION or relaunch the worker with start.');
-    if (!skills) return this.backend(sessionID).prompt(id, text);
+    if (!skills) {
+      const backend = this.backend(sessionID);
+      if (sessionID === this.env.ORCH_ORCHESTRATOR_SESSION && backend instanceof CursorBackend) {
+        if (await backend.hasMessage(id)) return;
+        if (await backend.active()) throw new OrchestratorBusy(id);
+      }
+      return backend.prompt(id, text);
+    }
     if (!await this.hasMessage(sessionID, id)) await this.api('session.prompt', { sessionID }, { id, text, delivery: 'queue', ...(skills ? { skills } : {}) });
   }
   async execute(f: Facts, d: Decision, issue: any, tree: Worktree | undefined, operator: string, context?: unknown) {
@@ -583,7 +621,7 @@ export class Runner {
     if (!command || command === 'orca' || command.endsWith('/usr/bin/orca')) throw new Error('Set ORCA_CLI_COMMAND to the exact Orca CLI executable (never bare orca).');
     return command;
   }
-  async terminal(directory: string, id: string) {
+  async terminal(directory: string, id: string, title?: string) {
     const response = JSON.parse(await this.run(this.orca(), ['worktree', 'show', '--worktree', `path:${directory}`, '--json'], this.cwd));
     if (!response.ok || !response.result?.worktree?.id) throw new Error('Orca could not resolve the exact worktree identity.');
     const identity = response.result.worktree.identity?.key;
@@ -591,7 +629,7 @@ export class Runner {
     const backend = this.backend(id);
     const command = backend instanceof CursorBackend ? `journalctl --user -f -u ${await backend.unit()}`
       : backend instanceof ClaudeBackend ? `journalctl --user -f -u ${backend.unit}` : `opencode2 --session ${id}`;
-    const result = JSON.parse(await this.run(this.orca(), ['terminal', 'create', '--worktree', `identity:${identity}`, '--command', command, '--json'], this.cwd));
+    const result = JSON.parse(await this.run(this.orca(), ['terminal', 'create', '--worktree', `identity:${identity}`, '--command', command, ...(title ? ['--title', title] : []), '--json'], this.cwd));
     if (!result.ok) throw new Error(`Orca terminal creation failed: ${JSON.stringify(result.error)}`);
   }
   async review(f: Facts, a: Extract<Action, { kind: 'review' }>, issue: any, tree: Worktree, context?: unknown) {
@@ -637,6 +675,23 @@ export class Runner {
     const [id] = await this.discover(number, tree.path);
     if (!id) throw new Error(`No worker for Issue #${number}; use start.`);
     await this.prompt(id, messageID(number, 'say', now), text);
+  }
+  async orchestratorStart() {
+    const model = this.orchestratorModel();
+    if (!model) throw new Error('orchestrator-start requires ORCH_ORCHESTRATOR_MODEL=cursor/<model>.');
+    const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
+    const operator = trees.find(t => t.branch === 'main');
+    if (!operator) throw new Error('No operator checkout on main; restore it before starting.');
+    this.configureOrchestrator(operator.path);
+    const id = this.env.ORCH_ORCHESTRATOR_SESSION!;
+    const backend = this.backend(id) as CursorBackend;
+    if (await backend.chat()) throw new Error(`Orchestrator chat already exists for ${id}.`);
+    await this.run(this.orca(), ['--version'], this.cwd);
+    await this.run('cursor-agent', ['--version'], this.cwd);
+    await this.run('systemd-run', ['--version'], this.cwd);
+    await backend.create(model);
+    await this.prompt(id, 'msg_orch_orchestrator_start', 'You are the orch orchestrator; read prompts/orchestrator.md and AGENTS.md and follow them. Take no action until a runner notice arrives.');
+    await this.terminal(operator.path, id, 'orch orchestrator');
   }
   async start(number: number, model: WorkerModel = defaultWorkerModel) {
     await this.run(this.orca(), ['--version'], this.cwd);

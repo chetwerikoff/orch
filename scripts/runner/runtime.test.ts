@@ -8,6 +8,8 @@ import { decide, trainCandidate } from './decide.ts';
 import { trainBranchName } from './train.ts';
 import { facts } from './decide.test.ts';
 import { parseStartArgs } from './start.ts';
+import { CursorBackend } from './cursor.ts';
+import type { Transcript } from './backends.ts';
 
 const issueBody = '## Goal\nTest\n```complexity-tier\ntier: T2\nbecause: test\n```';
 const sha = 'a'.repeat(40);
@@ -1040,6 +1042,209 @@ test('train: stale trains are deleted when main moved, a member head changed, or
   await notCandidate.runner.tick(false, epoch);
   assert.ok(!notCandidate.remoteRefs.has(`refs/heads/${t3.name}`));
 });
+function cursorOrchestrator(f: ReturnType<typeof fixture>, exists = true) {
+  const name = 'ses_orch_orchestrator_test';
+  const chatID = '11111111-1111-4111-8111-111111111111';
+  const unit = `orch-cursor-${chatID}`;
+  f.runner.env.ORCH_ORCHESTRATOR_SESSION = name;
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'cursor/grok-4.7-medium';
+  const transcripts = new Map<string, Transcript>();
+  const user = (text: string) => ({ role: 'user', message: { content: text } });
+  const project = f.runner.cursor(name, main).project;
+  const path = `${project}/${chatID}/${chatID}.jsonl`;
+  if (exists) transcripts.set(path, { entries: [user(`orch-msg: start\norch-worker: ${name}\norch-worker-model: cursor/grok-4.7-medium\nwait`)], mtime: epoch, birthtime: epoch });
+  const state = { active: false, journal: [] as any[], promptError: undefined as Error | undefined };
+  const run = f.runner.run;
+  f.runner.readTranscript = async path => transcripts.get(path);
+  f.runner.listChats = async directory => directory === project && transcripts.size ? [chatID] : [];
+  f.runner.run = async (file, args, cwd, input) => {
+    if (['systemctl', 'systemd-run', 'cursor-agent', 'journalctl'].includes(file)) {
+      f.calls.push({ file, args, cwd, input });
+      if (args[0] === '--version') return 'test';
+      if (file === 'cursor-agent') return chatID;
+      if (file === 'systemctl') {
+        if (args.at(-1)!.startsWith('orch-claude-')) return 'inactive';
+        assert.deepEqual(args, ['--user', 'is-active', unit]);
+        return state.active ? 'active' : 'inactive';
+      }
+      if (file === 'journalctl') return state.journal.map(e => JSON.stringify(e)).join('\n');
+      if (state.promptError) throw state.promptError;
+      assert.equal(args[args.indexOf('--unit') + 1], unit);
+      const transcript = transcripts.get(path) ?? { entries: [], mtime: epoch, birthtime: epoch };
+      transcript.entries.push(user(args.at(-1)!));
+      transcripts.set(path, transcript);
+      state.active = true;
+      return '';
+    }
+    return run(file, args, cwd, input);
+  };
+  const deliveries = () => f.calls.filter(c => c.file === 'systemd-run' && c.args.includes('--unit'));
+  return { name, chatID, unit, state, transcripts, deliveries };
+}
+
+test('Cursor orchestrator selection routes history and prompts; V2 remains default; invalid configuration fails', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f);
+  f.runner.configureOrchestrator(main);
+  assert.ok(f.runner.backend(c.name) instanceof CursorBackend);
+  assert.equal(await f.runner.hasMessage(c.name, 'start'), true);
+  await f.runner.prompt(c.name, 'next', 'notice');
+  assert.equal(await f.runner.hasMessage(c.name, 'next'), true);
+  assert.equal(c.deliveries().length, 1);
+  assert.ok(!f.calls.some(c => c.file === 'opencode2'));
+  // The saved model, not the new selector, owns subsequent turns.
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'cursor/other';
+  c.state.active = false;
+  f.runner.configureOrchestrator(main);
+  await f.runner.prompt(c.name, 'later', 'notice');
+  const args = c.deliveries().at(-1)!.args;
+  assert.equal(args[args.indexOf('--model') + 1], 'grok-4.7-medium');
+  const v = fixture(0);
+  v.runner.configureOrchestrator(main);
+  await v.runner.prompt('ses_orchestrator', 'v2', 'notice');
+  assert.equal(await v.runner.hasMessage('ses_orchestrator', 'v2'), true);
+  for (const value of ['', 'openai/grok', 'cursor/', 'cursor/grok#medium']) {
+    const bad = fixture(0); bad.runner.env.ORCH_ORCHESTRATOR_MODEL = value;
+    await assert.rejects(bad.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
+    await assert.rejects(bad.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);
+    assert.equal(bad.calls.length, 0);
+  }
+  await assert.rejects(v.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);
+});
+
+test('Cursor orchestrator identity is exact, ambiguous chats refuse, and discovery never makes it a worker', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f);
+  f.runner.configureOrchestrator(main);
+  const backend = f.runner.backend(c.name) as CursorBackend;
+  assert.equal((await backend.chat())?.id, c.chatID);
+  assert.deepEqual(await f.runner.discover(1, main), []);
+  backend.orchestratorName = `${c.name}_other`;
+  assert.equal(await backend.chat(), undefined);
+  backend.orchestratorName = c.name;
+  backend.list = async () => [c.chatID, 'duplicate'];
+  backend.read = async () => [...c.transcripts.values()][0];
+  await assert.rejects(backend.chat(), /Ambiguous Cursor worker/);
+});
+
+test('orchestrator-start creates in operator checkout, sends wait instructions and titled journal terminal; repeat refuses', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f, false);
+  f.runner.cwd = '/repo/pr-checkout';
+  await f.runner.orchestratorStart();
+  assert.equal(c.deliveries().length, 1);
+  const delivery = c.deliveries()[0];
+  assert.equal(delivery.cwd, main);
+  assert.match(delivery.args.at(-1)!, new RegExp(`orch-worker: ${c.name}\\norch-worker-model: cursor/grok-4.7-medium`));
+  assert.match(delivery.args.at(-1)!, /read prompts\/orchestrator.md and AGENTS.md/);
+  assert.match(delivery.args.at(-1)!, /Take no action until a runner notice arrives/);
+  const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[1] === 'create')!;
+  assert.ok(terminal.args.includes(`journalctl --user -f -u ${c.unit}`));
+  assert.equal(terminal.args[terminal.args.indexOf('--title') + 1], 'orch orchestrator');
+  await assert.rejects(f.runner.orchestratorStart(), /already exists/);
+  assert.equal(f.calls.filter(c => c.file === 'cursor-agent' && c.args[0] === 'create-chat').length, 1);
+});
+
+test('busy Cursor orchestrator defers queue notice with successful tick and retries later; other prompt errors fail', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f);
+  f.issues.set(9, { number: 9, state: 'open', body: issueBody, labels: [{ name: 'orch:ready' }] });
+  c.state.active = true;
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(c.deliveries().length, 0);
+  assert.match(f.output.join('\n'), /#0 deferred: orchestrator busy msg_orch_0_queue_/);
+  c.state.active = false;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(c.deliveries().length, 1);
+  c.state.active = false;
+  assert.equal(await f.runner.tick(false, epoch + 10 * 60_000), true);
+  assert.equal(c.deliveries().length, 1);
+  const bad = fixture(0), b = cursorOrchestrator(bad);
+  bad.issues.set(9, f.issues.get(9));
+  b.state.promptError = new Error('delivery broken');
+  assert.equal(await bad.runner.tick(false, epoch), false);
+  assert.match(bad.output.join('\n'), /#0 error: delivery broken/);
+});
+
+test('two due notices send separately across idle ticks without making the busy tick fail', async () => {
+  const f = fixture(2), c = cursorOrchestrator(f);
+  delete f.live.ses_orch_1; delete f.live.ses_orch_2;
+  for (const n of [1, 2]) {
+    f.prs.delete(n);
+    f.sessions.find(s => s.id === `ses_orch_${n}`).time.idle = epoch - 1;
+  }
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(c.deliveries().length, 1);
+  assert.match(f.output.join('\n'), /#2 deferred: orchestrator busy msg_orch_2_stopped_/);
+  c.state.active = false;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(c.deliveries().length, 2);
+  assert.match(c.deliveries()[0].args.at(-1)!, /orch-notify #1 stopped/);
+  assert.match(c.deliveries()[1].args.at(-1)!, /orch-notify #2 stopped/);
+  for (const delivery of c.deliveries()) assert.equal(delivery.args.at(-1)!.match(/orch-msg:/g)?.length, 1);
+});
+
+test('busy escalation preserves active label until its notice is delivered on an idle tick', async () => {
+  const f = fixture(), c = cursorOrchestrator(f);
+  const pr = f.prs.get(1)!;
+  f.comments.set(pr.number, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: BLOCKED\nscenarios:\n- blocked`)]);
+  c.state.active = true;
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(c.deliveries().length, 0);
+  c.state.active = false;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(c.deliveries().length, 1);
+  assert.match(c.deliveries()[0].args.at(-1)!, /orch-notify #1 escalated/);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+});
+
+test('busy train-adoption notice preserves branch until idle delivery, then deletes last', async () => {
+  const f = fixture(2), c = cursorOrchestrator(f);
+  readyPR(f, 1); readyPR(f, 2);
+  const train = makeTrain(f, [1, 2]);
+  f.remoteRefs.set('refs/heads/main', train.tip);
+  for (const n of [1, 2]) { f.prs.get(n)!.merged_at = '2026-12-02T00:00:00Z'; f.prs.get(n)!.state = 'closed'; }
+  const sessionID = `ses_orch_train_${train.tip.slice(0, 7)}`;
+  f.sessions.push({ id: sessionID, location: { directory: main }, time: { created: epoch } });
+  f.messages.set(sessionID, new Set([`msg_orch_0_train_${train.tip.slice(0, 7)}`]));
+  c.state.active = true;
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.ok(f.remoteRefs.has(`refs/heads/${train.name}`));
+  assert.equal(c.deliveries().length, 0);
+  c.state.active = false;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(c.deliveries().length, 1);
+  assert.match(c.deliveries()[0].args.at(-1)!, /orch-notify #0 train-adoption/);
+  assert.ok(!f.remoteRefs.has(`refs/heads/${train.name}`));
+  assert.ok(f.calls.indexOf(c.deliveries()[0]) < f.calls.findIndex(c => c.file === 'git' && c.args.includes('--delete')));
+});
+
+test('collected Cursor failure wakes architect once from journal timestamp window, not unit result', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f);
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect';
+  c.state.journal.push(
+    { __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), MESSAGE: "orch-cursor: Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), MESSAGE: "Failed with result 'signal'." },
+    { __REALTIME_TIMESTAMP: String(epoch * 1000), MESSAGE: "Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 10_000) * 1000), MESSAGE: 'Finished successfully.' });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[1] === 'send').length, 1);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  const sends = f.calls.filter(c => c.file === '/orca-cli' && c.args[1] === 'send');
+  assert.equal(sends.length, 2); // the upper-boundary failure belongs only to the next tick
+  assert.ok(sends[0].args.includes(`orch-notify #0 orchestrator-failed ${(epoch - 60_000) * 1000} orch-cursor: Failed with result 'exit-code'.`));
+  assert.ok(sends[1].args.includes(`orch-notify #0 orchestrator-failed ${epoch * 1000} Failed with result 'exit-code'.`));
+  assert.deepEqual(f.calls.find(c => c.file === 'journalctl')!.args, ['--user', '-u', c.unit, '--since', '@1500', '--until', '@1800', '-o', 'json']);
+  assert.ok(!f.calls.some(c => c.file === 'systemctl' || (c.file === 'opencode2' && c.args[1] === 'session.message.list')));
+});
+
+test('missing Cursor orchestrator transcript fails notices instead of silently using V2', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f, false);
+  f.runner.configureOrchestrator(main);
+  await assert.rejects(f.runner.prompt(c.name, 'notice', 'notice'), /No Cursor transcript/);
+  assert.equal(c.deliveries().length, 0);
+  assert.ok(!f.calls.some(c => c.file === 'opencode2'));
+});
+
 test('train: landed is not stale after main moved past the base; cleanup closes, adopts, deletes last', async () => {
   const f = fixture(2);
   readyPR(f, 1); readyPR(f, 2);
