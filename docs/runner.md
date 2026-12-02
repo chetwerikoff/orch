@@ -50,6 +50,8 @@ node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]
 node scripts/runner/cli.ts say 12 "Continue with the Issue's specified option."
 node scripts/runner/cli.ts tick --dry-run
 node scripts/runner/cli.ts orchestrator-start
+node scripts/runner/cli.ts say orchestrator "Read the current queue and report its status."
+node scripts/runner/cli.ts orchestrator-chat
 node --test scripts/runner
 ```
 
@@ -73,12 +75,30 @@ change.
 `ORCH_ORCHESTRATOR_SESSION`. It refuses an existing chat, otherwise creates it in
 the operator checkout on `main`, prompts it to read the orchestrator instructions
 and wait for runner notices, and opens an Orca terminal titled `orch orchestrator`
-following `journalctl --user -f -u orch-cursor-<chat id>`. Its identity is not a
+running `node scripts/runner/cli.ts orchestrator-chat`. Its identity is not a
 worker (`ses_orch_<N>[_k]`). After merge and adoption, the operator sets
 `ORCH_ORCHESTRATOR_MODEL=cursor/grok-4.7-medium` and the new session name in the
 runner unit, then runs this command. Until the chat exists, notices fail with
 `No Cursor transcript` and retry; unsetting the model returns to V2. No history
 is migrated.
+
+`say orchestrator "<text>"` sends to `ORCH_ORCHESTRATOR_SESSION` through the
+configured backend (V2 queues the message when the model is unset). For Cursor,
+it waits for the same transient unit used by the runner to stop, polling every
+2 seconds for up to 10 minutes; a timeout exits 1 without sending.
+
+`orchestrator-chat` follows `journalctl --user -f -o cat -u orch-cursor-<chat id>`
+on stdout and sends each non-empty stdin line with `say orchestrator`. Each send
+prints `sent` or an error on stderr and input continues. Ctrl-D ends input and
+closes the journal follower after queued lines; Ctrl-C stops it and any pending
+send immediately. It does not start an interactive Cursor agent.
+
+To reopen a closed pane, use the runner unit's environment (including its PATH,
+`ORCH_ORCHESTRATOR_SESSION`, and `ORCH_ORCHESTRATOR_MODEL`) and run:
+
+```sh
+orca terminal create --worktree path:<operator checkout> --title "orch orchestrator" --command "node scripts/runner/cli.ts orchestrator-chat"
+```
 
 ### Claude Code workers
 

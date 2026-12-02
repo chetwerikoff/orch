@@ -1173,7 +1173,7 @@ test('Cursor orchestrator identity is exact, ambiguous chats refuse, and discove
   await assert.rejects(backend.chat(), /Ambiguous Cursor worker/);
 });
 
-test('orchestrator-start creates in operator checkout, sends wait instructions and titled journal terminal; repeat refuses', async () => {
+test('orchestrator-start creates in operator checkout, sends wait instructions and titled chat terminal; repeat refuses', async () => {
   const f = fixture(0), c = cursorOrchestrator(f, false);
   f.runner.cwd = '/repo/pr-checkout';
   await f.runner.orchestratorStart();
@@ -1184,7 +1184,7 @@ test('orchestrator-start creates in operator checkout, sends wait instructions a
   assert.match(delivery.args.at(-1)!, /read prompts\/orchestrator.md and AGENTS.md/);
   assert.match(delivery.args.at(-1)!, /Take no action until a runner notice arrives/);
   const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[1] === 'create')!;
-  assert.ok(terminal.args.includes(`journalctl --user -f -u ${c.unit}`));
+  assert.ok(terminal.args.includes('node scripts/runner/cli.ts orchestrator-chat'));
   assert.equal(terminal.args[terminal.args.indexOf('--title') + 1], 'orch orchestrator');
   await assert.rejects(f.runner.orchestratorStart(), /already exists/);
   assert.equal(f.calls.filter(c => c.file === 'cursor-agent' && c.args[0] === 'create-chat').length, 1);
