@@ -34,9 +34,11 @@ Out: <what must not change, if not obvious>
   prompt, or skill text only, the fence holds `not-applicable: true` and a
   one-line `reason: <text>` instead. Put entrypoint and environment inside the
   `action` text, not as separate lines.
-- Smoke for runner changes runs `node scripts/runner/cli.ts tick` from the PR
-  checkout with the runner unit's environment and `orch-runner.timer` stopped
-  ([runner](runner.md#commands)); `orch-runner.service` runs `main`, not the PR.
+- Smoke for runner changes runs `node scripts/runner/cli.ts tick --dry-run` from
+  the PR checkout with the runner unit's environment ([runner](runner.md#commands)).
+  A dry run writes nothing, so the live timer keeps running. Behaviour a dry run
+  cannot reach is covered by fake-backed tests, not by throwaway Issues, stopped
+  timers, or landings on `main`.
 - A check that no stale term remains is an acceptance criterion with the exact
   `rg` command and the expected empty result, not a smoke line.
 - Tier rules: [tiering](tiering.md).

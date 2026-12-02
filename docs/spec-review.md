@@ -13,9 +13,6 @@ text. Reviewers never apply their own findings, except the lens (below).
 | T3 | Opus review + GPT review + third-model review (parallel, independent) → editor → lens. |
 
 - Parallel reviewers do not see each other's output.
-- The third T3 model (GLM, Grok, or similar) is on probation. Drop it if, over
-  the first several T3 tasks, almost none of its findings are accepted that no
-  other reviewer also found.
 - There is no separate Opus reviewer in T2: the lens is the Opus pass.
 
 ## Author

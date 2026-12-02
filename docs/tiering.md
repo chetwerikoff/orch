@@ -33,9 +33,3 @@ tier: T2
 because: <the named fact that answered yes; empty for T1>
 ```
 ````
-
-## Calibration
-
-The architect looks at the tier distribution once a week. Expect roughly 10% T3.
-A clearly higher share means the rubric is being misapplied; fix the rubric or
-the classifier prompt, not the tasks. Nothing is blocked by this check.

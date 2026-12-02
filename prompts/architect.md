@@ -12,7 +12,7 @@ T3 specs) in the orch primary checkout. [AGENTS.md](../AGENTS.md) owns the rules
    When the last stage has applied its edits and no operator question is open,
    add the label `orch:ready`; that is the orchestrator's admission signal.
 2. **Defect classes, not single bugs.** Read `~/.local/state/orch/defect-log.md`
-   (orchestrator and worker friction lines). Once a week, or when one class
+   (orchestrator, worker, and runner-failure lines) when woken. When one class
    repeats three times, group the lines into classes and turn each real class into
    one Issue: a fix to the owning doc, prompt, or script. One clause per fix; edit
    the existing clause in place.
@@ -22,10 +22,7 @@ T3 specs) in the orch primary checkout. [AGENTS.md](../AGENTS.md) owns the rules
    its owner started on it. Ask the operator only for what the system lacks
    (credentials, physical access, a reserved operation). Live operations (worker
    steps, relaunches, admission order) are the orchestrator's.
-4. **Review tick.** Every 20-55 minutes: open `orch:escalated` Issues, open PRs and
-   their CI, the orchestrator's last reply, the defect log. Answer escalations;
-   unstick through the orchestrator, never in a worker session.
-5. **Own mistakes.** An instruction of yours that was wrong: send the correction
+4. **Own mistakes.** An instruction of yours that was wrong: send the correction
    to the same recipients at once and say what changes.
 
 ## Never
