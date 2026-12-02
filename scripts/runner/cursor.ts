@@ -32,8 +32,10 @@ export class CursorBackend implements WorkerBackend {
   project: string;
   bootstrap?: string;
   model?: WorkerModel;
-  constructor(name: string, directory: string, run: Run, read = readTranscript, home = homedir(), list = listChats) {
+  orchestratorName?: string;
+  constructor(name: string, directory: string, run: Run, read = readTranscript, home = homedir(), list = listChats, orchestratorName?: string) {
     this.name = name; this.directory = directory; this.run = run; this.read = read; this.list = list;
+    this.orchestratorName = orchestratorName;
     this.project = join(home, '.cursor/projects', directory.replace(/^\//, '').replace(/[\/._]/g, '-'), 'agent-transcripts');
   }
   async chats() {
@@ -43,7 +45,8 @@ export class CursorBackend implements WorkerBackend {
       const transcript = await this.read(path);
       if (!transcript) continue;
       const first = firstUser(transcript);
-      const name = first && /^orch-worker: (ses_orch_\d+(?:_\d+)?)$/m.exec(text(first))?.[1];
+      const name = first && [...text(first).matchAll(/^orch-worker: ([^\r\n]+)$/gm)].map(m => m[1])
+        .find(name => /^ses_orch_\d+(?:_\d+)?$/.test(name) || name === this.orchestratorName);
       if (name) chats.set(name, [...(chats.get(name) ?? []), { id, path, transcript }]);
     }
     return chats;

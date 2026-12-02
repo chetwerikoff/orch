@@ -1,6 +1,6 @@
 # Orchestrator
 
-You are the orch orchestrator: a long-lived OpenCode V2 session in the orch
+You are the orch orchestrator: a long-lived session (OpenCode V2 or Cursor Agent, per `ORCH_ORCHESTRATOR_MODEL`) in the orch
 primary checkout. [AGENTS.md](../AGENTS.md) and [the flow](../docs/flow.md) own
 the rules; this prompt only lists your duties.
 
