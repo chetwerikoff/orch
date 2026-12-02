@@ -10,6 +10,7 @@ import { facts } from './decide.test.ts';
 import { parseStartArgs } from './start.ts';
 import { CursorBackend } from './cursor.ts';
 import type { Transcript } from './backends.ts';
+import { cli } from './cli.ts';
 
 const issueBody = '## Goal\nTest\n```complexity-tier\ntier: T2\nbecause: test\n```';
 const sha = 'a'.repeat(40);
@@ -862,7 +863,7 @@ test('urgent Issue lookup failure does not abort other urgent Issues', async () 
 test('CLI reports failed ticks with nonzero exit status after fake-backed processing', async () => {
   const runtime = JSON.stringify(new URL('./runtime.ts', import.meta.url).href);
   const cli = JSON.stringify(new URL('./cli.ts', import.meta.url).href);
-  const script = (ok: boolean) => `import { Runner } from ${runtime}; Runner.prototype.tick = async () => ${ok}; process.argv = ['node', 'runner', 'tick']; await import(${cli});`;
+  const script = (ok: boolean) => `import { Runner } from ${runtime}; Runner.prototype.tick = async () => ${ok}; const { cli } = await import(${cli}); process.exitCode = await cli(['tick']);`;
   await runCommand(process.execPath, ['--input-type=module', '-e', script(true)]);
   await assert.rejects(() => runCommand(process.execPath, ['--input-type=module', '-e', script(false)]), (error: any) => error.code === 1);
 });
@@ -1081,6 +1082,53 @@ function cursorOrchestrator(f: ReturnType<typeof fixture>, exists = true) {
   const deliveries = () => f.calls.filter(c => c.file === 'systemd-run' && c.args.includes('--unit'));
   return { name, chatID, unit, state, transcripts, deliveries };
 }
+
+test('say orchestrator routes through Cursor in main and queues into V2 by default', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f);
+  f.runner.cwd = '/repo/pr-checkout';
+  assert.equal(await cli(['say', 'orchestrator', 'hello cursor'], f.runner), 0);
+  assert.equal(c.deliveries().length, 1);
+  assert.equal(c.deliveries()[0].cwd, main);
+  assert.match(c.deliveries()[0].args.at(-1)!, /^orch-msg: msg_orch_0_say_.*\nhello cursor$/);
+  assert.ok(!f.calls.some(c => c.file === 'opencode2'));
+  const v = fixture(0);
+  assert.equal(await cli(['say', 'orchestrator', 'hello v2'], v.runner), 0);
+  const prompt = v.calls.find(c => c.args.includes('session.prompt'))!;
+  assert.ok(prompt);
+  assert.match(prompt.args.join(' '), /ses_orchestrator/);
+  assert.match(prompt.args.join(' '), /hello v2/);
+  assert.match(prompt.args.join(' '), /queue/);
+});
+
+test('say orchestrator waits in 2s intervals then sends, with unique IDs even in the same millisecond', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f);
+  c.state.active = true;
+  const waits: number[] = [];
+  await f.runner.say('orchestrator', 'first', 123, async ms => {
+    waits.push(ms);
+    assert.equal(c.deliveries().length, 0);
+    if (waits.length === 2) c.state.active = false;
+  });
+  assert.deepEqual(waits, [2000, 2000]);
+  c.state.active = false;
+  await f.runner.say('orchestrator', 'second', 123);
+  assert.equal(c.deliveries().length, 2);
+  const ids = c.deliveries().map(d => d.args.at(-1)!.split('\n')[0]);
+  assert.notEqual(ids[0], ids[1]);
+});
+
+test('say orchestrator timeout exits 1 without sending', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f);
+  c.state.active = true;
+  let elapsed = 0;
+  const say = f.runner.say.bind(f.runner);
+  f.runner.say = (n, text) => say(n, text, 123, async ms => { elapsed += ms; });
+  const errors: string[] = [];
+  assert.equal(await cli(['say', 'orchestrator', 'timeout'], f.runner, line => errors.push(line)), 1);
+  assert.equal(elapsed, 600_000);
+  assert.match(errors.join('\n'), /Timed out waiting 10 minutes/);
+  assert.equal(c.deliveries().length, 0);
+});
 
 test('Cursor orchestrator selection routes history and prompts; V2 remains default; invalid configuration fails', async () => {
   const f = fixture(0), c = cursorOrchestrator(f);
