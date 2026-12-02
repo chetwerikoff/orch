@@ -49,6 +49,7 @@ rules do not settle go to the architect (duty 4).
    you tried, and your proposed decision. The architect answers in an
    `orch-architect-decision` comment; on your next wake apply it and resume with
    `runner start <N>`.
+   A BLOCKED smoke report escalates once; resuming with `runner start <N>` reruns smoke.
 5. **Friction log.** Append one line per pipeline problem you meet (tool error,
    wrong rule, missing fact) to `~/.local/state/orch/defect-log.md`:
    `YYYY-MM-DD HH:MM | <where> | <what happened> | <suggested fix>`. Fix nothing

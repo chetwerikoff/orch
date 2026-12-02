@@ -2,14 +2,14 @@ export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' |
 export type Session = { id: string; active: boolean; created: number; idle?: number };
 export type Request = { id: string; session: string; text: string };
 export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string };
-export type Smoke = { head: string; result: 'PASS' | 'FAIL' | 'BLOCKED'; text: string };
+export type Smoke = { id?: number; head: string; result: 'PASS' | 'FAIL' | 'BLOCKED'; text: string };
 export type Facts = {
   number: number; now: number; tier: 'T1' | 'T2' | 'T3';
   worker?: Session; workerIDs?: string[]; merge?: Session; requests: Request[];
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
-  statuses: Record<string, string>; escalated?: boolean; smokeStarted?: boolean; smokeNotApplicable?: boolean;
+  statuses: Record<string, string>; escalated?: boolean; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
 };
 export type Action =
   | { kind: 'none' }
@@ -18,7 +18,7 @@ export type Action =
   | { kind: 'review'; round: number; reviewers: string[] }
   | { kind: 'merge' }
   | { kind: 'finish' }
-  | { kind: 'escalate'; reason: string };
+  | { kind: 'escalate'; reason: string; smokeReport?: number };
 export type Decision = { stage: Stage; action: Action };
 const period = 20 * 60_000;
 export const messageID = (n: number, kind: string, key: string | number) => `msg_orch_${n}_${kind}_${key}`;
@@ -81,7 +81,7 @@ export function decide(f: Facts): Decision {
     const incomplete = !complete || (last.some(r => r.head === p.head) && !current);
     const findings = last.some(r => r.result === 'FINDINGS');
     const pass = f.smokeNotApplicable || f.smokes.some(s => s.result === 'PASS');
-    const failure = f.smokes.filter(s => s.result !== 'PASS');
+    const failure = f.smokes.filter(s => s.result !== 'PASS' && !(s.result === 'BLOCKED' && s.id !== undefined && f.escalatedSmokeReports?.includes(s.id)));
     const latestFailure = failure.at(-1);
     // Once smoke has started, its fixes never open another review round.
     const smokeStarted = f.smokeStarted || f.smokes.length > 0;
@@ -93,7 +93,7 @@ export function decide(f: Facts): Decision {
     } else if (!smokeStarted && current && findings) {
       d = prompt('FIXING', `review_${round}`, `Apply round ${round} orch-review findings on PR #${p.number} (head ${p.head}); push fixes, or decline findings with a one-line PR comment.`);
     } else if (!pass && latestFailure?.result === 'BLOCKED') {
-      d = out('ESCALATED', { kind: 'escalate', reason: `Smoke blocked: ${latestFailure.text}` });
+      d = out('ESCALATED', { kind: 'escalate', reason: `Smoke blocked: ${latestFailure.text}`, ...(latestFailure.id === undefined ? {} : { smokeReport: latestFailure.id }) });
     } else if (!pass && latestFailure?.head === p.head) {
       d = failure.length >= 2
         ? out('ESCALATED', { kind: 'escalate', reason: 'Smoke failed twice; operator decision required.' })

@@ -1,15 +1,21 @@
 import type { Review, Smoke, Facts } from './decide.ts';
 
 export type Comment = { body: string; user?: { login: string }; author_association?: string; id?: number };
+export const authorizedComment = (c: Comment) => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association ?? '');
+export function escalatedSmokeReports(comments: Comment[]): number[] {
+  return comments.filter(authorizedComment).filter(c => /^orch-escalation\r?\n/.test(c.body))
+    .flatMap(c => [...c.body.matchAll(/^smoke-report: (\d+)\r?$/gm)].map(m => Number(m[1])));
+}
 export function parseComments(comments: Comment[]) {
   const reviews: Review[] = [], smokes: Smoke[] = [];
-  for (const { body, author_association } of comments) {
+  for (const comment of comments) {
+    const { body, id } = comment;
     // Only GitHub's repository-authorized roles may publish workflow records.
-    if (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(author_association ?? '')) continue;
+    if (!authorizedComment(comment)) continue;
     const review = /^orch-review\r?\nhead-sha: ([a-f0-9]+)\r?\nreviewer: (gpt|opus)\r?\nround: ([1-9]\d*)\r?\nresult: (FINDINGS|NO_FINDINGS)\r?\n([\s\S]+)$/.exec(body);
     if (review) reviews.push({ head: review[1], reviewer: review[2], round: Number(review[3]), result: review[4] as Review['result'], text: review[5] });
     const smoke = /^orch-smoke-report\r?\nhead-sha: ([a-f0-9]+)\r?\nresult: (PASS|FAIL|BLOCKED)\r?\nscenarios:\r?\n([\s\S]+)$/.exec(body);
-    if (smoke) smokes.push({ head: smoke[1], result: smoke[2] as Smoke['result'], text: smoke[3] });
+    if (smoke) smokes.push({ ...(id === undefined ? {} : { id }), head: smoke[1], result: smoke[2] as Smoke['result'], text: smoke[3] });
   }
   return { reviews, smokes };
 }

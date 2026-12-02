@@ -32,6 +32,7 @@ REVIEW    --worker cannot fix-->                ESCALATED (orchestrator, on asks
 SMOKE     --same-PR PASS exists-->              READY    (CI green on current head)
 SMOKE     --fail (1st)-->                       FIXING
 SMOKE     --fail (2nd)-->                       ESCALATED
+SMOKE     --BLOCKED (not previously escalated)--> ESCALATED
 FIXING    --new head pushed-->                  CI
 READY     --runner starts merge agent-->        MERGED
 READY     --behind / conflict-->                FIXING
@@ -65,7 +66,11 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 - **Reviewer outage** is retried on the next run and does not consume a round.
 - **Escalation** goes to the orchestrator and, from there, to the architect, who
   asks the operator only for what the system lacks. The
-  runner never tries to resolve an unusual case itself.
+  runner never tries to resolve an unusual case itself. A BLOCKED smoke report
+  escalates once, recorded by `smoke-report: <PR comment id>` in the Issue's
+  authorized `orch-escalation` comment; `runner start <N>` resumes and reruns
+  smoke. The runner wakes the architect for escalations older than one hour
+  and failed orchestrator turns; [runner.md](runner.md#architect-wakes) owns delivery.
 - **Worker supervision** is the orchestrator's judgment, not the runner's. The
   runner only notices facts and notifies the orchestrator: the worker owes work
   (WORKING, FIXING, SMOKE) but its session stopped without a question; it waits
