@@ -25,6 +25,8 @@ function fixture(count = 1) {
   const sessions: any[] = [{ id: 'ses_orchestrator', location: { directory: main }, time: { created: epoch } }];
   const prs = new Map<number, any>();
   const comments = new Map<number, any[]>();
+  const events = new Map<number, any[]>();
+  const idleMessages: any[] = [];
   const statuses = new Map<string, any[]>();
   const live: Record<string, any> = {};
   const forms = new Map<string, any[]>(), permissions = new Map<string, any[]>();
@@ -155,7 +157,7 @@ function fixture(count = 1) {
       if (op === 'session.get') return json({ data: sessions.find(s => s.id === params.sessionID) ?? fail('SessionNotFoundError') });
       if (op === 'session.message.get') return messages.get(params.sessionID)?.has(params.messageID) ? json({ data: { id: params.messageID } }) : fail('MessageNotFoundError');
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
-      if (op === 'session.message.list') return json({ data: [...(messages.get(params.sessionID) ?? [])].map(id => ({ id })), cursor: {} });
+      if (op === 'session.message.list') return json({ data: params.type === 'idle' ? idleMessages : [...(messages.get(params.sessionID) ?? [])].map(id => ({ id })), cursor: {} });
       if (op === 'session.form.list') return json({ data: forms.get(params.sessionID) ?? [] });
       if (op === 'session.permission.list') return json({ data: permissions.get(params.sessionID) ?? [] });
       if (op === 'session.prompt') {
@@ -190,6 +192,7 @@ function fixture(count = 1) {
         return json(issue);
       }
       if (path === 'pulls') return json([prs.get(Number(url.searchParams.get('head')!.split('/').at(-1)))].filter(Boolean));
+      if (path.endsWith('/events')) return json(events.get(Number(path.split('/')[1])) ?? []);
       if (/^pulls\/\d+$/.test(path)) return json([...prs.values()].find(p => p.number === Number(path.split('/')[1])));
       if (path.endsWith('/comments')) {
         const n = Number(path.split('/')[1]); const list = comments.get(n) ?? [];
@@ -211,7 +214,7 @@ function fixture(count = 1) {
     throw new Error(`Unhandled fake command ${file} ${args.join(' ')}`);
   };
   const runner = new Runner(main, { ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
-  return { runner, calls, output, messages, inboxes, issues, sessions, prs, comments, statuses, live, trees, forms, permissions,
+  return { runner, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, statuses, live, trees, forms, permissions,
     commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; } };
 }
 
@@ -292,7 +295,7 @@ test('Issue smoke plan drives READY without smoke prompting; executable plans st
 test('dry-run tick makes reads only and reports one stage per active Issue', async () => {
   const f = fixture(); await f.runner.tick(true, epoch);
   assert.match(f.output.join('\n'), /#1 REVIEW/);
-  assert.match(f.output.join('\n'), /GitHub REST calls: 7/);
+  assert.match(f.output.join('\n'), /GitHub REST calls: 8/);
   assert.ok(f.calls.every(c => c.file === 'git' || (c.file === 'gh' ? c.args.includes('GET') : !['session.prompt', 'session.create', 'run'].includes(c.args[1]))));
   f.calls.length = 0; await f.runner.tick(true, epoch + 60_000);
   assert.equal(f.calls.filter(c => c.file === 'gh').length, 0);
@@ -324,7 +327,7 @@ test('draft CI-done dedupes both inbox and consumed messages, then sends on a ne
   const inbox = f.inboxes.get('ses_orch_1')!;
   assert.equal(inbox.length, 1); assert.equal(inbox[0].id, `msg_orch_1_cidone_${sha}`);
   assert.equal(f.inboxes.get('ses_orchestrator'), undefined);
-  assert.equal(f.calls.filter(c => c.file === 'gh' && c.args.includes('GET')).length, 7); // Includes the scheduled free-slot ready list.
+  assert.equal(f.calls.filter(c => c.file === 'gh' && c.args.includes('GET')).length, 8); // Includes scheduled ready and escalated lists.
   await f.runner.tick(false, epoch); assert.equal(inbox.length, 1);
   f.messages.set('ses_orch_1', new Set([inbox[0].id])); f.inboxes.set('ses_orch_1', []);
   await f.runner.tick(false, epoch); assert.equal(f.inboxes.get('ses_orch_1')!.length, 0);
@@ -407,12 +410,11 @@ test('start parses default and explicit models, including optional variants', as
     assert.throws(() => parseStartArgs(args), /Usage:/);
   }
 });
-test('three-Issue 30-minute dry-run schedule stays within 100 GitHub calls', async () => {
+test('three-Issue 30-minute dry-run schedule adds six escalation scans to its 96 GitHub calls', async () => {
   const f = fixture(3);
   for (let minute = 0; minute < 30; minute++) await f.runner.tick(true, epoch + minute * 60_000);
   const total = f.output.filter(s => s.startsWith('GitHub REST calls:')).reduce((n, s) => n + Number(s.split(': ')[1]), 0);
-  assert.equal(total, 96);
-  assert.ok(total <= 100);
+  assert.equal(total, 102);
 });
 test('missing destination session and unexpected API failures do not become false dedupe misses', async () => {
   const f = fixture();
@@ -471,7 +473,7 @@ test('closed active Issue frees a queue slot on the same scheduled tick', async 
   assert.match(f.output.join('\n'), /orch-notify #0 queue 7_a1/);
 });
 function blockedSmoke(f: ReturnType<typeof fixture>) {
-  f.comments.set(101, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: BLOCKED\nscenarios:\n  - unavailable`)]);
+  f.comments.set(101, [{ ...trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: BLOCKED\nscenarios:\n  - unavailable`), id: 9001 }]);
 }
 test('escalated notice precedes comment and labels; later tick cannot duplicate it', async () => {
   const f = fixture(); blockedSmoke(f);
@@ -479,7 +481,7 @@ test('escalated notice precedes comment and labels; later tick cannot duplicate 
   const sent = f.calls.findIndex(c => c.file === 'opencode2' && c.args[1] === 'session.prompt');
   const comment = f.calls.findIndex(c => c.file === 'gh' && c.args.includes('POST') && c.args.some(a => a.startsWith('body=orch-escalation')));
   const label = f.calls.findIndex(c => c.file === 'gh' && c.args.includes('labels[]=orch:escalated'));
-  assert.ok(sent >= 0 && sent < comment && comment < label);
+  assert.ok(sent >= 0 && sent < label && label < comment);
   assert.match(f.inboxes.get('ses_orchestrator')![0].text, /orch-notify #1 escalated a+\nESCALATED: Smoke blocked:/);
   await f.runner.tick(false, epoch + 5 * 60_000);
   assert.equal(f.inboxes.get('ses_orchestrator')!.length, 1);
@@ -499,10 +501,136 @@ test('failed escalation notice preserves both labels; GitHub refresh retries, in
     return run(file, args, cwd, input);
   };
   assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), false);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(f.comments.get(1), undefined);
   assert.equal(f.inboxes.get('ses_orchestrator')!.length, 1);
   assert.equal(await f.runner.tick(false, epoch + 10 * 60_000), true);
   assert.equal(f.inboxes.get('ses_orchestrator')!.length, 1);
   assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:escalated' }]);
+  assert.match(f.output.at(-2)!, /ESCALATED/);
+});
+test('handled BLOCKED reruns the existing smoke prompt after resume; unauthorized markers do not count', async () => {
+  const f = fixture(); blockedSmoke(f);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.match(f.comments.get(1)![0].body, /^smoke-report: 9001$/m);
+  f.issues.get(1).labels = [{ name: 'orch:active' }];
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  const prompt = f.inboxes.get('ses_orch_1')!.at(-1);
+  assert.equal(prompt.id, `msg_orch_1_smoke_${sha}`);
+  assert.match(f.output.join('\n'), /#1 SMOKE/);
+  f.comments.get(1)![0].author_association = 'NONE';
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal(f.issues.get(1).labels[0].name, 'orch:escalated');
+});
+
+function staleIssue(f: ReturnType<typeof fixture>, number: number, minutes: number, now = epoch) {
+  f.issues.set(number, { number, state: 'open', labels: [{ name: 'orch:escalated' }] });
+  f.events.set(number, [{ id: number * 10, event: 'labeled', label: { name: 'orch:escalated' }, created_at: new Date(now - minutes * 60_000).toISOString() }]);
+}
+const architectSends = (f: ReturnType<typeof fixture>) => f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'terminal' && c.args[1] === 'send');
+test('stale escalation wakes after one hour, dedups by trusted event comment, and resets on relabel', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  staleIssue(f, 1, 59); staleIssue(f, 2, 61);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(architectSends(f).length, 1);
+  assert.deepEqual(architectSends(f)[0].args, ['terminal', 'send', '--terminal', 'terminal-exact', '--enter', '--json', '--text', 'orch-notify #2 escalated-stale 20 1.02h']);
+  assert.equal(f.comments.get(1), undefined);
+  assert.equal(f.comments.get(2)![0].body, 'orch-architect-wake 20');
+  // Same due event on the next scheduled tick is not delivered again.
+  f.issues.delete(1);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(architectSends(f).length, 1);
+  f.events.get(2)!.push({ ...f.events.get(2)![0], id: 21 });
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal(architectSends(f).length, 2);
+  f.comments.get(2)![1].author_association = 'NONE';
+  await f.runner.tick(false, epoch + 15 * 60_000);
+  assert.equal(architectSends(f).length, 3);
+  const firstV2 = f.calls.findIndex(c => c.file === 'opencode2');
+  assert.ok(f.calls.findIndex(c => c.file === '/orca-cli') < firstV2);
+});
+test('architect send failure posts no marker, fails tick, continues other wakes and retries', async () => {
+  for (const failure of ['unset', 'rejected', 'throws']) {
+    const f = fixture(0); staleIssue(f, 1, 61); staleIssue(f, 2, 61);
+    const run = f.runner.run;
+    if (failure !== 'unset') f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+    f.runner.run = async (file, args, cwd, input) => {
+      if (file === '/orca-cli' && args[1] === 'send' && args.at(-1)!.includes('#1 ')) {
+        if (failure === 'throws') throw new Error('terminal unavailable');
+        return '{"ok":false}';
+      }
+      return run(file, args, cwd, input);
+    };
+    assert.equal(await f.runner.tick(false, epoch), false);
+    assert.equal(f.comments.get(1), undefined);
+    assert.ok(f.calls.some(c => c.file === 'opencode2'));
+    if (failure !== 'unset') assert.equal(f.comments.get(2)![0].body, 'orch-architect-wake 20');
+    f.runner.run = run; f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+    assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+    assert.equal(f.comments.get(1)![0].body, 'orch-architect-wake 10');
+  }
+  const fresh = fixture(0); staleIssue(fresh, 1, 59);
+  assert.equal(await fresh.runner.tick(false, epoch), true);
+});
+test('failed orchestrator idles use one aligned window, report every failure and truncate optional errors', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  const idle = (id: string, time: number, outcome = 'failed', error?: unknown) => ({ id, type: 'idle', time: { created: time }, outcome, ...(error === undefined ? {} : { error }) });
+  f.idleMessages.push(idle('upper', epoch), idle('success', epoch - 1, 'completed'), idle('second', epoch - 1), idle('first', epoch - 5 * 60_000, 'failed', 'x'.repeat(300)), idle('old', epoch - 5 * 60_000 - 1));
+  assert.equal(await f.runner.tick(false, epoch + 40_000), true);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #0 orchestrator-failed second', `orch-notify #0 orchestrator-failed first ${'x'.repeat(200)}`]);
+  const read = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.message.list')!;
+  for (const param of ['type=idle', 'order=desc', 'limit=100']) assert.ok(read.args.includes(param));
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)!.split(' ')[3]), ['second', 'first', 'upper']);
+  assert.equal(f.calls.filter(c => c.file === 'gh' && c.args.includes('POST')).length, 0);
+});
+test('non-scheduled idle tick makes zero V2 calls', async () => {
+  const f = fixture(0);
+  assert.equal(await f.runner.tick(false, epoch + 60_000), true);
+  assert.equal(f.calls.filter(c => c.file === 'opencode2').length, 0);
+});
+test('one failed idle is sent exactly once across consecutive scheduled ticks', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.idleMessages.push({ id: 'failed', type: 'idle', outcome: 'failed', time: { created: epoch - 1 }, error: { message: 'quota 429' } });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #0 orchestrator-failed failed quota 429']);
+});
+test('failed orchestrator sends fail the tick without hiding later failed idles', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.idleMessages.push(...['first', 'second'].map(id => ({ id, type: 'idle', outcome: 'failed', time: { created: epoch - 1 } })));
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === '/orca-cli' && args.at(-1)!.endsWith(' first')) throw new Error('terminal unavailable');
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  assert.equal(architectSends(f).at(-1)!.args.at(-1), 'orch-notify #0 orchestrator-failed second');
+  assert.match(f.output.join('\n'), /#0 error: terminal unavailable/);
+});
+test('stale escalation wakes before a V2 outage, and a fresh relabel restarts the clock', async () => {
+  const f = fixture(0); staleIssue(f, 1, 61); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'opencode2') throw new Error('V2 down');
+    return run(file, args, cwd, input);
+  };
+  await assert.rejects(() => f.runner.tick(false, epoch), /V2 down/);
+  assert.equal(architectSends(f).length, 1);
+  assert.equal(f.comments.get(1)![0].body, 'orch-architect-wake 10');
+  f.runner.run = run;
+  f.events.get(1)!.push({ ...f.events.get(1)![0], id: 11, created_at: new Date(epoch - 59 * 60_000).toISOString() });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(architectSends(f).length, 1);
+});
+test('dry-run prints both architect wakes without terminal sends or comments, even with no terminal configured', async () => {
+  const f = fixture(0); staleIssue(f, 1, 61);
+  f.idleMessages.push({ id: 'failed', type: 'idle', outcome: 'failed', time: { created: epoch - 1 } });
+  assert.equal(await f.runner.tick(true, epoch), true);
+  assert.match(f.output.join('\n'), /orch-notify #1 escalated-stale .* \(dry-run\)/);
+  assert.match(f.output.join('\n'), /orch-notify #0 orchestrator-failed failed \(dry-run\)/);
+  assert.equal(architectSends(f).length, 0);
+  assert.equal(f.calls.filter(c => c.file === 'gh' && !c.args.includes('GET')).length, 0);
 });
 test('dry-run prints queue and escalation notices without any writes or reviewers', async () => {
   const f = fixture(); blockedSmoke(f);

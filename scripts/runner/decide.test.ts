@@ -10,6 +10,20 @@ export function facts(patch: Partial<Facts> = {}): Facts {
 }
 const clean = { head: 'abc', round: 1, reviewer: 'gpt', result: 'NO_FINDINGS' as const, text: 'NO_FINDINGS' };
 const reviewed = { reviews: [clean], statuses: { 'orch-review/gpt': 'success' } };
+test('handled BLOCKED stays started but leaves remaining smoke failures to decide the stage', () => {
+  const blocked = { id: 123, head: 'abc', result: 'BLOCKED' as const, text: 'unavailable' };
+  const f = facts({ ...reviewed, smokes: [blocked], escalatedSmokeReports: [123] });
+  assert.equal(decide(f).stage, 'SMOKE');
+  assert.deepEqual(decide(f).action, { kind: 'prompt', id: 'msg_orch_4_smoke_abc', text: 'CI is green and review is complete for PR #5, head abc. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as docs/flow.md specifies.' });
+  f.smokes.unshift({ head: 'abc', result: 'FAIL', text: 'real failure' });
+  assert.equal(decide(f).stage, 'FIXING');
+  f.smokes[0].head = 'older';
+  assert.equal(decide(f).stage, 'SMOKE');
+  f.escalatedSmokeReports = [];
+  assert.deepEqual(decide(f).action, { kind: 'escalate', smokeReport: 123, reason: 'Smoke blocked: unavailable' });
+  f.escalated = true;
+  assert.equal(decide(f).stage, 'ESCALATED');
+});
 test('queue notice is pure, sorted, filtered, slot-limited and deduped by ready set and active count', () => {
   const issue = (number: number, labels = ['orch:ready'], state = 'open') => ({ number, title: `Task ${number}`, state, labels: labels.map(name => ({ name })) });
   const ready = [issue(5), issue(3), issue(8, ['orch:ready', 'orch:active']), issue(9, ['orch:ready', 'orch:escalated']), issue(10, ['orch:ready'], 'closed'), issue(11, []), { ...issue(12), pull_request: {} }];

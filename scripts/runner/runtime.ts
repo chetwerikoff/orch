@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
-import { parseComments, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
+import { parseComments, authorizedComment, escalatedSmokeReports, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
 import { defaultMergeModel, defaultWorkerModel } from './start.ts';
@@ -162,6 +162,9 @@ export class Runner {
     }
     const comments = await this.pages(`repos/chetwerikoff/orch/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
+    if (f.smokes.filter(s => s.result !== 'PASS').at(-1)?.result === 'BLOCKED') {
+      f.escalatedSmokeReports = escalatedSmokeReports(await this.pages(`repos/chetwerikoff/orch/issues/${f.number}/comments`));
+    }
     const checks = await this.pages(`repos/chetwerikoff/orch/commits/${p.head.sha}/check-runs`, 'check_runs');
     const statuses = await this.pages(`repos/chetwerikoff/orch/commits/${p.head.sha}/statuses`);
     Object.assign(f, ciFacts(checks, statuses));
@@ -183,16 +186,25 @@ export class Runner {
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     const operator = trees.find(t => t.branch === 'main');
     if (!operator) throw new Error('No operator checkout on main; restore it before ticking.');
-    const active = (await this.api('session.active')).data;
-    const operatorSessions = (await this.sessions(operator.path)).map(s => ({ ...s, active: Boolean(active[s.id]) }));
     const localTrees = trees.filter(t => /^orch\/\d+$/.test(t.branch ?? ''));
+    const scheduled = Math.floor(now / 60_000) % 5 === 0;
+    if (scheduled) {
+      const escalated = await this.pages('repos/chetwerikoff/orch/issues?state=open&labels=orch%3Aescalated');
+      for (const issue of escalated.filter(i => !i.pull_request)) {
+        try { await this.wakeEscalated(issue.number, now, dryRun); }
+        catch (error) { failIssue(issue.number, error); }
+      }
+      try { await this.wakeOrchestratorFailures(now, dryRun, error => failIssue(0, error)); }
+      catch (error) { failIssue(0, error); }
+    }
+    const active = scheduled || localTrees.length ? (await this.api('session.active')).data : {};
+    const operatorSessions = scheduled || localTrees.length ? (await this.sessions(operator.path)).map(s => ({ ...s, active: Boolean(active[s.id]) })) : [];
     const locals = new Map<number, Facts>();
     for (const tree of localTrees) {
       const number = Number(tree.branch!.split('/')[1]);
       try { locals.set(number, await this.localFacts(number, tree, now, active, operatorSessions)); }
       catch (error) { failIssue(number, error); }
     }
-    const scheduled = Math.floor(now / 60_000) % 5 === 0;
     const issues = scheduled ? (await this.pages('repos/chetwerikoff/orch/issues?state=all&labels=orch%3Aactive')).filter(i => !i.pull_request) : [];
     const urgent = !scheduled ? [...locals.values()].filter(f => shouldReadGitHub(f)) : [];
     // Train branch names are the only train state; read them before any Issue refresh.
@@ -262,6 +274,37 @@ export class Runner {
     if (!issues.length && !failedIssues.size) this.print('No GitHub refresh due or no active Issues.');
     this.print(`GitHub REST calls: ${this.calls}`);
     return failedIssues.size === 0;
+  }
+  async wakeArchitect(text: string, dryRun: boolean) {
+    this.print(`${text}${dryRun ? ' (dry-run)' : ''}`);
+    if (dryRun) return;
+    const terminal = this.env.ORCH_ARCHITECT_TERMINAL;
+    if (!terminal) throw new Error('Missing ORCH_ARCHITECT_TERMINAL; architect must refresh ~/.config/orch/architect.env.');
+    const result = JSON.parse(await this.run(this.orca(), ['terminal', 'send', '--terminal', terminal, '--enter', '--json', '--text', text], this.cwd));
+    if (result.ok !== true) throw new Error('Architect terminal send was not accepted; architect must refresh ORCH_ARCHITECT_TERMINAL.');
+  }
+  async wakeEscalated(number: number, now: number, dryRun: boolean) {
+    const events = await this.pages(`repos/chetwerikoff/orch/issues/${number}/events`);
+    const event = events.filter(e => e.event === 'labeled' && e.label?.name === 'orch:escalated').at(-1);
+    if (!event || now - Date.parse(event.created_at) <= 60 * 60_000) return;
+    const marker = `orch-architect-wake ${event.id}`;
+    const comments = await this.pages(`repos/chetwerikoff/orch/issues/${number}/comments`);
+    if (comments.some(c => authorizedComment(c) && c.body.trim() === marker)) return;
+    const age = (now - Date.parse(event.created_at)) / (60 * 60_000);
+    await this.wakeArchitect(`orch-notify #${number} escalated-stale ${event.id} ${age.toFixed(2)}h`, dryRun);
+    if (!dryRun) await this.writeGitHub(`repos/chetwerikoff/orch/issues/${number}/comments`, 'POST', { body: marker });
+  }
+  async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void) {
+    const sessionID = this.env.ORCH_ORCHESTRATOR_SESSION;
+    if (!sessionID) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
+    const messages = await this.api('session.message.list', { sessionID, type: 'idle', order: 'desc', limit: '100' });
+    const end = Math.floor(now / 60_000) * 60_000;
+    for (const message of messages.data) {
+      if (message.type !== 'idle' || message.outcome !== 'failed' || message.time.created < end - 5 * 60_000 || message.time.created >= end) continue;
+      const error = message.error == null ? '' : ` ${String(typeof message.error === 'string' ? message.error : message.error.message ?? JSON.stringify(message.error)).slice(0, 200)}`;
+      try { await this.wakeArchitect(`orch-notify #0 orchestrator-failed ${message.id}${error}`, dryRun); }
+      catch (error) { fail(error); }
+    }
   }
   // Classify, land, clean, and build trains on a scheduled tick. Members of a current
   // non-red train or a landed train get no merge/base action this tick.
@@ -514,10 +557,10 @@ export class Runner {
     if (a.kind === 'escalate') {
       const n = notice(f.number, 'escalated', f.pr!.head, `${d.stage}: ${a.reason}`);
       await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
-      const body = `orch-escalation\nstage: ${d.stage}\nreason: ${a.reason}\nnext decision owner: orchestrator (then operator)`;
+      const body = `orch-escalation\nstage: ${d.stage}\nreason: ${a.reason}${a.smokeReport === undefined ? '' : `\nsmoke-report: ${a.smokeReport}`}\nnext decision owner: orchestrator (then operator)`;
       const comments = await this.pages(`repos/chetwerikoff/orch/issues/${f.number}/comments`);
-      if (!comments.some(c => c.body === body)) await this.writeGitHub(`repos/chetwerikoff/orch/issues/${f.number}/comments`, 'POST', { body });
       await this.writeGitHub(`repos/chetwerikoff/orch/issues/${f.number}/labels`, 'POST', { labels: ['orch:escalated'] });
+      if (!comments.some(c => authorizedComment(c) && c.body === body)) await this.writeGitHub(`repos/chetwerikoff/orch/issues/${f.number}/comments`, 'POST', { body });
       return this.removeLabel(f.number, 'orch:active');
     }
     if (a.kind === 'review') {
