@@ -16,8 +16,13 @@ There is no runner state file.
   Run commands from a checkout of this repository. Worker branches are `orch/<N>`.
 - `ORCA_CLI_COMMAND`: the exact executable for the selected Orca installation.
   Never set it to bare `orca` (on Linux that may be the screen reader).
-- `ORCH_ORCHESTRATOR_SESSION`: the exact existing V2 orchestrator session ID.
+- `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID or
+  Cursor first-user `orch-worker:` identity in the operator checkout on `main`).
   Notices queue there; the runner never answers a form or permission request.
+- `ORCH_ORCHESTRATOR_MODEL`: unset preserves V2; `cursor/<model>` selects Cursor
+  Agent. Any other value makes `tick` and `orchestrator-start` fail with a
+  configuration error. Cursor uses its saved `orch-worker-model:` on later
+  prompts; changing the variable does not change an existing chat's model.
 - `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle, read
   by the runner unit from `EnvironmentFile=-%h/.config/orch/architect.env`.
   The architect refreshes that file after a reboot; it is operator configuration.
@@ -44,6 +49,7 @@ node scripts/runner/cli.ts start 12 --model anthropic/sonnet#high
 node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]'
 node scripts/runner/cli.ts say 12 "Continue with the Issue's specified option."
 node scripts/runner/cli.ts tick --dry-run
+node scripts/runner/cli.ts orchestrator-start
 node --test scripts/runner
 ```
 
@@ -62,6 +68,17 @@ both the first start and relaunch; without `#variant`, no variant is sent.
 After a provider usage limit, the orchestrator uses
 `--model zai-coding-plan/glm-5.3#high`. There is no model auto-detection or retry
 change.
+
+`orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL=cursor/<model>` and a new
+`ORCH_ORCHESTRATOR_SESSION`. It refuses an existing chat, otherwise creates it in
+the operator checkout on `main`, prompts it to read the orchestrator instructions
+and wait for runner notices, and opens an Orca terminal titled `orch orchestrator`
+following `journalctl --user -f -u orch-cursor-<chat id>`. Its identity is not a
+worker (`ses_orch_<N>[_k]`). After merge and adoption, the operator sets
+`ORCH_ORCHESTRATOR_MODEL=cursor/grok-4.7-medium` and the new session name in the
+runner unit, then runs this command. Until the chat exists, notices fail with
+`No Cursor transcript` and retry; unsetting the model returns to V2. No history
+is migrated.
 
 ### Claude Code workers
 
@@ -185,6 +202,12 @@ does not invent a cached stage.
 
 An Issue-specific failure prints `#N error: ...`, leaves other Issues unblocked,
 and makes the command exit nonzero after printing its total REST call count.
+An active Cursor orchestrator instead prints
+`#N deferred: orchestrator busy <notice id>` and skips that path's after-delivery
+steps. A later idle tick retries; escalation keeps `orch:active`, and a deferred
+train-adoption notice keeps the train branch. One notice is one prompt with one
+`orch-msg:` line: later due notices defer while the first runs, without combining
+or a queue file. Deferral alone exits 0; all other prompt errors remain failures.
 
 ### Architect wakes
 
@@ -204,6 +227,12 @@ text limited to 200 characters). For 12:10 the window is [12:05, 12:10).
 Adjacent scheduled ticks do not report the same failure. This dedup uses neither
 a file nor a GitHub write: a failure is lost if its one matching tick does not
 run, cannot read it, or cannot deliver it, or if it falls outside that one page.
+For a Cursor orchestrator, the source is instead the user journal for
+`orch-cursor-<chat id>` (`journalctl --user -u <unit> --since @<window start>
+--until @<window end> -o json`). Entries containing `Failed with result` wake the
+architect with their journal timestamp as the failure ID, using the same
+half-open window. This survives `--collect` unloading the failed unit; it does
+not use `systemctl show`'s lost result. Wakes still go to the architect terminal.
 
 Both notices use `$ORCA_CLI_COMMAND terminal send --terminal
 "$ORCH_ARCHITECT_TERMINAL" --enter --json --text "<text>"`. JSON `"ok": true`
@@ -216,7 +245,7 @@ Dry-run prints due wakes marked `(dry-run)` but sends and posts nothing.
 
 A non-scheduled tick with no `orch/<N>` worktree makes **zero V2 calls**,
 including no `session.active` or `session.list`. Scheduled ticks retain V2 reads
-for orchestrator failures even when no worker worktree exists.
+for V2 orchestrator failures even when no worker worktree exists.
 
 A BLOCKED smoke report escalates once: the Issue's authorized `orch-escalation`
 comment records `smoke-report: <PR comment id>`. The runner adds `orch:escalated`
