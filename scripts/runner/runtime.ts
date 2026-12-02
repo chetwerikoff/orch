@@ -162,7 +162,7 @@ export class Runner {
     }
     const comments = await this.pages(`repos/chetwerikoff/orch/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
-    if (f.smokes.filter(s => s.result !== 'PASS').at(-1)?.result === 'BLOCKED') {
+    if (f.smokes.some(s => s.result === 'BLOCKED')) {
       f.escalatedSmokeReports = escalatedSmokeReports(await this.pages(`repos/chetwerikoff/orch/issues/${f.number}/comments`));
     }
     const checks = await this.pages(`repos/chetwerikoff/orch/commits/${p.head.sha}/check-runs`, 'check_runs');

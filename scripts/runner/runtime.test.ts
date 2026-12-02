@@ -523,6 +523,21 @@ test('handled BLOCKED reruns the existing smoke prompt after resume; unauthorize
   assert.equal(f.issues.get(1).labels[0].name, 'orch:escalated');
 });
 
+test('first FAIL after a handled BLOCKED gets a fix attempt, not a second-failure escalation', async () => {
+  const f = fixture(); blockedSmoke(f);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  f.issues.get(1).labels = [{ name: 'orch:active' }];
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  f.comments.get(101)!.push({ ...trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: FAIL\nscenarios:\n  - failed`), id: 9002 });
+  f.output.length = 0;
+  assert.equal(await f.runner.tick(false, epoch + 10 * 60_000), true);
+  assert.match(f.output.join('\n'), /#1 FIXING/);
+  assert.doesNotMatch(f.output.join('\n'), /ESCALATED|Smoke failed twice/);
+  assert.equal(f.inboxes.get('ses_orch_1')!.at(-1)!.id, `msg_orch_1_smoke_fix_${sha}`);
+  assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:active' }]);
+  assert.equal(f.comments.get(1)!.length, 1);
+});
+
 function staleIssue(f: ReturnType<typeof fixture>, number: number, minutes: number, now = epoch) {
   f.issues.set(number, { number, state: 'open', labels: [{ name: 'orch:escalated' }] });
   f.events.set(number, [{ id: number * 10, event: 'labeled', label: { name: 'orch:escalated' }, created_at: new Date(now - minutes * 60_000).toISOString() }]);

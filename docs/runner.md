@@ -300,8 +300,8 @@ otherwise; there is no queue read on non-scheduled ticks.
 For three Issues with a PR, the ordinary first-page read cost is 17 per scheduled
 tick (one Issue list, then PR discovery/detail, comments, checks, and statuses
 per Issue, plus one escalated-Issue scan), or 102 in 30 minutes. Escalated Issues
-add event reads and, when old enough, comment reads; a latest non-PASS BLOCKED
-smoke report adds an Issue-comment read. Pagination and new idle/question reasons
+add event reads and, when old enough, comment reads; any BLOCKED smoke report in
+the PR history adds an Issue-comment read, even after a later FAIL. Pagination and new idle/question reasons
 also add calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`
 before/after also works when other consumers are not using the shared token.
 
