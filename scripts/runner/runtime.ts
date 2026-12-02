@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -627,7 +629,8 @@ export class Runner {
     const identity = response.result.worktree.identity?.key;
     if (!identity) throw new Error('Orca worktree has no current native identity.');
     const backend = this.backend(id);
-    const command = backend instanceof CursorBackend ? `journalctl --user -f -u ${await backend.unit()}`
+    const command = id === this.env.ORCH_ORCHESTRATOR_SESSION && backend instanceof CursorBackend ? 'node scripts/runner/cli.ts orchestrator-chat'
+      : backend instanceof CursorBackend ? `journalctl --user -f -u ${await backend.unit()}`
       : backend instanceof ClaudeBackend ? `journalctl --user -f -u ${backend.unit}` : `opencode2 --session ${id}`;
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'create', '--worktree', `identity:${identity}`, '--command', command, ...(title ? ['--title', title] : []), '--json'], this.cwd));
     if (!result.ok) throw new Error(`Orca terminal creation failed: ${JSON.stringify(result.error)}`);
@@ -668,7 +671,29 @@ export class Runner {
     const n = notice(f.number, 'review-outage', `${reviewer}_${round}_${f.pr!.head.slice(0, 7)}`, `${reviewer}: ${error}`);
     await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
   }
-  async say(number: number, text: string, now = Date.now()) {
+  async orchestratorBackend() {
+    const id = this.env.ORCH_ORCHESTRATOR_SESSION;
+    if (!id) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
+    if (this.orchestratorModel()) {
+      const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
+      const operator = trees.find(t => t.branch === 'main');
+      if (!operator) throw new Error('No operator checkout on main; restore it before sending.');
+      this.configureOrchestrator(operator.path);
+    }
+    return this.backend(id);
+  }
+  async say(number: number | 'orchestrator', text: string, now = Date.now(), wait: (ms: number) => Promise<unknown> = delay) {
+    if (number === 'orchestrator') {
+      const backend = await this.orchestratorBackend();
+      if (backend instanceof CursorBackend) {
+        for (let elapsed = 0; await backend.active(); elapsed += 2000) {
+          if (elapsed >= 10 * 60_000) throw new Error('Timed out waiting 10 minutes for the orchestrator unit to stop.');
+          await wait(2000);
+        }
+      }
+      await backend.prompt(messageID(0, 'say', `${now}_${randomUUID()}`), text);
+      return;
+    }
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     const tree = trees.find(t => t.branch === `orch/${number}`);
     if (!tree) throw new Error(`No worktree for Issue #${number}; restore it before replying.`);
