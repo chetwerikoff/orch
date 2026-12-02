@@ -18,6 +18,9 @@ There is no runner state file.
   Never set it to bare `orca` (on Linux that may be the screen reader).
 - `ORCH_ORCHESTRATOR_SESSION`: the exact existing V2 orchestrator session ID.
   Notices queue there; the runner never answers a form or permission request.
+- `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle, read
+  by the runner unit from `EnvironmentFile=-%h/.config/orch/architect.env`.
+  The architect refreshes that file after a reboot; it is operator configuration.
 - GitHub labels `orch:ready`, `orch:active`, and `orch:escalated` must exist. Create
   each once with `gh label create <label>` if needed.
   The GitHub credential needs Issues/PR/comment/status writes, and `workflow`
@@ -183,6 +186,45 @@ does not invent a cached stage.
 An Issue-specific failure prints `#N error: ...`, leaves other Issues unblocked,
 and makes the command exit nonzero after printing its total REST call count.
 
+### Architect wakes
+
+On scheduled ticks (minute divisible by five), before the first V2 call, the
+runner scans open `orch:escalated` Issues. An escalation older than one hour,
+measured from its latest `labeled orch:escalated` Issue event, sends
+`orch-notify #<N> escalated-stale <event id> <age in hours>h`. After Orca accepts
+the send, the runner posts `orch-architect-wake <event id>` on the Issue. Only
+`OWNER`, `MEMBER`, or `COLLABORATOR` comments dedup that event; relabeling creates
+a new event. No state file is used. The scan still runs during a V2 outage.
+
+Each scheduled tick also reads one page of the orchestrator's idle messages
+(`session.message.list`, `type=idle`, `order=desc`, `limit=100`). Every failed
+idle created in the five-minute window ending at the tick's minute boundary
+sends `orch-notify #0 orchestrator-failed <message id> <optional error>` (error
+text limited to 200 characters). For 12:10 the window is [12:05, 12:10).
+Adjacent scheduled ticks do not report the same failure. This dedup uses neither
+a file nor a GitHub write: a failure is lost if its one matching tick does not
+run, cannot read it, or cannot deliver it, or if it falls outside that one page.
+
+Both notices use `$ORCA_CLI_COMMAND terminal send --terminal
+"$ORCH_ARCHITECT_TERMINAL" --enter --json --text "<text>"`. JSON `"ok": true`
+means Orca accepted the input, **not** that the architect started a turn: the wake
+is best-effort. An unset terminal or failed send uses the per-Issue failure path
+(`#0` for orchestrator failures); other work continues and the tick exits 1.
+No escalation marker is posted after a failed send, so the next scheduled tick
+retries it. The existing operator `OnFailure=` unit logs tick failures.
+Dry-run prints due wakes marked `(dry-run)` but sends and posts nothing.
+
+A non-scheduled tick with no `orch/<N>` worktree makes **zero V2 calls**,
+including no `session.active` or `session.list`. Scheduled ticks retain V2 reads
+for orchestrator failures even when no worker worktree exists.
+
+A BLOCKED smoke report escalates once: the Issue's authorized `orch-escalation`
+comment records `smoke-report: <PR comment id>`. The runner adds `orch:escalated`
+before posting that comment and removes `orch:active` last (the orchestrator
+notice stays first). `runner start <N>` resumes in a new worker session, where
+the unchanged smoke prompt ID can be sent again. A handled BLOCKED report still
+counts as smoke started, but not as a failure; remaining reports decide the stage.
+
 For effectful ticks use the same systemd unit as the timer, including on demand:
 
 ```sh
@@ -212,6 +254,7 @@ WorkingDirectory=/absolute/path/to/orch
 Environment=PATH=/absolute/path/to/tools:/usr/local/bin:/usr/bin:/bin
 Environment=ORCA_CLI_COMMAND=/absolute/path/to/orca-cli
 Environment=ORCH_ORCHESTRATOR_SESSION=ses_current_orchestrator
+EnvironmentFile=-%h/.config/orch/architect.env
 ExecStart=/absolute/path/to/node scripts/runner/cli.ts tick
 TimeoutStartSec=infinity
 ```
@@ -254,10 +297,12 @@ notices the queue. An individual Issue failure cannot block queue notification.
 The ordinary first-page cost adds one REST call below the slot limit, none
 otherwise; there is no queue read on non-scheduled ticks.
 
-For three Issues with a PR, the ordinary first-page read cost is 16 per scheduled
+For three Issues with a PR, the ordinary first-page read cost is 17 per scheduled
 tick (one Issue list, then PR discovery/detail, comments, checks, and statuses
-per Issue), or 96 in 30 minutes. Pagination and new idle/question reasons add
-calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`
+per Issue, plus one escalated-Issue scan), or 102 in 30 minutes. Escalated Issues
+add event reads and, when old enough, comment reads; a latest non-PASS BLOCKED
+smoke report adds an Issue-comment read. Pagination and new idle/question reasons
+also add calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`
 before/after also works when other consumers are not using the shared token.
 
 ## Merge trains
