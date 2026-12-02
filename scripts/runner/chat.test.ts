@@ -10,7 +10,9 @@ import { Runner } from './runtime.ts';
 function fixture(codes: (number | Error | null)[] = []) {
   const runner = new Runner('/operator', { ORCH_ORCHESTRATOR_SESSION: 'orchestrator', ORCH_ORCHESTRATOR_MODEL: 'cursor/test' });
   const backend = runner.cursor('orchestrator', '/operator');
-  backend.unit = async () => 'orch-cursor-exact-chat';
+  const transcript = { visible: true };
+  backend.list = async () => transcript.visible ? ['exact-chat'] : [];
+  backend.read = async () => ({ entries: [{ role: 'user', message: { content: 'orch-worker: orchestrator\norch-worker-model: cursor/test' } }], mtime: 1, birthtime: 1 });
   runner.orchestratorBackend = async () => backend;
   const input = new PassThrough();
   const signals = new EventEmitter();
@@ -31,9 +33,63 @@ function fixture(codes: (number | Error | null)[] = []) {
     }
     return child;
   }) as typeof spawn;
-  const run = () => orchestratorChat(runner, input, start, line => output.push(line), signals);
-  return { runner, input, signals, output, children, calls, run };
+  const run = (wait?: (ms: number) => Promise<unknown>) => orchestratorChat(runner, input, start, line => output.push(line), signals, wait);
+  return { runner, backend, transcript, input, signals, output, children, calls, run };
 }
+
+test('fresh orchestrator pane waits for the initial transcript after the unit starts', async () => {
+  const f = fixture();
+  f.transcript.visible = false;
+  const chatID = '11111111-1111-4111-8111-111111111111';
+  f.backend.list = async () => f.transcript.visible ? [chatID] : [];
+  let unitStarted = false;
+  f.backend.run = async (file, args) => {
+    if (file === 'cursor-agent') return chatID;
+    if (file === 'systemctl') return 'inactive';
+    assert.equal(file, 'systemd-run');
+    assert.equal(args[args.indexOf('--unit') + 1], `orch-cursor-${chatID}`);
+    unitStarted = true;
+    return '';
+  };
+  await f.backend.create({ providerID: 'cursor', id: 'test' });
+  await f.backend.prompt('start', 'wait for notices');
+  // The unit has started, but a fresh pane cannot inherit its bootstrap ID.
+  assert.equal(unitStarted, true);
+  const fresh = f.runner.cursor('orchestrator', '/operator');
+  fresh.list = f.backend.list;
+  fresh.read = f.backend.read;
+  assert.equal(fresh.bootstrap, undefined);
+  f.runner.orchestratorBackend = async () => fresh;
+  const waits: number[] = [];
+  const running = f.run(async ms => {
+    assert.equal(f.calls.length, 0);
+    waits.push(ms);
+    if (waits.length === 2) f.transcript.visible = true;
+  });
+  f.input.end('hello\n');
+  await running;
+  assert.deepEqual(waits, [2000, 2000]);
+  assert.equal(f.calls[0].args.at(-1), `orch-cursor-${chatID}`);
+  assert.deepEqual(f.output, ['sent']);
+  assert.equal(f.children[0].killed, true);
+});
+
+test('orchestrator pane times out when its transcript never appears without starting children', async () => {
+  const f = fixture();
+  f.transcript.visible = false;
+  let elapsed = 0;
+  await assert.rejects(f.run(async ms => { elapsed += ms; }), /Timed out waiting 2 minutes.*reopen the pane/);
+  assert.equal(elapsed, 120_000);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.signals.listenerCount('SIGINT'), 0);
+});
+
+test('orchestrator pane does not retry ambiguous transcript identities', async () => {
+  const f = fixture();
+  f.backend.list = async () => ['exact-chat', 'duplicate'];
+  await assert.rejects(f.run(async () => { assert.fail('must not wait on ambiguity'); }), /Ambiguous Cursor worker/);
+  assert.equal(f.calls.length, 0);
+});
 
 test('orchestrator-chat sends each non-empty line once, skips blanks, follows journal and cleans up on EOF', async () => {
   const f = fixture();

@@ -88,7 +88,9 @@ it waits for the same transient unit used by the runner to stop, polling every
 2 seconds for up to 10 minutes; a timeout exits 1 without sending.
 
 `orchestrator-chat` follows `journalctl --user -f -o cat -u orch-cursor-<chat id>`
-on stdout and sends each non-empty stdin line with `say orchestrator`. Each send
+on stdout and sends each non-empty stdin line with `say orchestrator`. On startup
+it allows up to 2 minutes for Cursor to write the initial identifying transcript,
+checking every 2 seconds; a timeout reports an error and exits. Each send
 prints `sent` or an error on stderr and input continues. Ctrl-D ends input and
 closes the journal follower after queued lines; Ctrl-C stops it and any pending
 send immediately. It does not start an interactive Cursor agent.
