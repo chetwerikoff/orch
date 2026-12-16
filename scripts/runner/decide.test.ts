@@ -4,7 +4,7 @@ import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate } from
 import type { Facts } from './decide.ts';
 
 export function facts(patch: Partial<Facts> = {}): Facts {
-  return { number: 4, now: 30 * 60_000, tier: 'T2', requests: [], seen: [], ci: 'success', reviews: [], smokes: [], statuses: {},
+  return { number: 4, now: 30 * 60_000, key: 'orch', flow: '/orch/docs/flow.md', tier: 'T2', requests: [], seen: [], ci: 'success', reviews: [], smokes: [], statuses: {},
     worker: { id: 'ses_orch_4', active: true, created: 29 * 60_000 }, localHead: 'abc', commitTime: 29 * 60_000,
     pr: { number: 5, head: 'abc', draft: false, merged: false, behind: false, conflict: false }, ...patch };
 }
@@ -14,7 +14,7 @@ test('handled BLOCKED stays started but leaves remaining smoke failures to decid
   const blocked = { id: 123, head: 'abc', result: 'BLOCKED' as const, text: 'unavailable' };
   const f = facts({ ...reviewed, smokes: [blocked], escalatedSmokeReports: [123] });
   assert.equal(decide(f).stage, 'SMOKE');
-  assert.deepEqual(decide(f).action, { kind: 'prompt', id: 'msg_orch_4_smoke_abc', text: 'CI is green and review is complete for PR #5, head abc. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as docs/flow.md specifies.' });
+  assert.deepEqual(decide(f).action, { kind: 'prompt', id: 'msg_orch_4_smoke_abc', text: 'CI is green and review is complete for PR #5, head abc. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as /orch/docs/flow.md specifies.' });
   f.smokes.unshift({ head: 'abc', result: 'FAIL', text: 'real failure' });
   assert.equal(decide(f).stage, 'FIXING');
   f.smokes[0].head = 'older';
@@ -27,16 +27,16 @@ test('handled BLOCKED stays started but leaves remaining smoke failures to decid
 test('queue notice is pure, sorted, filtered, slot-limited and deduped by ready set and active count', () => {
   const issue = (number: number, labels = ['orch:ready'], state = 'open') => ({ number, title: `Task ${number}`, state, labels: labels.map(name => ({ name })) });
   const ready = [issue(5), issue(3), issue(8, ['orch:ready', 'orch:active']), issue(9, ['orch:ready', 'orch:escalated']), issue(10, ['orch:ready'], 'closed'), issue(11, []), { ...issue(12), pull_request: {} }];
-  const n = queueNotice(ready, 1, []);
+  const n = queueNotice('orch', ready, 1, []);
   assert.equal(n.kind, 'notify');
   if (n.kind !== 'notify') return;
   assert.equal(n.id, 'msg_orch_0_queue_3-5_a1');
   assert.equal(n.text, 'orch-notify #0 queue 3-5_a1\n#3 Task 3; #5 Task 5');
-  assert.deepEqual(queueNotice(ready, 1, [n.id]), { kind: 'none' });
-  assert.deepEqual(queueNotice(ready, 2, []), { kind: 'none' });
-  assert.deepEqual(queueNotice([], 0, []), { kind: 'none' });
-  assert.deepEqual(queueNotice(ready, 0, [n.id]), { ...n, id: 'msg_orch_0_queue_3-5_a0', text: n.text.replace('a1', 'a0') });
-  assert.deepEqual(queueNotice([issue(3)], 1, [n.id]), { ...n, id: 'msg_orch_0_queue_3_a1', text: 'orch-notify #0 queue 3_a1\n#3 Task 3' });
+  assert.deepEqual(queueNotice('orch', ready, 1, [n.id]), { kind: 'none' });
+  assert.deepEqual(queueNotice('orch', ready, 2, []), { kind: 'none' });
+  assert.deepEqual(queueNotice('orch', [], 0, []), { kind: 'none' });
+  assert.deepEqual(queueNotice('orch', ready, 0, [n.id]), { ...n, id: 'msg_orch_0_queue_3-5_a0', text: n.text.replace('a1', 'a0') });
+  assert.deepEqual(queueNotice('orch', [issue(3)], 1, [n.id]), { ...n, id: 'msg_orch_0_queue_3_a1', text: 'orch-notify #0 queue 3_a1\n#3 Task 3' });
 });
 test('draft CI-done is idle-only, once per head, and precedes stopped notices', () => {
   for (const ci of ['success', 'failure'] as const) {
@@ -61,7 +61,7 @@ test('draft CI-done still respects pending questions', () => {
     requests: [{ id: 'form_1', session: 'ses_orch_4', text: 'question' }] });
   f.pr!.draft = true;
   assert.equal(decide(f).action.kind, 'notify');
-  f.seen.push(messageID(4, 'asks', 'form_1'));
+  f.seen.push(messageID('orch', 4, 'asks', 'form_1'));
   assert.equal(decide(f).action.kind, 'none');
 });
 test('admitted worker, draft, pending and failing CI', () => {
@@ -129,7 +129,7 @@ test('not-applicable smoke goes straight to READY but preserves CI, review and b
 });
 test('worker inability is an asks/stopped notice, never a runner escalation', () => {
   const f = facts({ reviews: [{ ...clean, result: 'FINDINGS' }], statuses: { 'orch-review/gpt': 'failure' },
-    worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 }, seen: [messageID(4, 'review_1', 'abc')] });
+    worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 }, seen: [messageID('orch', 4, 'review_1', 'abc')] });
   let d = decide(f);
   assert.equal(d.stage, 'FIXING'); assert.equal(d.action.kind, 'notify');
   if (d.action.kind === 'notify') assert.match(d.action.text, /stopped 100/);
@@ -164,7 +164,7 @@ test('GitHub read schedule: fifth minute, recent idle, unseen request only', () 
   assert.equal(shouldReadGitHub(f), true);
   f.worker!.idle = f.now - 120_000; assert.equal(shouldReadGitHub(f), false);
   f.requests = [{ id: 'perm', session: 's', text: 'ask' }]; assert.equal(shouldReadGitHub(f), true);
-  f.seen.push(messageID(4, 'asks', 'perm')); assert.equal(shouldReadGitHub(f), false);
+  f.seen.push(messageID('orch', 4, 'asks', 'perm')); assert.equal(shouldReadGitHub(f), false);
 });
 test('a clean last round does not make another review due on a later head', () => {
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus', head: 'old' }] });
@@ -215,7 +215,7 @@ test('train candidate is the pre-notice merge decision with behind and conflict 
   // A pending asks request excludes even once noticed; other notices never remove a candidate.
   const ask = { id: 'form_1', session: 'ses_orch_4', text: 'question' };
   assert.equal(trainCandidate(facts({ ...reviewed, smokes: [pass], requests: [ask] })), false);
-  assert.equal(trainCandidate(facts({ ...reviewed, smokes: [pass], requests: [ask], seen: [messageID(4, 'asks', 'form_1')] })), false);
+  assert.equal(trainCandidate(facts({ ...reviewed, smokes: [pass], requests: [ask], seen: [messageID('orch', 4, 'asks', 'form_1')] })), false);
   assert.equal(trainCandidate(facts({ ...reviewed, smokes: [pass], worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 } })), true);
   assert.equal(trainCandidate(facts({ ...reviewed, smokes: [pass], worker: { id: 'ses_orch_4', active: true, created: 0 }, localHead: 'abc', commitTime: 0, now: 45 * 60_000 })), true);
   // Every remaining merge-blocking condition excludes.

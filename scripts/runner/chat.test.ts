@@ -6,9 +6,11 @@ import type { spawn } from 'node:child_process';
 import { orchestratorChat } from './chat.ts';
 import { cli } from './cli.ts';
 import { Runner } from './runtime.ts';
+import { parseOrigin } from './project.ts';
 
 function fixture(codes: (number | Error | null)[] = []) {
   const runner = new Runner('/operator', { ORCH_ORCHESTRATOR_SESSION: 'orchestrator', ORCH_ORCHESTRATOR_MODEL: 'cursor/test' });
+  runner.project = parseOrigin('https://github.com/chetwerikoff/orch.git');
   const backend = runner.cursor('orchestrator', '/operator');
   const transcript = { visible: true };
   backend.list = async () => transcript.visible ? ['exact-chat'] : [];

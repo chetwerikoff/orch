@@ -11,6 +11,7 @@ import { parseStartArgs } from './start.ts';
 import { CursorBackend } from './cursor.ts';
 import type { Transcript } from './backends.ts';
 import { cli } from './cli.ts';
+import { parseOrigin, orchCli, orchPath } from './project.ts';
 
 const issueBody = '## Goal\nTest\n```complexity-tier\ntier: T2\nbecause: test\n```';
 const sha = 'a'.repeat(40);
@@ -19,7 +20,10 @@ const epoch = 30 * 60_000;
 const base = 'b'.repeat(40);
 const shaFor = (tag: string) => createHash('sha1').update(tag).digest('hex');
 const trustedComment = (body: string) => ({ body, user: { login: 'maintainer' }, author_association: 'OWNER' });
-function fixture(count = 1) {
+const orchOrigin = 'https://github.com/chetwerikoff/orch.git';
+function fixture(count = 1, origin = orchOrigin) {
+  const project = parseOrigin(origin);
+  const key = project.key;
   const calls: { file: string; args: string[]; cwd?: string; input?: string }[] = [];
   const output: string[] = [];
   const messages = new Map<string, Set<string>>();
@@ -44,8 +48,8 @@ function fixture(count = 1) {
   for (let n = 1; n <= count; n++) {
     issues.set(n, { number: n, state: 'open', body: issueBody, labels: [{ name: 'orch:active' }] });
     trees.push({ path: `${worker}${n}`, branch: `orch/${n}`, head: sha });
-    sessions.push({ id: `ses_orch_${n}`, location: { directory: `${worker}${n}` }, time: { created: epoch } });
-    live[`ses_orch_${n}`] = { type: 'running' };
+    sessions.push({ id: `ses_${key}_${n}`, location: { directory: `${worker}${n}` }, time: { created: epoch } });
+    live[`ses_${key}_${n}`] = { type: 'running' };
     prs.set(n, { number: n + 100, head: { sha }, draft: false, merged_at: null, state: 'open', mergeable: true, mergeable_state: 'clean' });
     remoteRefs.set(`refs/heads/orch/${n}`, sha);
   }
@@ -64,6 +68,7 @@ function fixture(count = 1) {
       throw new Error(`fake git: unknown object ${ref}`);
     };
     if (file === 'git') {
+      if (args[0] === 'remote') return `${origin}\n`;
       if (args[0] === 'worktree') {
         if (args[1] === 'add') { const dir = args.at(-2)!; heads.set(dir, resolve(args.at(-1)!)); return ''; }
         if (args[1] === 'remove') { heads.delete(args.at(-1)!); return ''; }
@@ -182,7 +187,7 @@ function fixture(count = 1) {
     if (file === 'gh') {
       const method = args[args.indexOf('--method') + 1];
       const url = new URL(args[args.indexOf('--method') + 2], 'https://api.github.com/');
-      const path = url.pathname.replace('/repos/chetwerikoff/orch/', '');
+      const path = url.pathname.replace(`/repos/${project.owner}/${project.repo}/`, '');
       const fields: Record<string, any> = {};
       for (let i = 0; i < args.length; i++) if (args[i] === '-f') {
         const [k, v] = args[i + 1].split(/=(.*)/s);
@@ -746,6 +751,7 @@ test('session discovery follows V2 cursors without repeating first-page order', 
 test('smoke history follows V2 message cursors and preserves the user-type filter', async () => {
   const calls: string[][] = [];
   const runner = new Runner(main, {}, async (file, args) => {
+    if (file === 'git') return orchOrigin;
     assert.equal(file, 'opencode2'); calls.push(args);
     assert.ok(args.includes('sessionID=ses_orch_1'));
     if (args[1] === 'session.inbox.list') return JSON.stringify({ data: [] });
@@ -1051,6 +1057,7 @@ function cursorOrchestrator(f: ReturnType<typeof fixture>, exists = true) {
   f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'cursor/grok-4.7-medium';
   const transcripts = new Map<string, Transcript>();
   const user = (text: string) => ({ role: 'user', message: { content: text } });
+  f.runner.project = parseOrigin(orchOrigin);
   const project = f.runner.cursor(name, main).project;
   const path = `${project}/${chatID}/${chatID}.jsonl`;
   if (exists) transcripts.set(path, { entries: [user(`orch-msg: start\norch-worker: ${name}\norch-worker-model: cursor/grok-4.7-medium\nwait`)], mtime: epoch, birthtime: epoch });
@@ -1147,6 +1154,7 @@ test('Cursor orchestrator selection routes history and prompts; V2 remains defau
   const args = c.deliveries().at(-1)!.args;
   assert.equal(args[args.indexOf('--model') + 1], 'grok-4.7-medium');
   const v = fixture(0);
+  v.runner.project = parseOrigin(orchOrigin);
   v.runner.configureOrchestrator(main);
   await v.runner.prompt('ses_orchestrator', 'v2', 'notice');
   assert.equal(await v.runner.hasMessage('ses_orchestrator', 'v2'), true);
@@ -1181,10 +1189,15 @@ test('orchestrator-start creates in operator checkout, sends wait instructions a
   const delivery = c.deliveries()[0];
   assert.equal(delivery.cwd, main);
   assert.match(delivery.args.at(-1)!, new RegExp(`orch-worker: ${c.name}\\norch-worker-model: cursor/grok-4.7-medium`));
-  assert.match(delivery.args.at(-1)!, /read prompts\/orchestrator.md and AGENTS.md/);
+  assert.match(delivery.args.at(-1)!, new RegExp(`read ${orchPath('prompts/orchestrator.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} and AGENTS.md`));
+  assert.ok(delivery.args.at(-1)!.includes(`node ${orchCli()} start <N>`));
+  assert.ok(delivery.args.at(-1)!.includes(`node ${orchCli()} say <N> "<text>"`));
+  assert.ok(delivery.args.at(-1)!.includes(`node ${orchCli()} say orchestrator "<text>"`));
+  assert.ok(delivery.args.at(-1)!.startsWith('orch-msg: msg_orch_orchestrator_start\n'));
   assert.match(delivery.args.at(-1)!, /Take no action until a runner notice arrives/);
   const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[1] === 'create')!;
-  assert.ok(terminal.args.includes('node scripts/runner/cli.ts orchestrator-chat'));
+  assert.ok(terminal.args.includes(`node ${orchCli()} orchestrator-chat`));
+  assert.ok(f.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args.includes(`path:${main}`)));
   assert.equal(terminal.args[terminal.args.indexOf('--title') + 1], 'orch orchestrator');
   await assert.rejects(f.runner.orchestratorStart(), /already exists/);
   assert.equal(f.calls.filter(c => c.file === 'cursor-agent' && c.args[0] === 'create-chat').length, 1);
