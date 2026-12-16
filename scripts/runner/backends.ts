@@ -135,6 +135,6 @@ export class ClaudeBackend implements WorkerBackend {
     const instructions = t ? '' : `orch-worker-model: anthropic/${model.id}${model.variant ? `#${model.variant}` : ''}\nWhen you need an answer, end your turn with a line orch-ask: <question>.\n`;
     await this.run('systemd-run', ['--user', '--unit', this.unit, '--collect', '--expand-environment=no', '--setenv=PATH', '--working-directory', this.directory,
       'claude', '-p', t ? '--resume' : '--session-id', this.uuid, '--model', model.id, ...(model.variant ? ['--effort', model.variant] : []),
-      '--permission-mode', 'bypassPermissions', `orch-msg: ${id}\n${instructions}${text}`], this.directory);
+      '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose', `orch-msg: ${id}\n${instructions}${text}`], this.directory);
   }
 }

@@ -26,8 +26,7 @@ CI        --red on head-->                      FIXING
 CI        --green, review due-->                REVIEW   (status on head)
 CI        --green, no review due-->             SMOKE    (worker, in its PR checkout)
 REVIEW    --clean-->                            SMOKE
-REVIEW    --findings, round < cap-->            FIXING
-REVIEW    --findings, round = cap-->            FIXING (then CI, then SMOKE; no new round)
+REVIEW    --findings-->                         FIXING (then CI, then SMOKE; no new round)
 REVIEW    --worker cannot fix-->                ESCALATED (orchestrator, on asks/stopped notice)
 SMOKE     --same-PR PASS exists-->              READY    (CI green on current head)
 SMOKE     --fail (1st)-->                       FIXING
@@ -45,17 +44,14 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 ```
 
 - **Done signal:** the PR leaving draft, not the worker's report.
-- **Order:** CI → review → smoke. A review is due when no round has run yet, or
-  the last round had findings and the tier cap is not reached. A smoke fix goes
-  back through CI to smoke, not to a new review round.
+- **Order:** CI → review → smoke. A review is due until its one round is complete.
+  A smoke fix goes back through CI to smoke, not to a new review round.
 - **Fixes:** the same worker session applies review and smoke findings. It may
-  decline a finding with a one-line reason in the PR; the next review round
-  judges that. If the session is dead or compacted, start a fresh worker in the
-  same worktree from the Issue, the PR, and the findings.
-- **Review rounds per tier:** T1 and T2 get 1 round, T3 gets 2. After the last
-  round the worker applies the findings, CI runs on the new head, then smoke;
-  there is no extra review of the fix. T1/T2 work reverts
-  with `git revert` by definition, so an unreviewed fix is a bounded risk.
+  decline a finding with a one-line reason in the PR. If the session is dead or
+  compacted, start a fresh worker in the same worktree from the Issue, the PR, and the findings.
+- **Review rounds:** every tier gets 1 round. After it the worker applies the
+  findings, CI runs on the new head, then smoke; there is no extra review of
+  the fix.
 - **PR reviewers per tier:** T1 and T2 get the GPT reviewer; T3 gets the GPT and
   Opus reviewers in parallel, independent of each other.
   Reviewers use [`prompts/pr-review.md`](../prompts/pr-review.md).
@@ -199,5 +195,5 @@ review consensus; the runner judging whether a worker is looping; label sync as 
 
 One real Issue completes through this flow, and these cases behave as stated:
 worker dies after push (runner finds the PR, no duplicate work); runner fires
-twice (nothing repeats); new head after review (old statuses ignored); round cap
-reached (fix applied, CI on the new head, then smoke; no extra review).
+twice (nothing repeats); new head after review (old statuses ignored); review with
+findings (fix applied, CI on the new head, then smoke; no extra review).

@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
 import { parseComments, authorizedComment, escalatedSmokeReports, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
@@ -655,7 +656,8 @@ export class Runner {
     const backend = this.backend(id);
     const command = id === this.env.ORCH_ORCHESTRATOR_SESSION && backend instanceof CursorBackend ? `node ${shellWord(orchCli())} orchestrator-chat`
       : backend instanceof CursorBackend ? `journalctl --user -f -u ${await backend.unit()}`
-      : backend instanceof ClaudeBackend ? `journalctl --user -f -u ${backend.unit}` : `opencode2 --session ${id}`;
+      : backend instanceof ClaudeBackend ? `journalctl --user -f -n all -o json --all -u ${backend.unit} | jq -nrR --unbuffered -f '${fileURLToPath(new URL('./claude-log.jq', import.meta.url))}'`
+      : `opencode2 --session ${id}`;
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'create', '--worktree', `identity:${identity}`, '--command', command, ...(title ? ['--title', title] : []), '--json'], this.cwd));
     if (!result.ok) throw new Error(`Orca terminal creation failed: ${JSON.stringify(result.error)}`);
   }
