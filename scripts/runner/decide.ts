@@ -73,7 +73,6 @@ export function decide(f: Facts): Decision {
   else if (f.ci !== 'success') d = out('CI');
   else {
     const reviewers = f.tier === 'T3' ? ['gpt', 'opus'] : ['gpt'];
-    const cap = f.tier === 'T3' ? 2 : 1;
     const round = Math.max(0, ...f.reviews.map(r => r.round));
     const last = [...new Map(f.reviews.filter(r => r.round === round).map(r => [r.reviewer, r])).values()];
     const complete = reviewers.every(name => last.some(r => r.reviewer === name));
@@ -85,8 +84,8 @@ export function decide(f: Facts): Decision {
     const latestFailure = failure.at(-1);
     // Once smoke has started, its fixes never open another review round.
     const smokeStarted = f.smokeStarted || f.smokes.length > 0;
-    if (!smokeStarted && (!round || incomplete || (!current && findings && round < cap))) {
-      const next = !round ? 1 : incomplete ? round : round + 1;
+    if (!smokeStarted && (!round || incomplete)) {
+      const next = round || 1;
       const done = f.reviews.filter(r => r.round === next && r.head === p.head);
       const missing = reviewers.filter(name => !done.some(r => r.reviewer === name));
       d = out('REVIEW', { kind: 'review', round: next, reviewers: missing });

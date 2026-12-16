@@ -80,10 +80,9 @@ test('review outage retries, clean advances, status repair and stale head', () =
   assert.deepEqual(decide(facts({ reviews: [clean] })).action, { kind: 'review', round: 1, reviewers: [] });
   assert.equal(decide(facts({ ...reviewed, tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus', head: 'old' }] })).stage, 'SMOKE');
 });
-test('findings, tier caps, partial T3 round', () => {
+test('findings, one round per tier, partial T3 round', () => {
   for (const tier of ['T1', 'T2', 'T3'] as const) {
-    const cap = tier === 'T3' ? 2 : 1;
-    const reviews = [{ ...clean, round: cap, result: 'FINDINGS' as const }, ...(tier === 'T3' ? [{ ...clean, round: cap, reviewer: 'opus' }] : [])];
+    const reviews = [{ ...clean, result: 'FINDINGS' as const }, ...(tier === 'T3' ? [{ ...clean, reviewer: 'opus' }] : [])];
     const f = facts({ tier, reviews, statuses: { 'orch-review/gpt': 'failure', 'orch-review/opus': 'success' } });
     assert.equal(decide(f).stage, 'FIXING');
     f.pr!.head = 'new';
@@ -91,7 +90,7 @@ test('findings, tier caps, partial T3 round', () => {
   }
   assert.deepEqual(decide(facts({ tier: 'T3', ...reviewed })).action, { kind: 'review', round: 1, reviewers: ['opus'] });
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old', result: 'FINDINGS' }, { ...clean, reviewer: 'opus', head: 'old' }] });
-  assert.deepEqual(decide(f).action, { kind: 'review', round: 2, reviewers: ['gpt', 'opus'] });
+  assert.equal(decide(f).stage, 'SMOKE');
 });
 test('smoke fixes bypass review, later heads reuse same-PR PASS, failures escalate', () => {
   const failed = { head: 'abc', result: 'FAIL' as const, text: 'failed' };
@@ -170,7 +169,7 @@ test('a clean last round does not make another review due on a later head', () =
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus', head: 'old' }] });
   assert.equal(decide(f).stage, 'SMOKE');
   f.reviews[0].result = 'FINDINGS';
-  assert.deepEqual(decide(f).action, { kind: 'review', round: 2, reviewers: ['gpt', 'opus'] });
+  assert.equal(decide(f).stage, 'SMOKE');
 });
 test('mixed-head partial round retries missing current-head reviewer without consuming another round', () => {
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus' }], statuses: { 'orch-review/opus': 'success' } });
