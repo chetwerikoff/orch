@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { isSmokeStart } from './decide.ts';
+import { isOrchestratorSay, isSmokeStart, orchestratorStartID } from './decide.ts';
 import type { Session, Request, Failure } from './decide.ts';
 import type { Run } from './runtime.ts';
 import type { WorkerModel } from './models.ts';
@@ -44,6 +44,15 @@ export class V2Backend implements WorkerBackend {
   }
   async prompt(id: string, text: string) {
     if (!await this.hasMessage(id)) await this.api('session.prompt', { sessionID: this.name }, { id, text, delivery: 'queue' });
+  }
+  // The session record, or undefined when the session does not exist.
+  async get() { return (await this.api('session.get', { sessionID: this.name }, undefined, ['SessionNotFoundError']))?.data; }
+  // An orchestrator that never received its start instructions: no start message
+  // and a first user message that is not a `say orchestrator`.
+  async notStarted() {
+    if (await this.hasMessage(orchestratorStartID(this.key))) return false;
+    const first = (await this.api('session.message.list', { sessionID: this.name, type: 'user', order: 'asc', limit: '1' })).data[0]?.id;
+    return !isOrchestratorSay(this.key, first);
   }
   async state() {
     const s = (await this.api('session.get', { sessionID: this.name })).data;

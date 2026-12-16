@@ -37,7 +37,7 @@ function fixture(count = 1, origin = orchOrigin) {
   const key = project.key;
   const calls: { file: string; args: string[]; cwd?: string; input?: string }[] = [];
   const output: string[] = [];
-  const messages = new Map<string, Set<string>>();
+  const messages = new Map<string, Set<string>>([['ses_orchestrator', new Set(['msg_orch_orchestrator_start'])]]);
   const inboxes = new Map<string, any[]>();
   const issues = new Map<number, any>();
   const sessions: any[] = [{ id: 'ses_orchestrator', location: { directory: main }, time: { created: epoch } }];
@@ -179,7 +179,7 @@ function fixture(count = 1, origin = orchOrigin) {
       if (op === 'session.get') return json({ data: sessions.find(s => s.id === params.sessionID) ?? fail('SessionNotFoundError') });
       if (op === 'session.message.get') return messages.get(params.sessionID)?.has(params.messageID) ? json({ data: { id: params.messageID } }) : fail('MessageNotFoundError');
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
-      if (op === 'session.message.list' && params.limit === '1') return json({ data: lastMessages.has(params.sessionID) ? [lastMessages.get(params.sessionID)] : [], cursor: {} });
+      if (op === 'session.message.list' && params.limit === '1' && !params.type) return json({ data: lastMessages.has(params.sessionID) ? [lastMessages.get(params.sessionID)] : [], cursor: {} });
       if (op === 'session.message.list') return json({ data: params.type === 'idle' ? idleMessages : [...(messages.get(params.sessionID) ?? [])].map(id => ({ id })), cursor: {} });
       if (op === 'session.form.list') return json({ data: forms.get(params.sessionID) ?? [] });
       if (op === 'session.permission.list') return json({ data: permissions.get(params.sessionID) ?? [] });
@@ -683,6 +683,111 @@ test('failed orchestrator sends fail the tick without hiding later failed idles'
   assert.equal(await f.runner.tick(false, epoch), false);
   assert.equal(architectSends(f).at(-1)!.args.at(-1), 'orch-notify #0 orchestrator-failed second');
   assert.match(f.output.join('\n'), /#0 error: terminal unavailable/);
+});
+const hour = 60 * 60_000, min5 = 5 * 60_000;
+const orchestratorWakes = (f: ReturnType<typeof fixture>) => architectSends(f).map(c => c.args.at(-1)!).filter(t => /orchestrator-(missing|not-started|stale)/.test(t));
+const orchestratorReads = (f: ReturnType<typeof fixture>) => f.calls.filter(c => c.file === 'opencode2' && ['session.message.list', 'session.inbox.list'].includes(c.args[1]) || c.file === 'journalctl');
+test('missing V2 orchestrator wakes only on the :00 tick, skips every other orchestrator read, and fails the tick', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact'; f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_gone';
+  for (let t = hour; t < 2 * hour; t += min5) assert.equal(await f.runner.tick(false, t + 20_000), false);
+  assert.deepEqual(orchestratorWakes(f), ['orch-notify #0 orchestrator-missing ses_orch_gone; next: orchestrator-start']);
+  assert.equal(orchestratorReads(f).length, 0);
+  assert.match(f.output.join('\n'), /#0 error: Orchestrator session ses_orch_gone does not exist/);
+  await f.runner.tick(false, 2 * hour);
+  assert.equal(orchestratorWakes(f).length, 2);
+  const d = fixture(0); d.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_gone';
+  await d.runner.tick(true, hour);
+  assert.match(d.output.join('\n'), /orch-notify #0 orchestrator-missing ses_orch_gone; next: orchestrator-start \(dry-run\)/);
+});
+test('missing Cursor orchestrator wakes like V2 and ambiguous identity stays a runner error', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f, false); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  for (let t = hour; t < 2 * hour; t += min5) await f.runner.tick(false, t);
+  assert.deepEqual(orchestratorWakes(f), [`orch-notify #0 orchestrator-missing ${c.name}; next: orchestrator-start`]);
+  assert.equal(orchestratorReads(f).length, 0);
+  const a = fixture(0), ca = cursorOrchestrator(a); a.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  a.runner.listChats = async () => ['x', 'y'];
+  a.runner.readTranscript = async () => [...ca.transcripts.values()][0];
+  assert.equal(await a.runner.tick(false, hour), false);
+  assert.match(a.output.join('\n'), /Ambiguous Cursor worker/);
+  assert.deepEqual(orchestratorWakes(a), []);
+});
+test('not-started V2 orchestrator wakes once per hour on the tick in its age window', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.messages.set('ses_orchestrator', new Set());
+  for (let t = epoch; t < epoch + 2 * hour + min5; t += min5) assert.equal(await f.runner.tick(false, t + 5_000), true);
+  assert.deepEqual(orchestratorWakes(f), Array(2).fill('orch-notify #0 orchestrator-not-started ses_orchestrator; next: orchestrator-start'));
+  const read = f.calls.find(c => c.args[1] === 'session.message.list' && c.args.includes('type=user'))!;
+  for (const param of ['type=user', 'order=asc', 'limit=1']) assert.ok(read.args.includes(param));
+  // Exactly the ticks at age 5 and 65 minutes woke the architect.
+  const g = fixture(0); g.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact'; g.messages.set('ses_orchestrator', new Set());
+  for (const age of [0, 5, 10, 15, 60, 65, 70]) await g.runner.tick(false, epoch + age * 60_000);
+  assert.equal(orchestratorWakes(g).length, 2);
+  const say = fixture(0); say.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact'; say.messages.set('ses_orchestrator', new Set(['msg_orch_0_say_1_x']));
+  await say.runner.tick(false, epoch + min5);
+  assert.deepEqual(orchestratorWakes(say), []);
+});
+test('stale V2 orchestrator wakes once per hour per stuck episode, even for an active session', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.live.ses_orchestrator = { type: 'running' };
+  f.inboxes.set('ses_orchestrator', [
+    { id: 'msg_orch_1_stopped_9', time: { created: epoch }, text: 'a' }, { id: 'msg_orch_2_asks_x', time: { created: epoch + 60_000 }, text: 'b' }, { id: 'no-time' }]);
+  for (const age of [0, 10, 14, 15, 20, 25, 60, 75, 80]) assert.equal(await f.runner.tick(false, epoch + age * 60_000), true);
+  assert.deepEqual(orchestratorWakes(f), Array(2).fill('orch-notify #0 orchestrator-stale ses_orchestrator msg_orch_1_stopped_9; next: check the orch orchestrator pane'));
+  const d = fixture(0); d.inboxes.set('ses_orchestrator', [{ id: 'old', time: { created: epoch } }]);
+  await d.runner.tick(true, epoch + 15 * 60_000);
+  assert.match(d.output.join('\n'), /orchestrator-stale ses_orchestrator old; next: check the orch orchestrator pane \(dry-run\)/);
+});
+test('healthy V2 and Cursor orchestrators cause no health wake', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  for (let t = epoch; t < epoch + 3 * hour; t += min5) assert.equal(await f.runner.tick(false, t), true);
+  assert.deepEqual(orchestratorWakes(f), []);
+  const c = fixture(0); cursorOrchestrator(c); c.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  for (let t = hour; t < 3 * hour; t += min5) assert.equal(await c.runner.tick(false, t), true);
+  assert.deepEqual(orchestratorWakes(c), []);
+});
+test('V2 ORCH_ORCHESTRATOR_MODEL keeps tick and say on V2; anthropic is a configuration error', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(await cli(['say', 'orchestrator', 'hello'], f.runner), 0);
+  assert.ok(f.calls.some(c => c.args.includes('session.prompt') && c.args.join(' ').includes('hello')));
+  assert.ok(!f.calls.some(c => ['cursor-agent', 'systemd-run', 'systemctl'].includes(c.file)));
+  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/opus#high';
+  await assert.rejects(a.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
+  const errors: string[] = [];
+  assert.equal(await cli(['say', 'orchestrator', 'x'], a.runner, line => errors.push(line)), 1);
+  assert.match(errors.join('\n'), /ORCH_ORCHESTRATOR_MODEL/);
+});
+test('V2 orchestrator-start creates the session with the env model, sends the start message and opens the pane', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_orchestrator_new'; f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  f.runner.cwd = '/repo/pr-checkout';
+  await f.runner.orchestratorStart();
+  const create = f.calls.find(c => c.args[1] === 'session.create')!;
+  assert.deepEqual(JSON.parse(create.args[create.args.indexOf('--data') + 1]), { id: 'ses_orch_orchestrator_new', location: { directory: main }, model: { providerID: 'opencode-go', id: 'deepseek-v4.1-flash', variant: 'high' } });
+  const prompt = f.calls.find(c => c.args[1] === 'session.prompt')!;
+  const body = JSON.parse(prompt.args[prompt.args.indexOf('--data') + 1]);
+  assert.equal(body.id, 'msg_orch_orchestrator_start');
+  assert.match(body.text, /read \S+\/prompts\/orchestrator.md and AGENTS.md/);
+  const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[1] === 'create')!;
+  assert.ok(terminal.args.includes('opencode2 --session ses_orch_orchestrator_new'));
+  assert.equal(terminal.args[terminal.args.indexOf('--title') + 1], 'orch orchestrator');
+  await assert.rejects(f.runner.orchestratorStart(), /already exists/);
+  assert.equal(f.calls.filter(c => c.args[1] === 'session.create').length, 1);
+});
+test('V2 orchestrator-start completes a not-started session without creating it, and rejects anthropic or an unset model', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  f.messages.set('ses_orchestrator', new Set());
+  await f.runner.orchestratorStart();
+  assert.ok(!f.calls.some(c => c.args[1] === 'session.create'));
+  assert.equal(f.calls.filter(c => c.args[1] === 'session.prompt').length, 1);
+  assert.ok(f.calls.some(c => c.file === '/orca-cli' && c.args[1] === 'create' && c.args.includes('opencode2 --session ses_orchestrator')));
+  const started = fixture(0); started.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  await assert.rejects(started.runner.orchestratorStart(), /already exists/);
+  assert.ok(!started.calls.some(c => c.args[1] === 'session.prompt' || c.args[1] === 'session.create'));
+  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/opus';
+  await assert.rejects(a.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);
+  const u = fixture(0);
+  await assert.rejects(u.runner.orchestratorStart(), /requires ORCH_ORCHESTRATOR_MODEL/);
+  assert.equal(a.calls.length + u.calls.length, 0);
 });
 test('stale escalation wakes before a V2 outage, and a fresh relabel restarts the clock', async () => {
   const f = fixture(0); staleIssue(f, 1, 61); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
@@ -1213,7 +1318,7 @@ test('Cursor orchestrator selection routes history and prompts; V2 remains defau
   v.runner.configureOrchestrator(main);
   await v.runner.prompt('ses_orchestrator', 'v2', 'notice');
   assert.equal(await v.runner.hasMessage('ses_orchestrator', 'v2'), true);
-  for (const value of ['', 'openai/grok', 'cursor/', 'cursor/grok#medium']) {
+  for (const value of ['', 'anthropic/opus', 'anthropic/opus#high', 'cursor/', 'cursor/grok#medium', 'noslash']) {
     const bad = fixture(0); bad.runner.env.ORCH_ORCHESTRATOR_MODEL = value;
     await assert.rejects(bad.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
     await assert.rejects(bad.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);

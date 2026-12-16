@@ -5,7 +5,7 @@ import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate } from './decide.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
 import { parseComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
@@ -76,15 +76,19 @@ export class Runner {
   claude(id: string, directory: string) { return new ClaudeBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME); }
   cursor(id: string, directory: string) { return new CursorBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, this.listChats, this.env.ORCH_ORCHESTRATOR_SESSION); }
   backend(id: string) { return this.workers.get(id) ?? this.v2(id); }
+  // Unset: V2 for tick and say. cursor/<model>: Cursor. Any other provider: V2.
+  // Anthropic models run only through Claude Code, which the orchestrator lacks.
   orchestratorModel(): WorkerModel | undefined {
     const value = this.env.ORCH_ORCHESTRATOR_MODEL;
     if (value === undefined) return;
-    const match = /^cursor\/([^\s/#]+)$/.exec(value);
-    if (!match) throw new Error('ORCH_ORCHESTRATOR_MODEL must be cursor/<model> or unset.');
-    return { providerID: 'cursor', id: match[1] };
+    const model = parseModel(value);
+    if (!model || model.providerID === 'anthropic' || (model.providerID === 'cursor' && (model.variant || model.id.includes('/')))) {
+      throw new Error('ORCH_ORCHESTRATOR_MODEL must be unset, cursor/<model>, or <provider>/<model>[#variant] with a non-anthropic provider.');
+    }
+    return model;
   }
   configureOrchestrator(directory: string) {
-    if (!this.orchestratorModel()) return;
+    if (this.orchestratorModel()?.providerID !== 'cursor') return;
     const id = this.env.ORCH_ORCHESTRATOR_SESSION;
     if (!id) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
     this.workers.set(id, this.cursor(id, directory));
@@ -263,7 +267,7 @@ export class Runner {
         try { await this.wakeEscalated(issue.number, now, dryRun); }
         catch (error) { failIssue(issue.number, error); }
       }
-      try { await this.wakeOrchestratorFailures(now, dryRun, error => failIssue(0, error)); }
+      try { await this.wakeOrchestrator(now, dryRun, error => failIssue(0, error)); }
       catch (error) { failIssue(0, error); }
     }
     const active = scheduled || localTrees.length ? (await this.api('session.active')).data : {};
@@ -367,6 +371,32 @@ export class Runner {
     const age = (now - labeledAt) / (60 * 60_000);
     await this.wakeArchitect(`orch-notify #${number} ${asked ? 'escalated' : 'escalated-stale'} ${event.id} ${age.toFixed(2)}h`, dryRun);
     if (!dryRun) await this.writeGitHub(`${this.repos}/issues/${number}/comments`, 'POST', { body: marker });
+  }
+  // Health of the configured orchestrator: `missing` is evaluated first and, while it
+  // holds, no other orchestrator read runs.
+  async wakeOrchestrator(now: number, dryRun: boolean, fail: (error: unknown) => void) {
+    const session = this.env.ORCH_ORCHESTRATOR_SESSION;
+    if (!session) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
+    const backend = this.backend(session);
+    const record = backend instanceof V2Backend ? await backend.get() : await (backend as CursorBackend).chat();
+    if (!record) {
+      if (missingWindow(now)) await this.wakeArchitect(orchestratorWakeText({ kind: 'missing', session }), dryRun);
+      throw new Error(`Orchestrator session ${session} does not exist; run orchestrator-start.`);
+    }
+    await this.wakeOrchestratorFailures(now, dryRun, fail);
+    if (!(backend instanceof V2Backend)) return;
+    const wake = async (check: () => Promise<Parameters<typeof orchestratorWakeText>[0] | undefined>) => {
+      try {
+        const w = await check();
+        if (w) await this.wakeArchitect(orchestratorWakeText(w), dryRun);
+      } catch (error) { fail(error); }
+    };
+    await wake(async () => inAgeWindow(now - record.time.created, 5) && await backend.notStarted() ? { kind: 'not-started', session } : undefined);
+    await wake(async () => {
+      const queued = (await this.api('session.inbox.list', { sessionID: session })).data.filter((m: any) => m.time?.created !== undefined);
+      const oldest = queued.reduce((a: any, b: any) => !a || b.time.created < a.time.created ? b : a, undefined);
+      return oldest && inAgeWindow(now - oldest.time.created, 15) ? { kind: 'stale', session, entry: oldest.id } : undefined;
+    });
   }
   async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void) {
     const sessionID = this.env.ORCH_ORCHESTRATOR_SESSION;
@@ -757,7 +787,7 @@ export class Runner {
     await this.identity();
     const id = this.env.ORCH_ORCHESTRATOR_SESSION;
     if (!id) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
-    if (this.orchestratorModel()) {
+    if (this.orchestratorModel()?.providerID === 'cursor') {
       const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
       const operator = trees.find(t => t.branch === 'main');
       if (!operator) throw new Error('No operator checkout on main; restore it before sending.');
@@ -787,21 +817,34 @@ export class Runner {
   }
   async orchestratorStart() {
     const model = this.orchestratorModel();
-    if (!model) throw new Error('orchestrator-start requires ORCH_ORCHESTRATOR_MODEL=cursor/<model>.');
+    if (!model) throw new Error('orchestrator-start requires ORCH_ORCHESTRATOR_MODEL; set it in ~/.config/orch/orch.env to cursor/<model> or <provider>/<model>[#variant].');
     const { key } = await this.identity();
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     const operator = trees.find(t => t.branch === 'main');
     if (!operator) throw new Error('No operator checkout on main; restore it before starting.');
     this.configureOrchestrator(operator.path);
-    const id = this.env.ORCH_ORCHESTRATOR_SESSION!;
-    const backend = this.backend(id) as CursorBackend;
-    if (await backend.chat()) throw new Error(`Orchestrator chat already exists for ${id}.`);
-    await this.run(this.orca(), ['--version'], this.cwd);
-    await this.run('cursor-agent', ['--version'], this.cwd);
-    await this.run('systemd-run', ['--version'], this.cwd);
-    await backend.create(model);
+    const id = this.env.ORCH_ORCHESTRATOR_SESSION;
+    if (!id) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
     const cli = `node ${shellWord(orchCli())}`;
-    await this.prompt(id, `msg_${key}_orchestrator_start`, `You are the orch orchestrator; read ${orchPath('prompts/orchestrator.md')} and AGENTS.md and follow them. The relative runner commands in that prompt file run from the orch checkout; they are replaced by these absolute commands, run from this checkout: ${cli} start <N>; ${cli} say <N> "<text>"; ${cli} say orchestrator "<text>". Take no action until a runner notice arrives.`);
+    const instructions = `You are the orch orchestrator; read ${orchPath('prompts/orchestrator.md')} and AGENTS.md and follow them. The relative runner commands in that prompt file run from the orch checkout; they are replaced by these absolute commands, run from this checkout: ${cli} start <N>; ${cli} say <N> "<text>"; ${cli} say orchestrator "<text>". Take no action until a runner notice arrives.`;
+    if (model.providerID === 'cursor') {
+      const backend = this.backend(id) as CursorBackend;
+      if (await backend.chat()) throw new Error(`Orchestrator chat already exists for ${id}.`);
+      await this.run(this.orca(), ['--version'], this.cwd);
+      await this.run('cursor-agent', ['--version'], this.cwd);
+      await this.run('systemd-run', ['--version'], this.cwd);
+      await backend.create(model);
+    } else {
+      const backend = this.v2(id, operator.path);
+      this.workers.set(id, backend);
+      const existing = await backend.get();
+      // A not-started session is the recovery case: skip creation, finish the start.
+      if (existing && !await backend.notStarted()) throw new Error(`Orchestrator session ${id} already exists.`);
+      await this.run(this.orca(), ['--version'], this.cwd);
+      await this.run('opencode2', ['--version'], this.cwd);
+      if (!existing) await backend.create(model);
+    }
+    await this.prompt(id, orchestratorStartID(key), instructions);
     await this.terminal(operator.path, id, 'orch orchestrator');
   }
   async start(number: number, model: WorkerModel) {
