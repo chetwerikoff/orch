@@ -3,8 +3,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { readTranscript } from './backends.ts';
 import type { ReadTranscript, Transcript, WorkerBackend } from './backends.ts';
+import { chatPattern } from './project.ts';
+import { isSmokeStart } from './decide.ts';
 import type { Run } from './runtime.ts';
-import type { WorkerModel } from './start.ts';
+import type { WorkerModel } from './models.ts';
 
 export type ListChats = (path: string) => Promise<string[]>;
 export const listChats: ListChats = async path => {
@@ -25,6 +27,7 @@ type Chat = { id: string; path: string; transcript: Transcript };
 
 export class CursorBackend implements WorkerBackend {
   name: string;
+  key: string;
   directory: string;
   run: Run;
   read: ReadTranscript;
@@ -33,8 +36,8 @@ export class CursorBackend implements WorkerBackend {
   bootstrap?: string;
   model?: WorkerModel;
   orchestratorName?: string;
-  constructor(name: string, directory: string, run: Run, read = readTranscript, home = homedir(), list = listChats, orchestratorName?: string) {
-    this.name = name; this.directory = directory; this.run = run; this.read = read; this.list = list;
+  constructor(name: string, key: string, directory: string, run: Run, read = readTranscript, home = homedir(), list = listChats, orchestratorName?: string) {
+    this.name = name; this.key = key; this.directory = directory; this.run = run; this.read = read; this.list = list;
     this.orchestratorName = orchestratorName;
     this.project = join(home, '.cursor/projects', directory.replace(/^\//, '').replace(/[\/._]/g, '-'), 'agent-transcripts');
   }
@@ -46,7 +49,7 @@ export class CursorBackend implements WorkerBackend {
       if (!transcript) continue;
       const first = firstUser(transcript);
       const name = first && [...text(first).matchAll(/^orch-worker: ([^\r\n]+)$/gm)].map(m => m[1])
-        .find(name => /^ses_orch_\d+(?:_\d+)?$/.test(name) || name === this.orchestratorName);
+        .find(name => chatPattern(this.key).test(name) || name === this.orchestratorName);
       if (name) chats.set(name, [...(chats.get(name) ?? []), { id, path, transcript }]);
     }
     return chats;
@@ -80,8 +83,7 @@ export class CursorBackend implements WorkerBackend {
   async hasMessage(id: string) { return (await this.chat())?.transcript.entries.some(e => messageID(e) === id) ?? false; }
   async smokeStarted(number: number) {
     return (await this.chat())?.transcript.entries.some(e => {
-      const id = messageID(e) ?? '';
-      return id.startsWith(`msg_orch_${number}_smoke_`) && !id.startsWith(`msg_orch_${number}_smoke_fix_`);
+      return isSmokeStart(this.key, number, messageID(e) ?? '');
     }) ?? false;
   }
   async pendingRequests() { await this.chat(); return []; }

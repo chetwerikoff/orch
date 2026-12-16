@@ -1,15 +1,17 @@
-export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'MERGED' | 'ESCALATED';
-export type Session = { id: string; active: boolean; created: number; idle?: number };
+export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
+// `failure` is set when the session's last idle failed; `limit` marks a provider usage limit.
+export type Failure = { reason: string; limit: boolean };
+export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
 export type Request = { id: string; session: string; text: string };
 export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string };
 export type Smoke = { id?: number; head: string; result: 'PASS' | 'FAIL' | 'BLOCKED'; text: string };
 export type Facts = {
-  number: number; now: number; tier: 'T1' | 'T2' | 'T3';
-  worker?: Session; workerIDs?: string[]; merge?: Session; requests: Request[];
+  number: number; now: number; key: string; flow: string; tier: 'T1' | 'T2' | 'T3';
+  worker?: Session; workerIDs?: string[]; workerFallback?: string; merge?: Session; mergeNext?: boolean; requests: Request[];
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
-  statuses: Record<string, string>; escalated?: boolean; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
+  statuses: Record<string, string>; escalated?: boolean; mergeGate?: boolean; mergeReleases?: string[]; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
 };
 export type Action =
   | { kind: 'none' }
@@ -21,15 +23,17 @@ export type Action =
   | { kind: 'escalate'; reason: string; smokeReport?: number };
 export type Decision = { stage: Stage; action: Action };
 const period = 20 * 60_000;
-export const messageID = (n: number, kind: string, key: string | number) => `msg_orch_${n}_${kind}_${key}`;
-export function notice(number: number, kind: string, key: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
-  return { kind: 'notify', id: messageID(number, kind, key), text: `orch-notify #${number} ${kind} ${key}\n${facts.replace(/\s*\n\s*/g, ' ')}` };
+// `key` is the project key; every message ID carries it because V2 message IDs are global.
+export const messageID = (key: string, n: number, kind: string, suffix: string | number) => `msg_${key}_${n}_${kind}_${suffix}`;
+export const isSmokeStart = (key: string, n: number, id: string) => id.startsWith(messageID(key, n, 'smoke', '')) && !id.startsWith(messageID(key, n, 'smoke_fix', ''));
+export function notice(key: string, number: number, kind: string, suffix: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
+  return { kind: 'notify', id: messageID(key, number, kind, suffix), text: `orch-notify #${number} ${kind} ${suffix}\n${facts.replace(/\s*\n\s*/g, ' ')}` };
 }
 // Orchestrator health wakes are stateless: each condition wakes only on the one
 // scheduled tick whose fact age falls in a recurring 5-minute window.
 const minute = 60_000;
-export const orchestratorStartID = 'msg_orch_orchestrator_start';
-export const isOrchestratorSay = (id: string | undefined) => id?.startsWith(messageID(0, 'say', '')) ?? false;
+export const orchestratorStartID = (key: string) => `msg_${key}_orchestrator_start`;
+export const isOrchestratorSay = (key: string, id: string | undefined) => id?.startsWith(messageID(key, 0, 'say', '')) ?? false;
 // Minutes 0-4 of each hour; only the minute :00 tick is scheduled in that range.
 export const missingWindow = (now: number) => Math.floor(now / minute) % 60 < 5;
 // [start + 60k, start + 5 + 60k) minutes, k >= 0.
@@ -44,27 +48,31 @@ export function orchestratorWakeText(w: OrchestratorWake): string {
     : `orch-notify #0 orchestrator-${w.kind} ${w.session}; next: orchestrator-start`;
 }
 export type QueueIssue = { number: number; title: string; state: string; labels: { name: string }[]; pull_request?: unknown };
-export function queueNotice(issues: QueueIssue[], activeCount: number, seen: string[]): Action {
+export function queueNotice(key: string, issues: QueueIssue[], activeCount: number, seen: string[]): Action {
   const ready = issues.filter(i => i.state === 'open' && !i.pull_request && i.labels.some(l => l.name === 'orch:ready') && !i.labels.some(l => ['orch:active', 'orch:escalated'].includes(l.name))).sort((a, b) => a.number - b.number);
   if (activeCount >= 2 || !ready.length) return { kind: 'none' };
-  const n = notice(0, 'queue', `${ready.map(i => i.number).join('-')}_a${activeCount}`, ready.map(i => `#${i.number} ${i.title}`).join('; '));
+  const n = notice(key, 0, 'queue', `${ready.map(i => i.number).join('-')}_a${activeCount}`, ready.map(i => `#${i.number} ${i.title}`).join('; '));
   return seen.includes(n.id) ? { kind: 'none' } : n;
 }
 
 // These candidates also drive the free, local/V2-only read schedule.
-export function noticeCandidates(f: Pick<Facts, 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime'>) {
+export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'workerFallback' | 'localHead' | 'commitTime'>) {
   const notices: { kind: string; key: string | number; text: string }[] = [];
   for (const r of f.requests) notices.push({ kind: 'asks', key: r.id, text: `${r.session}: ${r.text}` });
   const w = f.worker;
-  if (w && !w.active && w.idle !== undefined) notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}` });
+  if (w && !w.active && w.idle !== undefined) {
+    const failed = w.failure ? `; failed ${w.failure.reason}` : '';
+    const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback}` : '';
+    notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}` });
+  }
   if (w?.active && f.localHead && f.commitTime !== undefined) {
     const periods = Math.floor((f.now - Math.max(f.commitTime, w.created)) / period);
     if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${periods}`, text: `${w.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head` });
   }
-  return notices.map(n => ({ ...n, id: messageID(f.number, n.kind, n.key) }));
+  return notices.map(n => ({ ...n, id: messageID(f.key, f.number, n.kind, n.key) }));
 }
 
-export function shouldReadGitHub(f: Pick<Facts, 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime' | 'seen'>): boolean {
+export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'workerFallback' | 'localHead' | 'commitTime' | 'seen'>): boolean {
   if (Math.floor(f.now / 60_000) % 5 === 0) return true;
   if (f.worker?.idle !== undefined && !f.worker.active && f.now >= f.worker.idle && f.now - f.worker.idle < 120_000) return true;
   return noticeCandidates(f).some(n => n.kind === 'asks' && !f.seen.includes(n.id));
@@ -74,7 +82,7 @@ export function decide(f: Facts): Decision {
   const none: Action = { kind: 'none' };
   const out = (stage: Stage, action: Action = none): Decision => ({ stage, action });
   const prompt = (stage: Stage, reason: string, text: string): Decision => {
-    const id = messageID(f.number, reason, f.pr!.head);
+    const id = messageID(f.key, f.number, reason, f.pr!.head);
     return out(stage, f.seen.includes(id) ? none : { kind: 'prompt', id, text });
   };
   let d: Decision;
@@ -116,12 +124,20 @@ export function decide(f: Facts): Decision {
         ? out('ESCALATED', { kind: 'escalate', reason: 'Smoke failed twice; operator decision required.' })
         : prompt('FIXING', 'smoke_fix', `Fix orch-smoke-report failure on PR #${p.number}, head ${p.head}; push the fix.`);
     } else if (!pass) {
-      d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as docs/flow.md specifies.`);
+      d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as ${f.flow} specifies.`);
     } else if (p.behind || p.conflict) {
       d = prompt('FIXING', 'base', `PR #${p.number} is behind main or conflicts. Update this branch from main, resolve conflicts, and push.`);
-    } else if (!f.merge) d = out('READY', { kind: 'merge' });
+    } else if (!f.merge) {
+      // The gate holds only the merge dispatch; every earlier branch above ran unchanged.
+      if (f.mergeGate && !f.mergeReleases?.includes(p.head)) {
+        const n = notice(f.key, f.number, 'held', p.head, `Issue #${f.number} PR #${p.number} head ${p.head} is held by orch:merge-gate. Release condition is in the Issue Decisions. To release, post this PR comment as an authorized author: "orch-merge-release" on the first line, then "head-sha: ${p.head}" on the second.`);
+        d = out('HELD', f.seen.includes(n.id) ? none : n);
+      } else d = out('READY', { kind: 'merge' });
+    }
     else if (f.merge.active) d = out('READY');
-    else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped but PR is not merged; orchestrator must inspect.` });
+    // A usage limit moves to the next configured merge model; any other stop escalates.
+    else if (f.merge.failure?.limit && f.mergeNext) d = out('READY', { kind: 'merge' });
+    else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped${f.merge.failure ? ` (failed ${f.merge.failure.reason})` : ''} but PR is not merged; orchestrator must inspect.` });
     // A posted review whose status write was interrupted needs only status repair.
     if (d.stage !== 'REVIEW' && last.some(r => r.head === p.head && f.statuses[`orch-review/${r.reviewer}`] !== (r.result === 'NO_FINDINGS' ? 'success' : 'failure'))) {
       d = out('REVIEW', { kind: 'review', round, reviewers: [] });

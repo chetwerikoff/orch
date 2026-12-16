@@ -5,7 +5,7 @@ import type { Transcript } from './backends.ts';
 import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
 import { parseStartArgs } from './start.ts';
-import { decide } from './decide.ts';
+import { decide, noticeCandidates } from './decide.ts';
 
 const directory = '/repo/issue-1';
 const name = 'ses_orch_1';
@@ -32,6 +32,7 @@ function fixture() {
       return '';
     }
     if (file === 'git') {
+      if (args[0] === 'remote') return 'https://github.com/chetwerikoff/orch.git\n';
       if (args[0] === 'worktree') return `worktree ${directory}\nHEAD abc\nbranch refs/heads/orch/1\n`;
       if (args[0] === 'show') return 'abc 1794009600';
     }
@@ -58,7 +59,7 @@ function fixture() {
     throw new Error(`Unexpected ${file} ${args.join(' ')}`);
   };
   const read = async (path: string) => transcripts.get(path);
-  const backend = (n = name) => new ClaudeBackend(n, directory, run, read, '/home/test');
+  const backend = (n = name) => new ClaudeBackend(n, 'orch', directory, run, read, '/home/test');
   const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read);
   const save = (entries: any[], n = name, mtime = 12345) => transcripts.set(backend(n).path, { entries, mtime });
   return { transcripts, units, calls, v2, backend, runtime, save };
@@ -67,7 +68,7 @@ function fixture() {
 test('Claude uses a fixed UUIDv5 and encodes every nonalphanumeric worktree character', () => {
   assert.equal(claudeUUID(name), 'f45e3966-49d1-52e9-a9da-7a8f3efec350');
   assert.notEqual(claudeUUID(name), claudeUUID(`${name}_2`));
-  const b = new ClaudeBackend(name, '/repo/a.b_c d', async () => '', async () => undefined, '/home/test');
+  const b = new ClaudeBackend(name, 'orch', '/repo/a.b_c d', async () => '', async () => undefined, '/home/test');
   assert.equal(b.path, `/home/test/.claude/projects/-repo-a-b-c-d/${claudeUUID(name)}.jsonl`);
 });
 
@@ -167,14 +168,14 @@ test('inactive Claude orch-ask blocks CI-done and yields asks; active mid-turn l
 
 test('provider selects backend, Claude preflight and journal terminal; next start shares suffixes', async () => {
   const f = fixture();
-  await f.runtime().start(1, parseStartArgs(['1', '--model', 'anthropic/sonnet#high']).model);
+  await f.runtime().start(1, parseStartArgs(['1', '--model', 'anthropic/sonnet#high'], {}).model);
   assert.ok(f.calls.some(c => c.file === 'claude' && c.args[0] === '--version'));
   assert.ok(f.calls.some(c => c.file === 'systemd-run' && c.args[0] === '--version'));
   assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[0] === '--version'));
   const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[0] === 'terminal')!;
-  assert.ok(terminal.args.some(a => a.startsWith(`journalctl --user -f -o cat -u ${f.backend().unit} | jq -rR --unbuffered -f '`) && a.endsWith(`/scripts/runner/claude-log.jq'`)));
+  assert.ok(terminal.args.some(a => a.startsWith(`journalctl --user -f -n all -o json --all -u ${f.backend().unit} | jq -nrR --unbuffered -f '`) && a.endsWith(`/scripts/runner/claude-log.jq'`)));
   assert.ok(terminal.args.includes('identity:exact-native-identity'));
-  await f.runtime().start(1, parseStartArgs(['1', '--model', 'other/model']).model);
+  await f.runtime().start(1, parseStartArgs(['1', '--model', 'other/model'], {}).model);
   assert.equal(f.v2.at(-1).id, `${name}_2`);
   assert.deepEqual(f.v2.at(-1).model, { providerID: 'other', id: 'model' });
 });
@@ -194,11 +195,36 @@ test('runner sends no ordinary Claude prompt while active, retries after exit', 
 
 test('Claude unit transport failures do not authorize prompt delivery', async () => {
   const calls: string[] = [];
-  const b = new ClaudeBackend(name, directory, async file => {
+  const b = new ClaudeBackend(name, 'orch', directory, async file => {
     calls.push(file);
     throw Object.assign(new Error('user bus unavailable'), { code: 1 });
   }, async () => undefined);
   await b.create(model);
   await assert.rejects(b.prompt('start', 'work'), /user bus unavailable/);
   assert.deepEqual(calls, ['systemctl']);
+});
+
+test('start without --model uses ORCH_WORKER_MODEL; an anthropic value selects Claude Code', async () => {
+  const f = fixture();
+  const { model } = parseStartArgs(['1'], { ORCH_WORKER_MODEL: 'anthropic/claude-sonnet-5-5#high' });
+  await f.runtime().start(1, model);
+  const launch = f.calls.find(c => c.file === 'systemd-run' && c.args.includes('claude'))!;
+  assert.deepEqual(launch.args.slice(launch.args.indexOf('--model'), launch.args.indexOf('--model') + 4), ['--model', 'claude-sonnet-5-5', '--effort', 'high']);
+  assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[1] === 'session.create'));
+});
+
+test('a Claude transcript ending in the rate_limit API error before metadata entries names the reason and the fallback command', async () => {
+  const f = fixture();
+  const error = { type: 'assistant', uuid: 'e1', isApiErrorMessage: true, error: 'rate_limit', message: { content: [{ type: 'text', text: "You've hit your weekly limit" }] } };
+  const facts = async (entries: any[]) => {
+    f.save(entries);
+    const r = f.runtime(); r.env.ORCH_WORKER_FALLBACK_MODEL = 'zai-coding-plan/glm-5.4#high';
+    const state = await r.localFacts(1, { path: directory, head: 'abc' }, 12346, {}, []);
+    return noticeCandidates(state).find(n => n.kind === 'stopped')!.text;
+  };
+  assert.equal(await facts([user('start'), error, { type: 'cost-state' }, { type: 'last-prompt' }]),
+    'ses_orch_1 idle since 12345; failed rate_limit; usage limit: relaunch with start 1 --model zai-coding-plan/glm-5.4#high');
+  // The error is only the marker while it is the last assistant/user entry.
+  assert.equal(await facts([user('start'), error, user('retry'), { type: 'cost-state' }]), 'ses_orch_1 idle since 12345');
+  assert.equal(await facts([user('start'), { ...error, error: 'authentication_failed' }]), 'ses_orch_1 idle since 12345; failed authentication_failed');
 });

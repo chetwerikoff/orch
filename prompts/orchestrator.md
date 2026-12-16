@@ -21,6 +21,18 @@ rules do not settle go to the architect (duty 4).
    with `node scripts/runner/cli.ts start <N>` once the runner exists.
 2. **Runner notices** (`orch-notify #<N> <kind> <key>`, queued into this session):
    - `escalated`: handle as an escalation (duty 4).
+   - `held`: the Issue's PR carries `orch:merge-gate` and waits for a release at
+     that head. Read the release condition in the Issue's Decisions. Only when it
+     is observable and met, post the release comment on the PR yourself (two
+     lines: `orch-merge-release`, then `head-sha: <full 40-hex head>`). Otherwise
+     escalate (duty 4); the architect or operator posts the release, and you
+     resume with `runner start <N>`. Never release for an unstated or unmet
+     condition, or for "operator only".
+   - `runner-failed` (sent by the machine OnFailure hook): the failure is yours. Read
+     `journalctl --user -u orch-runner.service` and restore an operational cause: a
+     transient GitHub or Orca error clears on the next tick; an operator checkout off
+     `main` is switched back only when its tree is clean, never discarding work.
+     Escalate to the architect only a runner code defect or an unknown cause.
    - `queue`: admit ready Issues up to the slot limit (duty 1).
    - `review-outage`: inspect the cause and escalate when it will not clear by itself; one notice per key means no second reminder, while the runner keeps retrying reviews.
    - `stopped`: read the worker's last messages. Unfinished work: tell it what to
@@ -39,12 +51,16 @@ rules do not settle go to the architect (duty 4).
      the Issue, the PR, and the open findings; after that
      escalate. Two steps you
    gave for the same problem without effect: escalate, no third attempt.
-3. **Model limit.** Workers run `openai/gpt-6.1-sol`. When one fails on a
-   provider usage or rate limit, relaunch it on `zai-coding-plan/glm-5.3` (variant
-   `high`) and log the switch. A GPT reviewer failing on a limit: escalate; the
-   architect switches the reviewer model.
+3. **Model limit.** A `stopped` notice that names a usage limit also names the
+   command `start <N> --model <fallback>`; run that command and log the switch. The
+   runner already moves a merge agent or GPT reviewer to its next model; a
+   `review-outage` after that fallback: escalate.
 4. **Escalations** (`orch:escalated`, `orch-escalation` comment): decide when the
-   Issue and code settle it. Otherwise escalate to the architect: remove
+   Issue and code settle it. Otherwise escalate to the architect, and only a judgment
+   question: a spec defect or contradiction, a merge or semantic conflict you cannot
+   settle from the Issue and code, a disputed review finding, unclear CI, scope, a smoke
+   dispute, overlapping PRs. Never escalate routine the runner or you handle (usage
+   limits, relaunches, retries, reviewer outages that clear by themselves). To escalate: remove
    `orch:active`, add `orch:escalated`, post `orch-escalation` with the stage, what
    you tried, and your proposed decision. The architect answers in an
    `orch-architect-decision` comment; on your next wake apply it and resume with

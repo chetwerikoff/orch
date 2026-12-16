@@ -30,6 +30,7 @@ function fixture() {
     }
     if (file === 'systemd-run') { units.add(args[args.indexOf('--unit') + 1]); return ''; }
     if (file === 'git') {
+      if (args[0] === 'remote') return 'https://github.com/chetwerikoff/orch.git\n';
       if (args[0] === 'worktree') return `worktree ${directory}\nHEAD abc\nbranch refs/heads/orch/1\n`;
       if (args[0] === 'show') return 'abc 1794009600';
     }
@@ -51,15 +52,15 @@ function fixture() {
     }
     throw new Error(`Unexpected ${file} ${args.join(' ')}`);
   };
-  const backend = (n = name) => new CursorBackend(n, directory, run, read, '/home/test', list);
+  const backend = (n = name) => new CursorBackend(n, 'orch', directory, run, read, '/home/test', list);
   const save = (id = uuid, entries = [initial()]) => transcripts.set(`${backend().project}/${id}/${id}.jsonl`, { entries, mtime: 12345, birthtime: 1000 });
   const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read, list);
   return { backend, save, runtime, calls, units, v2 };
 }
 
 test('Cursor model selection, variant rejection, create-chat and journal terminal', async () => {
-  assert.deepEqual(parseStartArgs(['1', '--model', `cursor/${model.id}`]).model, model);
-  assert.throws(() => parseStartArgs(['1', '--model', 'cursor/opus#high']), /do not accept/);
+  assert.deepEqual(parseStartArgs(['1', '--model', `cursor/${model.id}`], {}).model, model);
+  assert.throws(() => parseStartArgs(['1', '--model', 'cursor/opus#high'], {}), /do not accept/);
   const f = fixture();
   const r = f.runtime();
   await r.start(1, model);
