@@ -20,10 +20,19 @@ There is no runner state file.
 - `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID or
   Cursor first-user `orch-worker:` identity in the operator checkout on `main`).
   Notices queue there; the runner never answers a form or permission request.
-- `ORCH_ORCHESTRATOR_MODEL`: unset preserves V2; `cursor/<model>` selects Cursor
-  Agent. Any other value makes `tick` and `orchestrator-start` fail with a
-  configuration error. Cursor uses its saved `orch-worker-model:` on later
-  prompts; changing the variable does not change an existing chat's model.
+- `ORCH_ORCHESTRATOR_MODEL` (operator value in `~/.config/orch/orch.env`; no
+  orchestrator model literal lives in code). Every reader (`tick`, `say
+  orchestrator`, `orchestrator-start`) applies one contract:
+  - unset: V2 for `tick` and `say`; `orchestrator-start` fails and asks to set it;
+  - `cursor/<model>`: Cursor Agent. Cursor uses its saved `orch-worker-model:` on
+    later prompts; changing the variable does not change an existing chat's model;
+  - `anthropic/<model>[#variant]`: a configuration error everywhere (`tick`
+    fails too). Anthropic models run only through Claude Code, which the
+    orchestrator lacks;
+  - any other `<provider>/<model>[#variant]`: V2 for `tick`, `say` and
+    `orchestrator-start`. It sets the model only when `orchestrator-start` creates
+    the session; an existing session keeps its own model;
+  - `orchestrator-chat` stays Cursor-only.
 - `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle, read
   by the runner unit from `EnvironmentFile=-%h/.config/orch/architect.env`.
   The architect refreshes that file after a reboot; it is operator configuration.
@@ -72,19 +81,26 @@ After a provider usage limit, the orchestrator uses
 `--model zai-coding-plan/glm-5.3#high`. There is no model auto-detection or retry
 change.
 
-`orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL=cursor/<model>` and a new
-`ORCH_ORCHESTRATOR_SESSION`. It refuses an existing chat, otherwise creates it in
-the operator checkout on `main`, prompts it to read the orchestrator instructions
-and wait for runner notices, and opens an Orca terminal titled `orch orchestrator`
-running `node scripts/runner/cli.ts orchestrator-chat`. Its identity is not a
-worker (`ses_orch_<N>[_k]`). After merge and adoption, the operator sets
-`ORCH_ORCHESTRATOR_MODEL=cursor/grok-4.7-medium` and the new session name in the
-runner unit, then runs this command. Until the chat exists, notices fail with
-`No Cursor transcript` and retry; unsetting the model returns to V2. No history
-is migrated.
+`orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL` (contract above) and a new
+`ORCH_ORCHESTRATOR_SESSION`; it works for V2 and Cursor and always sends the start
+message `msg_orch_orchestrator_start` (read the orchestrator instructions, wait
+for runner notices) and opens an Orca terminal titled `orch orchestrator` in the
+operator checkout on `main`.
+
+- Cursor (`cursor/<model>`): refuses an existing chat, otherwise creates it; the
+  pane runs `node scripts/runner/cli.ts orchestrator-chat`. The identity is not a
+  worker (`ses_orch_<N>[_k]`). Until the chat exists, notices fail with
+  `No Cursor transcript` and retry. No history is migrated.
+- V2 (any other non-anthropic provider): creates the V2 session
+  `ORCH_ORCHESTRATOR_SESSION` with that model in the operator checkout; the pane
+  runs `opencode2 --session <id>`. It refuses an existing session, except a
+  `not-started` one (see [Architect wakes](#architect-wakes)): then it skips
+  creation and only sends the start message and opens the pane. This recovers a
+  partial start and answers the `not-started` wake. The start message is
+  idempotent by ID.
 
 `say orchestrator "<text>"` sends to `ORCH_ORCHESTRATOR_SESSION` through the
-configured backend (V2 queues the message when the model is unset). For Cursor,
+configured backend (V2 queues the message unless the model selects Cursor). For Cursor,
 it waits for the same transient unit used by the runner to stop, polling every
 2 seconds for up to 10 minutes; a timeout exits 1 without sending.
 
@@ -260,6 +276,29 @@ For a Cursor orchestrator, the source is instead the user journal for
 architect with their journal timestamp as the failure ID, using the same
 half-open window. This survives `--collect` unloading the failed unit; it does
 not use `systemctl show`'s lost result. Wakes still go to the architect terminal.
+
+Orchestrator health wakes (scheduled ticks only, configured backend only) run
+before the failure scan above. All are stateless time windows over facts the
+backend returns; no marker, file or store is added, and a wake that repeats
+means the restore has not happened yet. `next:` names the architect's action.
+
+| Condition | Fact | Wakes when | Text |
+| --- | --- | --- | --- |
+| `missing` | no session/chat named `ORCH_ORCHESTRATOR_SESSION` (V2 `session.get` not found; Cursor `chat()` finds none; an ambiguous Cursor identity is a runner error, not `missing`) | the tick falls in minutes 0-4 of the hour, i.e. the :00 tick | `orch-notify #0 orchestrator-missing <session>; next: orchestrator-start` |
+| `not-started` (V2 only) | no `msg_orch_orchestrator_start` message, and the first user message is not a `say orchestrator` message | the session's `time.created` age is in `[5 + 60k, 10 + 60k)` minutes, k >= 0 | `orch-notify #0 orchestrator-not-started <session>; next: orchestrator-start` |
+| `stale` (V2 only) | the session inbox holds a notice whose `time.created` is 15 minutes old or more, active session or not (a turn stuck retrying a usage limit counts) | the oldest inbox entry's age is in `[15 + 60k, 20 + 60k)` minutes | `orch-notify #0 orchestrator-stale <session> <oldest inbox entry id>; next: check the orch orchestrator pane` |
+
+`missing` is evaluated first; while it holds, the tick skips the
+`orchestrator-failed`, `not-started` and `stale` reads, and fails with an error
+(a configuration fault). Its latency is up to one hour. `stale` keys on the oldest
+inbox entry, so several queued notices wake once per hour per stuck episode. A
+Cursor chat cannot exist without its first `orch-worker:` message, and Cursor
+`stale` is not detected. A failed orchestrator turn (including a usage limit that
+ends it) is already `orchestrator-failed`. Architect duty 5 in
+[prompts/architect.md](../prompts/architect.md) owns the response.
+
+The 55-minute architect review prompt that runs this duty is the user timer
+`orch-architect-review.timer`; it is machine configuration, not tracked here.
 
 Both notices use `$ORCA_CLI_COMMAND terminal send --terminal
 "$ORCH_ARCHITECT_TERMINAL" --enter --json --text "<text>"`. JSON `"ok": true`

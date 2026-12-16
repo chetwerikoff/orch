@@ -25,6 +25,24 @@ export const messageID = (n: number, kind: string, key: string | number) => `msg
 export function notice(number: number, kind: string, key: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
   return { kind: 'notify', id: messageID(number, kind, key), text: `orch-notify #${number} ${kind} ${key}\n${facts.replace(/\s*\n\s*/g, ' ')}` };
 }
+// Orchestrator health wakes are stateless: each condition wakes only on the one
+// scheduled tick whose fact age falls in a recurring 5-minute window.
+const minute = 60_000;
+export const orchestratorStartID = 'msg_orch_orchestrator_start';
+export const isOrchestratorSay = (id: string | undefined) => id?.startsWith(messageID(0, 'say', '')) ?? false;
+// Minutes 0-4 of each hour; only the minute :00 tick is scheduled in that range.
+export const missingWindow = (now: number) => Math.floor(now / minute) % 60 < 5;
+// [start + 60k, start + 5 + 60k) minutes, k >= 0.
+export const inAgeWindow = (age: number, startMinutes: number) => {
+  const offset = age - startMinutes * minute;
+  return offset >= 0 && offset % (60 * minute) < 5 * minute;
+};
+export type OrchestratorWake = { kind: 'missing' | 'not-started'; session: string } | { kind: 'stale'; session: string; entry: string };
+export function orchestratorWakeText(w: OrchestratorWake): string {
+  return w.kind === 'stale'
+    ? `orch-notify #0 orchestrator-stale ${w.session} ${w.entry}; next: check the orch orchestrator pane`
+    : `orch-notify #0 orchestrator-${w.kind} ${w.session}; next: orchestrator-start`;
+}
 export type QueueIssue = { number: number; title: string; state: string; labels: { name: string }[]; pull_request?: unknown };
 export function queueNotice(issues: QueueIssue[], activeCount: number, seen: string[]): Action {
   const ready = issues.filter(i => i.state === 'open' && !i.pull_request && i.labels.some(l => l.name === 'orch:ready') && !i.labels.some(l => ['orch:active', 'orch:escalated'].includes(l.name))).sort((a, b) => a.number - b.number);
