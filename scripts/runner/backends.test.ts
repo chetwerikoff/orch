@@ -172,7 +172,7 @@ test('provider selects backend, Claude preflight and journal terminal; next star
   assert.ok(f.calls.some(c => c.file === 'systemd-run' && c.args[0] === '--version'));
   assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[0] === '--version'));
   const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[0] === 'terminal')!;
-  assert.ok(terminal.args.some(a => a.startsWith(`journalctl --user -f -o cat -u ${f.backend().unit} | jq -rR --unbuffered -f '`) && a.endsWith(`/scripts/runner/claude-log.jq'`)));
+  assert.ok(terminal.args.some(a => a.startsWith(`journalctl --user -f -n all -o json --all -u ${f.backend().unit} | jq -nrR --unbuffered -f '`) && a.endsWith(`/scripts/runner/claude-log.jq'`)));
   assert.ok(terminal.args.includes('identity:exact-native-identity'));
   await f.runtime().start(1, parseStartArgs(['1', '--model', 'other/model'], {}).model);
   assert.equal(f.v2.at(-1).id, `${name}_2`);

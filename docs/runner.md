@@ -184,9 +184,11 @@ after it stops. This is also how the orchestrator answers `orch-ask` requests.
 
 Claude runs with `--output-format stream-json --verbose`, so the journal carries
 every step, not only the final answer. The visible Orca terminal runs
-`journalctl --user -f -o cat -u orch-claude-<uuid>` piped through
-`jq -rR --unbuffered -f scripts/runner/claude-log.jq`: one line per text, tool
-call, and tool result. Raw events stay in the journal.
+`journalctl --user -f -n all -o json --all -u orch-claude-<uuid>` piped through
+`jq -nrR --unbuffered -f scripts/runner/claude-log.jq`: time-stamped, colored
+lines per text, tool call, and tool result, with paths relative to the worktree;
+systemd noise is hidden except a failed unit. Formatting is local and costs no
+tokens. Raw events stay in the journal.
 Interrupt a hung worker with `systemctl --user stop orch-claude-<uuid>`, then send
 its next step with `say`, or explicitly relaunch with `start --model anthropic/...`.
 Never open interactive `claude --resume` on a worker: two processes must not
