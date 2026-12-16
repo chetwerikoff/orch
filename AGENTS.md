@@ -120,7 +120,9 @@ Its findings go through the editor dispositions in
 
 Work in the assigned isolated worktree from the current Issue and exact target.
 Run the task's checks and affected tests; older-head results do not prove the
-current head. The [execution flow](docs/flow.md) owns runner transitions,
+current head. Commit every regression test you write and never delete or weaken
+an existing test to make a check pass; change nothing outside the Issue scope.
+The [execution flow](docs/flow.md) owns runner transitions,
 current-head CI → review → smoke, round caps, and relaunch behavior. Worker
 completion is the PR leaving draft; a report cannot substitute for it.
 
