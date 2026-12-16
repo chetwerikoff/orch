@@ -326,12 +326,17 @@ export class Runner {
   async wakeEscalated(number: number, now: number, dryRun: boolean) {
     const events = await this.pages(`repos/chetwerikoff/orch/issues/${number}/events`);
     const event = events.filter(e => e.event === 'labeled' && e.label?.name === 'orch:escalated').at(-1);
-    if (!event || now - Date.parse(event.created_at) <= 60 * 60_000) return;
+    if (!event) return;
+    const labeledAt = Date.parse(event.created_at);
     const marker = `orch-architect-wake ${event.id}`;
     const comments = await this.pages(`repos/chetwerikoff/orch/issues/${number}/comments`);
+    // The orchestrator's own escalation (a later authorized orch-escalation comment) wakes at once;
+    // otherwise the orchestrator gets an hour to settle it.
+    const asked = comments.some(c => authorizedComment(c) && /^orch-escalation\r?\n/.test(c.body) && Date.parse(c.created_at) > labeledAt);
+    if (!asked && now - labeledAt <= 60 * 60_000) return;
     if (comments.some(c => authorizedComment(c) && c.body.trim() === marker)) return;
-    const age = (now - Date.parse(event.created_at)) / (60 * 60_000);
-    await this.wakeArchitect(`orch-notify #${number} escalated-stale ${event.id} ${age.toFixed(2)}h`, dryRun);
+    const age = (now - labeledAt) / (60 * 60_000);
+    await this.wakeArchitect(`orch-notify #${number} ${asked ? 'escalated' : 'escalated-stale'} ${event.id} ${age.toFixed(2)}h`, dryRun);
     if (!dryRun) await this.writeGitHub(`repos/chetwerikoff/orch/issues/${number}/comments`, 'POST', { body: marker });
   }
   async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void) {
