@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
-import { parseComments, authorizedComment, escalatedSmokeReports, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
+import { parseComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
@@ -193,6 +193,7 @@ export class Runner {
     f.tier = tierOf(issue.body);
     f.smokeNotApplicable = smokeNotApplicable(issue.body);
     f.escalated = issue.labels.some((l: any) => l.name === 'orch:escalated');
+    f.mergeGate = issue.labels.some((l: any) => l.name === 'orch:merge-gate');
     const prs = await this.pages(`${this.repos}/pulls?state=all&head=${owner}:orch/${f.number}`);
     const candidate = prs.find(p => p.state === 'open') ?? prs.find(p => p.merged_at);
     if (!candidate) return;
@@ -205,6 +206,10 @@ export class Runner {
     }
     const comments = await this.pages(`${this.repos}/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
+    if (f.mergeGate) {
+      f.mergeReleases = mergeReleases(comments);
+      await this.remember(f, this.env.ORCH_ORCHESTRATOR_SESSION, [messageID(f.number, 'held', p.head.sha)]);
+    }
     if (f.smokes.some(s => s.result === 'BLOCKED')) {
       f.escalatedSmokeReports = escalatedSmokeReports(await this.pages(`${this.repos}/issues/${f.number}/comments`));
     }

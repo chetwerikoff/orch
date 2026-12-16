@@ -1635,6 +1635,82 @@ test('review r1: a member already contained in main is dropped, not merged as a 
   assert.ok(![...two.remoteRefs.keys()].some(k => k.startsWith('refs/heads/orch/train/')));
   assert.deepEqual(two.pushes, []);
 });
+const release = (head: string) => `orch-merge-release\nhead-sha: ${head}`;
+const gate = (f: ReturnType<typeof fixture>, n: number) => f.issues.get(n)!.labels.push({ name: 'orch:merge-gate' });
+const mergeSessions = (f: ReturnType<typeof fixture>) => f.sessions.filter(s => s.id.includes('_merge_'));
+test('merge gate: without the label READY merges as today', async () => {
+  const f = fixture(1);
+  const h = readyPR(f, 1);
+  await f.runner.tick(false, epoch);
+  assert.ok(f.sessions.some(s => s.id === `ses_orch_1_merge_${h.slice(0, 7)}`));
+});
+test('merge gate: HELD sends one notice per head, starts no merge session, and ignores bad releases', async () => {
+  const f = fixture(1);
+  const h = readyPR(f, 1); gate(f, 1);
+  await f.runner.tick(false, epoch);
+  assert.match(f.output.join('\n'), /#1 HELD/);
+  const notices = () => (f.inboxes.get('ses_orchestrator') ?? []).filter((m: any) => m.id === `msg_orch_1_held_${h}`);
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0].text, new RegExp(`#1 held ${h}`));
+  assert.match(notices()[0].text, /orch-merge-release/);
+  assert.equal(mergeSessions(f).length, 0);
+  const old = 'c'.repeat(40);
+  f.comments.get(101)!.push(trustedComment(release(old)),
+    { body: release(h), user: { login: 'stranger' }, author_association: 'NONE' });
+  await f.runner.tick(false, epoch);
+  await f.runner.tick(false, epoch);
+  assert.equal(notices().length, 1);
+  assert.equal(mergeSessions(f).length, 0);
+  assert.equal(f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'), true); // keeps its slot
+});
+test('merge gate: a release for the current head leads to the normal merge; a new head needs a new release', async () => {
+  const f = fixture(1);
+  const h = readyPR(f, 1); gate(f, 1);
+  f.comments.get(101)!.push(trustedComment(release(h)));
+  await f.runner.tick(false, epoch);
+  assert.ok(f.sessions.some(s => s.id === `ses_orch_1_merge_${h.slice(0, 7)}`));
+  const g = fixture(1);
+  const h1 = readyPR(g, 1); gate(g, 1);
+  g.comments.get(101)!.push(trustedComment(release(h1)));
+  const h2 = readyPR(g, 1, shaFor('head-1-new'));
+  g.comments.get(101)!.push(trustedComment(`orch-review\nhead-sha: ${h2}\nreviewer: gpt\nround: 1\nresult: NO_FINDINGS\nNO_FINDINGS`));
+  await g.runner.tick(false, epoch);
+  assert.match(g.output.join('\n'), /#1 HELD/);
+  assert.equal(mergeSessions(g).length, 0);
+  assert.equal((g.inboxes.get('ses_orchestrator') ?? []).filter((m: any) => m.id === `msg_orch_1_held_${h2}`).length, 1);
+});
+test('merge gate: a held PR behind main still gets the base-update prompt', async () => {
+  const f = fixture(1);
+  readyPR(f, 1); gate(f, 1);
+  f.prs.get(1)!.mergeable_state = 'behind';
+  await f.runner.tick(false, epoch);
+  assert.match(f.output.join('\n'), /#1 FIXING/);
+  assert.equal(f.inboxes.get('ses_orch_1')!.length, 1);
+  assert.match(f.inboxes.get('ses_orch_1')![0].id, /_base_/);
+  assert.equal(mergeSessions(f).length, 0);
+});
+test('merge gate: a held PR joins no new train and deletes a train that holds it; a released one joins', async () => {
+  const f = fixture(2);
+  readyPR(f, 1); readyPR(f, 2); gate(f, 2);
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(trainPushes(f), []);
+  assert.ok(![...f.remoteRefs.keys()].some(k => k.startsWith('refs/heads/orch/train/')));
+  assert.ok(f.sessions.some(s => s.id === `ses_orch_1_merge_${f.prs.get(1)!.head.sha.slice(0, 7)}`)); // ungated #1 merges alone
+  assert.ok(!f.sessions.some(s => s.id.startsWith('ses_orch_2_merge')));
+  const existing = fixture(2);
+  readyPR(existing, 1); readyPR(existing, 2);
+  const t = makeTrain(existing, [1, 2]);
+  existing.checkRuns.set(t.tip, []);
+  gate(existing, 2);
+  await existing.runner.tick(false, epoch);
+  assert.ok(trainPushes(existing).includes(`push origin --delete refs/heads/${t.name}`));
+  const released = fixture(2);
+  const r1 = readyPR(released, 1), r2 = readyPR(released, 2); gate(released, 1); gate(released, 2);
+  released.comments.get(101)!.push(trustedComment(release(r1)));
+  released.comments.get(102)!.push(trustedComment(release(r2)));
+  await released.runner.tick(false, epoch);
+  assert.deepEqual(trainPushes(released), [`push origin ${shaFor(`merge-${shaFor(`merge-${base}-${r1}`)}-${r2}`)}:refs/heads/orch/train/bbbbbbb/1-2`]);
+});
 
 // --- ORCH_* model environment contract (orch#46) ---
 const limitIdle = (type = 'provider.chatgpt-limit') => ({ id: 'idle_1', type: 'idle', outcome: 'failed', error: { type, message: 'limit' }, time: { created: epoch } });

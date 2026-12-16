@@ -53,7 +53,7 @@ There is no runner state file.
 - `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle, read
   by the runner unit from `EnvironmentFile=-%h/.config/orch/architect.env`.
   The architect refreshes that file after a reboot; it is operator configuration.
-- GitHub labels `orch:ready`, `orch:active`, and `orch:escalated` must exist. Create
+- GitHub labels `orch:ready`, `orch:active`, `orch:escalated`, and `orch:merge-gate` must exist. Create
   each once with `gh label create <label>` if needed.
   The GitHub credential needs Issues/PR/comment/status writes, and `workflow`
   scope when publishing the required CI workflow.

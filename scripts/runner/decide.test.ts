@@ -230,3 +230,29 @@ test('train candidate is the pre-notice merge decision with behind and conflict 
   assert.equal(trainCandidate(draft), false);
   assert.equal(trainCandidate(facts({ ...reviewed, smokes: [pass], pr: undefined })), false);
 });
+test('merge gate holds only the merge result, once per head, and only for an unreleased exact head', () => {
+  const pass = { head: 'abc', result: 'PASS' as const, text: 'ok' };
+  const gated = (patch: Partial<Facts> = {}) => facts({ ...reviewed, smokes: [pass], mergeGate: true, ...patch });
+  assert.deepEqual(decide(facts({ ...reviewed, smokes: [pass] })).action, { kind: 'merge' });
+  const held = decide(gated());
+  assert.equal(held.stage, 'HELD');
+  assert.equal(held.action.kind, 'notify');
+  if (held.action.kind !== 'notify') return;
+  assert.equal(held.action.id, 'msg_orch_4_held_abc');
+  assert.match(held.action.text, /Issue #4 PR #5 head abc.*orch-merge-release.*head-sha: abc/);
+  assert.deepEqual(decide(gated({ seen: [held.action.id] })), { stage: 'HELD', action: { kind: 'none' } });
+  // Earlier branches run unchanged: a held PR is still brought up to date with main.
+  const behind = gated(); behind.pr!.behind = true;
+  assert.equal(decide(behind).stage, 'FIXING');
+  assert.equal(decide(behind).action.kind, 'prompt');
+  assert.equal(decide(gated({ ci: 'pending' })).stage, 'CI');
+  // A release for an older head is ignored; the current head's release leads to merge.
+  assert.equal(decide(gated({ mergeReleases: ['old'] })).stage, 'HELD');
+  assert.deepEqual(decide(gated({ mergeReleases: ['old', 'abc'] })), { stage: 'READY', action: { kind: 'merge' } });
+  // Cutoff: an existing merge session stays READY / escalates as today.
+  assert.deepEqual(decide(gated({ merge: { id: 'm', active: true, created: 0 } })), { stage: 'READY', action: { kind: 'none' } });
+  assert.equal(decide(gated({ merge: { id: 'm', active: false, created: 0 } })).stage, 'ESCALATED');
+  // Trains: held is not a candidate, released is.
+  assert.equal(trainCandidate(gated()), false);
+  assert.equal(trainCandidate(gated({ mergeReleases: ['abc'] })), true);
+});

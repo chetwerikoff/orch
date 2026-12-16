@@ -1,4 +1,4 @@
-export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'MERGED' | 'ESCALATED';
+export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
 // `failure` is set when the session's last idle failed; `limit` marks a provider usage limit.
 export type Failure = { reason: string; limit: boolean };
 export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
@@ -11,7 +11,7 @@ export type Facts = {
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
-  statuses: Record<string, string>; escalated?: boolean; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
+  statuses: Record<string, string>; escalated?: boolean; mergeGate?: boolean; mergeReleases?: string[]; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
 };
 export type Action =
   | { kind: 'none' }
@@ -109,7 +109,13 @@ export function decide(f: Facts): Decision {
       d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as ${f.flow} specifies.`);
     } else if (p.behind || p.conflict) {
       d = prompt('FIXING', 'base', `PR #${p.number} is behind main or conflicts. Update this branch from main, resolve conflicts, and push.`);
-    } else if (!f.merge) d = out('READY', { kind: 'merge' });
+    } else if (!f.merge) {
+      // The gate holds only the merge dispatch; every earlier branch above ran unchanged.
+      if (f.mergeGate && !f.mergeReleases?.includes(p.head)) {
+        const n = notice(f.key, f.number, 'held', p.head, `Issue #${f.number} PR #${p.number} head ${p.head} is held by orch:merge-gate. Release condition is in the Issue Decisions. To release, post this PR comment as an authorized author: "orch-merge-release" on the first line, then "head-sha: ${p.head}" on the second.`);
+        d = out('HELD', f.seen.includes(n.id) ? none : n);
+      } else d = out('READY', { kind: 'merge' });
+    }
     else if (f.merge.active) d = out('READY');
     // A usage limit moves to the next configured merge model; any other stop escalates.
     else if (f.merge.failure?.limit && f.mergeNext) d = out('READY', { kind: 'merge' });
