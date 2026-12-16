@@ -21,10 +21,11 @@ There is no runner state file.
 - **Role models** live only in the per-project env file,
   `~/.config/orch/<project>.env` (for orch, `~/.config/orch/orch.env`); the runner
   template loads it with `EnvironmentFile=-%h/.config/orch/%i.env`. The `cli.ts`
-  entrypoint loads `~/.config/orch/orch.env` with `process.loadEnvFile` before
-  dispatch, so commands run outside the unit (the orchestrator's `start` and `say`)
-  see the same values; a value already in the environment wins, and a missing file
-  is an error naming it. This doc names
+  entrypoint always loads `~/.config/orch/orch.env` with `process.loadEnvFile`
+  before dispatch, even for another project; a value already in the environment
+  wins, and a missing `orch.env` is an error naming it. For manual commands
+  outside the project's runner unit, load the project's env file into the shell
+  first ([Commands](#commands)). This doc names
   the variables, never their values; there are no model defaults in code. An unset
   or empty variable fails the command that needs it with an error naming the
   variable, before any side effect: `tick` (including `--dry-run`) checks the
@@ -119,6 +120,17 @@ and deletion in fake-backed tests until a live smoke run is explicitly authorize
 
 ## Commands
 
+For a manual command in another project, first load that project's env file into
+the shell from its checkout; its values win over `~/.config/orch/orch.env`, which
+`cli.ts` still loads and requires to exist:
+
+```sh
+set -a
+. ~/.config/orch/<project>.env
+set +a
+node <orch root>/scripts/runner/cli.ts orchestrator-start
+```
+
 ```sh
 node scripts/runner/cli.ts start 12
 node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high
@@ -158,7 +170,10 @@ operator checkout on `main`. Its identity is not a worker (`ses_<key>_<N>[_k]`).
 There is one orchestrator per project: its session lives in the `main` worktree
 of the working directory (that project's operator checkout), and the project's
 `~/.config/orch/<project>.env` sets its session name and model. The operator sets
-`ORCH_ORCHESTRATOR_MODEL` and the session name there, then runs this command.
+`ORCH_ORCHESTRATOR_MODEL` and the session name there, then runs this command. For
+a non-orch project, `~/.config/orch/orch.env` must still exist because `cli.ts`
+loads it, and the project's env file must be loaded into the shell first so its
+values override `orch.env` ([Commands](#commands)).
 
 - Cursor (`cursor/<model>`): refuses an existing chat, otherwise creates it; the
   pane runs `node scripts/runner/cli.ts orchestrator-chat`. Until the chat exists,
@@ -513,7 +528,12 @@ before/after also works when other consumers are not using the shared token.
 
 The existing single-project orch unit becomes the `orch` instance:
 
-1. Move `~/.config/orch/architect.env` into `~/.config/orch/orch.env`.
+1. Merge `~/.config/orch/architect.env` into the existing
+   `~/.config/orch/orch.env` rather than replacing it: append its
+   `ORCH_ARCHITECT_TERMINAL` setting and preserve the existing role-model values.
+   Also move the old unit's inline `ORCH_ORCHESTRATOR_SESSION`,
+   `ORCH_ORCHESTRATOR_MODEL`, and `ORCA_CLI_COMMAND` settings into `orch.env`,
+   keeping the current values.
 2. Disable `orch-runner.timer` and enable `orch-runner@orch.timer`:
 
    ```sh
