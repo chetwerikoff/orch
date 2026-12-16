@@ -32,6 +32,7 @@ function fixture() {
       return '';
     }
     if (file === 'git') {
+      if (args[0] === 'remote') return 'https://github.com/chetwerikoff/orch.git\n';
       if (args[0] === 'worktree') return `worktree ${directory}\nHEAD abc\nbranch refs/heads/orch/1\n`;
       if (args[0] === 'show') return 'abc 1794009600';
     }
@@ -58,7 +59,7 @@ function fixture() {
     throw new Error(`Unexpected ${file} ${args.join(' ')}`);
   };
   const read = async (path: string) => transcripts.get(path);
-  const backend = (n = name) => new ClaudeBackend(n, directory, run, read, '/home/test');
+  const backend = (n = name) => new ClaudeBackend(n, 'orch', directory, run, read, '/home/test');
   const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read);
   const save = (entries: any[], n = name, mtime = 12345) => transcripts.set(backend(n).path, { entries, mtime });
   return { transcripts, units, calls, v2, backend, runtime, save };
@@ -67,7 +68,7 @@ function fixture() {
 test('Claude uses a fixed UUIDv5 and encodes every nonalphanumeric worktree character', () => {
   assert.equal(claudeUUID(name), 'f45e3966-49d1-52e9-a9da-7a8f3efec350');
   assert.notEqual(claudeUUID(name), claudeUUID(`${name}_2`));
-  const b = new ClaudeBackend(name, '/repo/a.b_c d', async () => '', async () => undefined, '/home/test');
+  const b = new ClaudeBackend(name, 'orch', '/repo/a.b_c d', async () => '', async () => undefined, '/home/test');
   assert.equal(b.path, `/home/test/.claude/projects/-repo-a-b-c-d/${claudeUUID(name)}.jsonl`);
 });
 
@@ -194,7 +195,7 @@ test('runner sends no ordinary Claude prompt while active, retries after exit', 
 
 test('Claude unit transport failures do not authorize prompt delivery', async () => {
   const calls: string[] = [];
-  const b = new ClaudeBackend(name, directory, async file => {
+  const b = new ClaudeBackend(name, 'orch', directory, async file => {
     calls.push(file);
     throw Object.assign(new Error('user bus unavailable'), { code: 1 });
   }, async () => undefined);
