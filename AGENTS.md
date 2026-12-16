@@ -98,21 +98,22 @@ See [recipes and rationale](docs/coworker-delegation.md).
 | --- | --- | --- |
 | Architect / spec author | Claude Code, Opus medium (T3: high) | Specs, defect classes ([prompt](prompts/architect.md)). |
 | Opus reviewer, lens | Claude Code, Opus high | Separate fresh sessions; spec and PR review. |
-| GPT reviewer | OpenCode V2 (`opencode2`), `openai/gpt-6.1-sol` medium | Fresh session per review; spec and PR review. |
+| GPT reviewer | OpenCode V2 (`opencode2`), `ORCH_REVIEW_GPT_MODEL`; after a usage limit `ORCH_REVIEW_FALLBACK_MODEL` | Fresh session per review; spec and PR review. |
 | Editor | Claude Code, Opus medium (T3: high) | Fresh session; decides and applies reviewer findings. |
-| Worker | OpenCode V2, `openai/gpt-6.1-sol` medium; on usage limit `zai-coding-plan/glm-5.3` high; explicit `anthropic/<model>[#<effort>]` selects Claude Code; `cursor/<model>` selects Cursor Agent (no `#variant`) | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
-| Merge agent | Fresh OpenCode V2 agent on `main`, `openai/gpt-6-luna` medium | Merges, adopts locally, removes the worker worktree. |
-| Orchestrator | Cursor Agent, `cursor/grok-4.7-medium` | Queue, escalations, runner notices about stuck workers ([prompt](prompts/orchestrator.md)). |
+| Worker | `ORCH_WORKER_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
+| Merge agent | Fresh agent on `main`, models `ORCH_MERGE_MODELS` in order | Merges, adopts locally, removes the worker worktree. |
+| Orchestrator | Cursor Agent, `ORCH_ORCHESTRATOR_MODEL` | Queue, escalations, runner notices about stuck workers ([prompt](prompts/orchestrator.md)). |
 | Runner | Script | Drives every deterministic post-worker transition. |
 
-OpenCode V2 reads the shared `~/.config/opencode/opencode.json`. Defaults above
-are operator configuration; changing a model is an edit to this table.
+OpenCode V2 reads the shared `~/.config/opencode/opencode.json`. The role model
+variables live in the project env file; [runner.md](docs/runner.md) owns them, and
+changing a model is an edit to that file.
 
 ## Ad-hoc challenge
 
 To challenge any draft outside the Issue flow (design notes, proposals), run the
 GPT reviewer once on the file with [`prompts/draft-review.md`](prompts/draft-review.md),
-for example `opencode run -m openai/gpt-6.1-sol -f prompts/draft-review.md -f <draft>`.
+for example `opencode run -m "$ORCH_REVIEW_GPT_MODEL" -f prompts/draft-review.md -f <draft>`.
 Its findings go through the editor dispositions in
 [spec-review](docs/spec-review.md#editor). One pass is enough.
 
