@@ -18,12 +18,14 @@ There is no runner state file.
   Worker branches are `orch/<N>`.
 - `ORCA_CLI_COMMAND`: the exact executable for the selected Orca installation.
   Never set it to bare `orca` (on Linux that may be the screen reader).
-- **Role models** live only in the per-project env file, for orch
-  `~/.config/orch/orch.env` (the runner unit loads it with
-  `EnvironmentFile=%h/.config/orch/orch.env`). The `cli.ts` entrypoint loads the
-  same file with `process.loadEnvFile` before dispatch, so commands run outside the
-  unit (the orchestrator's `start` and `say`) see the same values; a value already
-  in the environment wins, and a missing file is an error naming it. This doc names
+- **Role models** live only in the per-project env file,
+  `~/.config/orch/<project>.env` (for orch, `~/.config/orch/orch.env`); the runner
+  template loads it with `EnvironmentFile=-%h/.config/orch/%i.env`. The `cli.ts`
+  entrypoint always loads `~/.config/orch/orch.env` with `process.loadEnvFile`
+  before dispatch, even for another project; a value already in the environment
+  wins, and a missing `orch.env` is an error naming it. For manual commands
+  outside the project's runner unit, load the project's env file into the shell
+  first ([Commands](#commands)). This doc names
   the variables, never their values; there are no model defaults in code. An unset
   or empty variable fails the command that needs it with an error naming the
   variable, before any side effect: `tick` (including `--dry-run`) checks the
@@ -46,9 +48,9 @@ There is no runner state file.
 - `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID or
   Cursor first-user `orch-worker:` identity in the operator checkout on `main`).
   Notices queue there; the runner never answers a form or permission request.
-- `ORCH_ORCHESTRATOR_MODEL` (operator value in `~/.config/orch/orch.env`; no
-  orchestrator model literal lives in code). Every reader (`tick`, `say
-  orchestrator`, `orchestrator-start`) applies one contract:
+- `ORCH_ORCHESTRATOR_MODEL` (operator value in the project's
+  `~/.config/orch/<project>.env`; no orchestrator model literal lives in code).
+  Every reader (`tick`, `say orchestrator`, `orchestrator-start`) applies one contract:
   - unset: V2 for `tick` and `say`; `orchestrator-start` fails and asks to set it;
   - `cursor/<model>`: Cursor Agent. Cursor uses its saved `orch-worker-model:` on
     later prompts; changing the variable does not change an existing chat's model;
@@ -59,9 +61,9 @@ There is no runner state file.
     `orchestrator-start`. It sets the model only when `orchestrator-start` creates
     the session; an existing session keeps its own model;
   - `orchestrator-chat` stays Cursor-only.
-- `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle, read
-  by the runner unit from `EnvironmentFile=-%h/.config/orch/architect.env`.
-  The architect refreshes that file after a reboot; it is operator configuration.
+- `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle for the
+  project, in `~/.config/orch/<project>.env` (loaded by the runner template). The
+  architect refreshes that file after a reboot; it is operator configuration.
 - GitHub labels `orch:ready`, `orch:active`, `orch:escalated`, and `orch:merge-gate` must exist. Create
   each once with `gh label create <label>` if needed.
   The GitHub credential needs Issues/PR/comment/status writes, and `workflow`
@@ -118,6 +120,17 @@ and deletion in fake-backed tests until a live smoke run is explicitly authorize
 
 ## Commands
 
+For a manual command in another project, first load that project's env file into
+the shell from its checkout; its values win over `~/.config/orch/orch.env`, which
+`cli.ts` still loads and requires to exist:
+
+```sh
+set -a
+. ~/.config/orch/<project>.env
+set +a
+node <orch root>/scripts/runner/cli.ts orchestrator-start
+```
+
 ```sh
 node scripts/runner/cli.ts start 12
 node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high
@@ -154,8 +167,13 @@ to run it. There is no model auto-detection or automatic relaunch.
 message `msg_<key>_orchestrator_start` (read the orchestrator instructions, wait
 for runner notices) and opens an Orca terminal titled `orch orchestrator` in the
 operator checkout on `main`. Its identity is not a worker (`ses_<key>_<N>[_k]`).
-The operator sets `ORCH_ORCHESTRATOR_MODEL` and the session name in the runner
-unit, then runs this command.
+There is one orchestrator per project: its session lives in the `main` worktree
+of the working directory (that project's operator checkout), and the project's
+`~/.config/orch/<project>.env` sets its session name and model. The operator sets
+`ORCH_ORCHESTRATOR_MODEL` and the session name there, then runs this command. For
+a non-orch project, `~/.config/orch/orch.env` must still exist because `cli.ts`
+loads it, and the project's env file must be loaded into the shell first so its
+values override `orch.env` ([Commands](#commands)).
 
 - Cursor (`cursor/<model>`): refuses an existing chat, otherwise creates it; the
   pane runs `node scripts/runner/cli.ts orchestrator-chat`. Until the chat exists,
@@ -193,8 +211,9 @@ prints `sent` or an error on stderr and input continues. Ctrl-D ends input and
 closes the journal follower after queued lines; Ctrl-C stops it and any pending
 send immediately. It does not start an interactive Cursor agent.
 
-To reopen a closed pane, use the runner unit's environment (including its PATH,
-`ORCH_ORCHESTRATOR_SESSION`, and `ORCH_ORCHESTRATOR_MODEL`) and run:
+To reopen a closed pane, use the project runner instance's environment (including
+its PATH and variables from `~/.config/orch/<project>.env`, such as
+`ORCH_ORCHESTRATOR_SESSION` and `ORCH_ORCHESTRATOR_MODEL`) and run:
 
 ```sh
 orca terminal create --worktree path:<operator checkout> --title "orch orchestrator" --command "node <orch root>/scripts/runner/cli.ts orchestrator-chat"
@@ -392,7 +411,8 @@ means Orca accepted the input, **not** that the architect started a turn: the wa
 is best-effort. An unset terminal or failed send uses the per-Issue failure path
 (`#0` for orchestrator failures); other work continues and the tick exits 1.
 No escalation marker is posted after a failed send, so the next scheduled tick
-retries it. The existing operator `OnFailure=` unit logs tick failures.
+retries it. The `orch-runner-failed@%i.service` `OnFailure=` template logs tick
+failures.
 Dry-run prints due wakes marked `(dry-run)` but sends and posts nothing.
 
 A non-scheduled tick with no `orch/<N>` worktree makes **zero V2 calls**,
@@ -406,41 +426,55 @@ notice stays first). `runner start <N>` resumes in a new worker session, where
 the unchanged smoke prompt ID can be sent again. A handled BLOCKED report still
 counts as smoke started, but not as a failure; remaining reports decide the stage.
 
-For effectful ticks use the same systemd unit as the timer, including on demand:
+For effectful ticks use the same systemd unit as the timer, including on demand,
+for the project instance (here `orch`):
 
 ```sh
-systemctl --user start orch-runner.service
-journalctl --user -u orch-runner.service -n 100 --no-pager
+systemctl --user start orch-runner@orch.service
+journalctl --user -u orch-runner@orch.service -n 100 --no-pager
 ```
 
-Direct `node scripts/runner/cli.ts tick` is the unit's entrypoint, not a second
-concurrent scheduler. Run it manually only with the timer stopped and no active
-unit. systemd serializes timer and on-demand starts of the **same** oneshot unit;
-reviewers finish inside that invocation. There is no additional lock or lease.
+Direct `node <orch root>/scripts/runner/cli.ts tick` is the unit's entrypoint, not
+a second concurrent scheduler. Run it manually only with that instance's timer
+stopped and no active unit. systemd serializes timer and on-demand starts of the
+**same** oneshot unit; reviewers finish inside that invocation. There is no
+additional lock or lease.
 
 ## Scheduling
 
-Create `~/.config/systemd/user/orch-runner.service`, replacing the example paths
-and session ID with current native values. Use absolute executable paths in
-`PATH`/`ExecStart` as needed; systemd does not load interactive shell dotfiles.
-Keep credentials out of the unit; use the selected tools' normal authentication.
+The runner is a systemd user template, instanced by the project checkout's
+directory name under `~/Projects/<project>`. Create
+`~/.config/systemd/user/orch-runner@.service`, replacing the example paths with
+current native values. Use absolute executable paths in `PATH`/`ExecStart` as
+needed; systemd does not load interactive shell dotfiles. Keep credentials out of
+the unit; use the selected tools' normal authentication.
 
 ```ini
 [Unit]
-Description=orch runner tick
+Description=orch runner tick (%i)
+OnFailure=orch-runner-failed@%i.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/absolute/path/to/orch
+WorkingDirectory=%h/Projects/%i
 Environment=PATH=/absolute/path/to/tools:/usr/local/bin:/usr/bin:/bin
-Environment=ORCA_CLI_COMMAND=/absolute/path/to/orca-cli
-Environment=ORCH_ORCHESTRATOR_SESSION=ses_current_orchestrator
-EnvironmentFile=-%h/.config/orch/architect.env
-ExecStart=/absolute/path/to/node scripts/runner/cli.ts tick
+EnvironmentFile=-%h/.config/orch/%i.env
+ExecStart=/absolute/path/to/node /absolute/path/to/orch/scripts/runner/cli.ts tick
 TimeoutStartSec=infinity
 ```
 
-Create `~/.config/systemd/user/orch-runner.timer`:
+The project's `~/.config/orch/<project>.env` is loaded as
+`~/.config/orch/%i.env`; for orch it is `~/.config/orch/orch.env`. It holds that
+project's `ORCH_ORCHESTRATOR_SESSION`, `ORCH_ARCHITECT_TERMINAL`,
+`ORCH_ORCHESTRATOR_MODEL`, and `ORCA_CLI_COMMAND`, plus its role models
+([Requirements](#requirements)). The leading `-` makes the file optional to
+systemd; the runner still fails on an unset variable it needs.
+
+Failure handling stays the template `orch-runner-failed@.service`, named per
+instance by `OnFailure=orch-runner-failed@%i.service`; its existing operator hook
+logs tick failures.
+
+Create `~/.config/systemd/user/orch-runner@.timer`:
 
 ```ini
 [Unit]
@@ -449,7 +483,7 @@ Description=Run orch every minute
 [Timer]
 OnCalendar=*-*-* *:*:00
 AccuracySec=1s
-Unit=orch-runner.service
+Unit=orch-runner@%i.service
 
 [Install]
 WantedBy=timers.target
@@ -457,8 +491,12 @@ WantedBy=timers.target
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user enable --now orch-runner.timer
+systemctl --user enable --now orch-runner@orch.timer
 ```
+
+Each project enables its own timer instance; for example
+`systemctl --user enable --now orch-runner@leopoker.timer` runs the runner in
+`~/Projects/leopoker`.
 
 Every minute reads local git and worker-backend facts for all local worker branches.
 On minutes divisible by five it lists labelled Issues and refreshes their GitHub
@@ -485,6 +523,23 @@ add event and comment reads; any BLOCKED smoke report in
 the PR history adds an Issue-comment read, even after a later FAIL. Pagination and new idle/question reasons
 also add calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`
 before/after also works when other consumers are not using the shared token.
+
+### Migrating orch
+
+The existing single-project orch unit becomes the `orch` instance:
+
+1. Merge `~/.config/orch/architect.env` into the existing
+   `~/.config/orch/orch.env` rather than replacing it: append its
+   `ORCH_ARCHITECT_TERMINAL` setting and preserve the existing role-model values.
+   Also move the old unit's inline `ORCH_ORCHESTRATOR_SESSION`,
+   `ORCH_ORCHESTRATOR_MODEL`, and `ORCA_CLI_COMMAND` settings into `orch.env`,
+   keeping the current values.
+2. Disable `orch-runner.timer` and enable `orch-runner@orch.timer`:
+
+   ```sh
+   systemctl --user disable --now orch-runner.timer
+   systemctl --user enable --now orch-runner@orch.timer
+   ```
 
 ## Merge trains
 
