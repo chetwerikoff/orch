@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { readTranscript } from './backends.ts';
 import type { ReadTranscript, Transcript, WorkerBackend } from './backends.ts';
 import type { Run } from './runtime.ts';
-import type { WorkerModel } from './start.ts';
+import type { WorkerModel } from './models.ts';
 
 export type ListChats = (path: string) => Promise<string[]>;
 export const listChats: ListChats = async path => {

@@ -1,6 +1,15 @@
 import { Runner } from './runtime.ts';
 import { parseStartArgs } from './start.ts';
 import { orchestratorChat } from './chat.ts';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+// The project env file owns the role models. Values already in the environment win.
+export function loadOrchEnv(home = homedir(), load: (path: string) => void = process.loadEnvFile) {
+  const path = join(home, '.config/orch/orch.env');
+  try { load(path); }
+  catch (cause: any) { throw new Error(`Cannot load ${path}: ${cause.code === 'ENOENT' ? 'file is missing' : cause.message}; create it with the ORCH_* model variables (docs/runner.md).`); }
+}
 
 export async function cli(argv: string[], runner = new Runner(process.cwd(), process.env), error = console.error) {
   try {
@@ -12,7 +21,7 @@ export async function cli(argv: string[], runner = new Runner(process.cwd(), pro
     else if (command === 'orchestrator-start' && args.length === 0) await runner.orchestratorStart();
     else if (command === 'orchestrator-chat' && args.length === 0) await orchestratorChat(runner);
     else if (command === 'start') {
-      const { number, model } = parseStartArgs(args);
+      const { number, model } = parseStartArgs(args, runner.env);
       await runner.start(number, model);
     }
     else if (command === 'say' && args.length === 2 && (args[0] === 'orchestrator' || (/^[1-9]\d*$/.test(args[0]) && Number.isSafeInteger(Number(args[0]))))) {
@@ -26,4 +35,7 @@ export async function cli(argv: string[], runner = new Runner(process.cwd(), pro
   }
 }
 
-if (import.meta.main) process.exitCode = await cli(process.argv.slice(2));
+if (import.meta.main) {
+  try { loadOrchEnv(); process.exitCode = await cli(process.argv.slice(2)); }
+  catch (cause: any) { console.error(`runner: ${cause.message}`); process.exitCode = 1; }
+}

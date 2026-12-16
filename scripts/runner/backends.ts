@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { Session, Request } from './decide.ts';
+import type { Session, Request, Failure } from './decide.ts';
 import type { Run } from './runtime.ts';
-import type { WorkerModel } from './start.ts';
+import type { WorkerModel } from './models.ts';
 
 export interface WorkerBackend {
   create(model: WorkerModel): Promise<void>;
@@ -15,6 +15,15 @@ export interface WorkerBackend {
   smokeStarted(number: number): Promise<boolean>;
 }
 type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[]) => Promise<any>;
+// A V2 usage limit is a failed idle whose error type is `provider.<...>limit...`.
+export const v2UsageLimit = (type: unknown) => typeof type === 'string' && type.startsWith('provider.') && type.includes('limit');
+// The failure reason is on the newest message, not on `session.get`.
+export async function lastFailure(api: API, sessionID: string): Promise<Failure | undefined> {
+  const m = (await api('session.message.list', { sessionID, limit: '1' })).data?.[0];
+  if (m?.type !== 'idle' || m.outcome !== 'failed') return;
+  const type = typeof m.error === 'string' ? m.error : m.error?.type;
+  return { reason: type ?? m.error?.message ?? 'unknown', limit: v2UsageLimit(type) };
+}
 const smokeID = (id: string, n: number) => id.startsWith(`msg_orch_${n}_smoke_`) && !id.startsWith(`msg_orch_${n}_smoke_fix_`);
 
 export class V2Backend implements WorkerBackend {
@@ -37,7 +46,8 @@ export class V2Backend implements WorkerBackend {
   }
   async state() {
     const s = (await this.api('session.get', { sessionID: this.name })).data;
-    return { id: s.id, active: this.active, created: s.time.created, idle: s.time.idle };
+    const failure = this.active ? undefined : await lastFailure(this.api, this.name);
+    return { id: s.id, active: this.active, created: s.time.created, idle: s.time.idle, ...(failure ? { failure } : {}) };
   }
   async pendingRequests() {
     const forms = (await this.api('session.form.list', { sessionID: this.name })).data;
@@ -81,6 +91,7 @@ export const readTranscript: ReadTranscript = async path => {
 };
 const entryText = (e: any): string => typeof e.message?.content === 'string' ? e.message.content
   : (e.message?.content ?? []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n');
+const apiEntries = (entries: any[] | undefined) => entries?.filter(e => e.type === 'assistant' || e.type === 'user');
 const entryID = (e: any) => e.type === 'user' ? /^orch-msg: ([^\n]+)(?:\n|$)/.exec(entryText(e))?.[1] : undefined;
 
 export class ClaudeBackend implements WorkerBackend {
@@ -113,12 +124,16 @@ export class ClaudeBackend implements WorkerBackend {
   async state() {
     const t = await this.read(this.path);
     const first = t?.entries.find(e => e.type === 'user');
-    return { id: this.name, active: await this.active(), created: first ? Date.parse(first.timestamp) : Date.now(), idle: t?.mtime };
+    const active = await this.active();
+    // Metadata entries follow the API error, so the marker is the last assistant/user entry.
+    const last = apiEntries(t?.entries)?.at(-1);
+    const failure = !active && last?.type === 'assistant' && last.isApiErrorMessage === true && typeof last.error === 'string'
+      ? { reason: last.error, limit: last.error === 'rate_limit' } : undefined;
+    return { id: this.name, active, created: first ? Date.parse(first.timestamp) : Date.now(), idle: t?.mtime, ...(failure ? { failure } : {}) };
   }
   async pendingRequests() {
     if (await this.active()) return [];
-    const entries = (await this.read(this.path))?.entries.filter(e => e.type === 'assistant' || e.type === 'user');
-    const last = entries?.at(-1);
+    const last = apiEntries((await this.read(this.path))?.entries)?.at(-1);
     const line = last?.type === 'assistant' ? entryText(last).split('\n').find(l => l.startsWith('orch-ask: ')) : undefined;
     return line ? [{ id: last.uuid, session: this.name, text: line }] : [];
   }

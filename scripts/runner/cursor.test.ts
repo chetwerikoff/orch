@@ -58,8 +58,8 @@ function fixture() {
 }
 
 test('Cursor model selection, variant rejection, create-chat and journal terminal', async () => {
-  assert.deepEqual(parseStartArgs(['1', '--model', `cursor/${model.id}`]).model, model);
-  assert.throws(() => parseStartArgs(['1', '--model', 'cursor/opus#high']), /do not accept/);
+  assert.deepEqual(parseStartArgs(['1', '--model', `cursor/${model.id}`], {}).model, model);
+  assert.throws(() => parseStartArgs(['1', '--model', 'cursor/opus#high'], {}), /do not accept/);
   const f = fixture();
   const r = f.runtime();
   await r.start(1, model);
