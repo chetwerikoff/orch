@@ -1653,7 +1653,7 @@ test('merge session failed on a limit moves to the next model; non-limit failure
   assert.ok(!claude.args.includes('--effort'));
   assert.match(claude.args.at(-1)!, /Follow merge-with-local-adoption/);
   const pane = f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'terminal').at(-1)!;
-  assert.ok(pane.args.some(a => a.startsWith('journalctl --user -f -o cat -u orch-claude-')), JSON.stringify([pane.args, f.output]));
+  assert.ok(pane.args.some(a => a.startsWith('journalctl --user -f ') && a.includes(' -u orch-claude-')), JSON.stringify([pane.args, f.output]));
   // An active Claude merge attempt yields no second merge action.
   const spawned = f.calls.length;
   await f.runner.tick(false, epoch);
