@@ -53,6 +53,7 @@ node scripts/runner/cli.ts tick --dry-run
 node scripts/runner/cli.ts orchestrator-start
 node scripts/runner/cli.ts say orchestrator "Read the current queue and report its status."
 node scripts/runner/cli.ts orchestrator-chat
+node scripts/runner/cli.ts bootstrap /path/to/target-checkout
 node --test scripts/runner
 ```
 
@@ -82,6 +83,18 @@ worker (`ses_orch_<N>[_k]`). After merge and adoption, the operator sets
 runner unit, then runs this command. Until the chat exists, notices fail with
 `No Cursor transcript` and retry; unsetting the model returns to V2. No history
 is migrated.
+
+`bootstrap <target checkout>` installs orch's shared policy into another project.
+It writes the part of orch `AGENTS.md` between `<!-- orch-policy:start -->` and
+`<!-- orch-policy:end -->` between the same markers in `<target>/AGENTS.md`
+(appended if the markers are absent, file created if absent; text outside the
+markers is never changed) and copies each `.claude/skills/<name>/` to the target,
+replacing only directories of those names. Relative Markdown links in both are
+rewritten to orch-root paths (`~/...` when the root is under home, else absolute),
+except links to orch `AGENTS.md`, which resolve to the target's own copy. A rerun
+refreshes in place and is byte-identical when nothing changed. It refuses a target
+that is not a directory or is the orch root, and a target `AGENTS.md` with a lone,
+reversed, or duplicate marker, before writing anything. It does not commit.
 
 `say orchestrator "<text>"` sends to `ORCH_ORCHESTRATOR_SESSION` through the
 configured backend (V2 queues the message when the model is unset). For Cursor,
