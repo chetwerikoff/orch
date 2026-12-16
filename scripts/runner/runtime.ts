@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
 import { parseComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
@@ -312,12 +313,17 @@ export class Runner {
   async wakeEscalated(number: number, now: number, dryRun: boolean) {
     const events = await this.pages(`repos/chetwerikoff/orch/issues/${number}/events`);
     const event = events.filter(e => e.event === 'labeled' && e.label?.name === 'orch:escalated').at(-1);
-    if (!event || now - Date.parse(event.created_at) <= 60 * 60_000) return;
+    if (!event) return;
+    const labeledAt = Date.parse(event.created_at);
     const marker = `orch-architect-wake ${event.id}`;
     const comments = await this.pages(`repos/chetwerikoff/orch/issues/${number}/comments`);
+    // The orchestrator's own escalation (a later authorized orch-escalation comment) wakes at once;
+    // otherwise the orchestrator gets an hour to settle it.
+    const asked = comments.some(c => authorizedComment(c) && /^orch-escalation\r?\n/.test(c.body) && Date.parse(c.created_at) > labeledAt);
+    if (!asked && now - labeledAt <= 60 * 60_000) return;
     if (comments.some(c => authorizedComment(c) && c.body.trim() === marker)) return;
-    const age = (now - Date.parse(event.created_at)) / (60 * 60_000);
-    await this.wakeArchitect(`orch-notify #${number} escalated-stale ${event.id} ${age.toFixed(2)}h`, dryRun);
+    const age = (now - labeledAt) / (60 * 60_000);
+    await this.wakeArchitect(`orch-notify #${number} ${asked ? 'escalated' : 'escalated-stale'} ${event.id} ${age.toFixed(2)}h`, dryRun);
     if (!dryRun) await this.writeGitHub(`repos/chetwerikoff/orch/issues/${number}/comments`, 'POST', { body: marker });
   }
   async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void) {
@@ -636,7 +642,8 @@ export class Runner {
     const backend = this.backend(id);
     const command = id === this.env.ORCH_ORCHESTRATOR_SESSION && backend instanceof CursorBackend ? 'node scripts/runner/cli.ts orchestrator-chat'
       : backend instanceof CursorBackend ? `journalctl --user -f -u ${await backend.unit()}`
-      : backend instanceof ClaudeBackend ? `journalctl --user -f -u ${backend.unit}` : `opencode2 --session ${id}`;
+      : backend instanceof ClaudeBackend ? `journalctl --user -f -n all -o json --all -u ${backend.unit} | jq -nrR --unbuffered -f '${fileURLToPath(new URL('./claude-log.jq', import.meta.url))}'`
+      : `opencode2 --session ${id}`;
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'create', '--worktree', `identity:${identity}`, '--command', command, ...(title ? ['--title', title] : []), '--json'], this.cwd));
     if (!result.ok) throw new Error(`Orca terminal creation failed: ${JSON.stringify(result.error)}`);
   }

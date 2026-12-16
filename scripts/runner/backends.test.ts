@@ -77,7 +77,7 @@ test('Claude first delivery uses session-id, literal prompt argv and transient-u
   await b.prompt('start', 'literal $HOME and ${X}');
   const call = f.calls.find(c => c.file === 'systemd-run')!;
   assert.deepEqual(call.args, ['--user', '--unit', b.unit, '--collect', '--expand-environment=no', '--setenv=PATH', '--working-directory', directory,
-    'claude', '-p', '--session-id', b.uuid, '--model', 'sonnet', '--effort', 'high', '--permission-mode', 'bypassPermissions',
+    'claude', '-p', '--session-id', b.uuid, '--model', 'sonnet', '--effort', 'high', '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose',
     'orch-msg: start\norch-worker-model: anthropic/sonnet#high\nWhen you need an answer, end your turn with a line orch-ask: <question>.\nliteral $HOME and ${X}']);
   assert.equal(call.cwd, directory);
   assert.equal((await b.state()).active, true);
@@ -172,7 +172,7 @@ test('provider selects backend, Claude preflight and journal terminal; next star
   assert.ok(f.calls.some(c => c.file === 'systemd-run' && c.args[0] === '--version'));
   assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[0] === '--version'));
   const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[0] === 'terminal')!;
-  assert.ok(terminal.args.includes(`journalctl --user -f -u ${f.backend().unit}`));
+  assert.ok(terminal.args.some(a => a.startsWith(`journalctl --user -f -n all -o json --all -u ${f.backend().unit} | jq -nrR --unbuffered -f '`) && a.endsWith(`/scripts/runner/claude-log.jq'`)));
   assert.ok(terminal.args.includes('identity:exact-native-identity'));
   await f.runtime().start(1, parseStartArgs(['1', '--model', 'other/model']).model);
   assert.equal(f.v2.at(-1).id, `${name}_2`);

@@ -11,7 +11,8 @@ There is no runner state file.
   Claude Code (`claude`, for Claude workers and T3 reviews), and the running Orca
   desktop/CLI.
   Cursor workers require `cursor-agent`. Claude and Cursor workers also require
-  user systemd (`systemd-run`, `systemctl`, `journalctl`).
+  user systemd (`systemd-run`, `systemctl`, `journalctl`). Claude worker panes
+  also require `jq`.
 - A local operator checkout on `main` in this repository's git worktree list.
   Run commands from a checkout of this repository. Worker branches are `orch/<N>`.
 - `ORCA_CLI_COMMAND`: the exact executable for the selected Orca installation.
@@ -52,6 +53,7 @@ node scripts/runner/cli.ts tick --dry-run
 node scripts/runner/cli.ts orchestrator-start
 node scripts/runner/cli.ts say orchestrator "Read the current queue and report its status."
 node scripts/runner/cli.ts orchestrator-chat
+node scripts/runner/cli.ts bootstrap /path/to/target-checkout
 node --test scripts/runner
 ```
 
@@ -81,6 +83,18 @@ worker (`ses_orch_<N>[_k]`). After merge and adoption, the operator sets
 runner unit, then runs this command. Until the chat exists, notices fail with
 `No Cursor transcript` and retry; unsetting the model returns to V2. No history
 is migrated.
+
+`bootstrap <target checkout>` installs orch's shared policy into another project.
+It writes the part of orch `AGENTS.md` between `<!-- orch-policy:start -->` and
+`<!-- orch-policy:end -->` between the same markers in `<target>/AGENTS.md`
+(appended if the markers are absent, file created if absent; text outside the
+markers is never changed) and copies each `.claude/skills/<name>/` to the target,
+replacing only directories of those names. Relative Markdown links in both are
+rewritten to orch-root paths (`~/...` when the root is under home, else absolute),
+except links to orch `AGENTS.md`, which resolve to the target's own copy. A rerun
+refreshes in place and is byte-identical when nothing changed. It refuses a target
+that is not a directory or is the orch root, and a target `AGENTS.md` with a lone,
+reversed, or duplicate marker, before writing anything. It does not commit.
 
 `say orchestrator "<text>"` sends to `ORCH_ORCHESTRATOR_SESSION` through the
 configured backend (V2 queues the message when the model is unset). For Cursor,
@@ -155,7 +169,13 @@ ends the request. Mid-turn lines in an active unit do not count.
 `msg_orch_<N>_say_<epoch-ms>`. For Claude it fails while the unit is active; retry
 after it stops. This is also how the orchestrator answers `orch-ask` requests.
 
-The visible Orca terminal runs `journalctl --user -f -u orch-claude-<uuid>`.
+Claude runs with `--output-format stream-json --verbose`, so the journal carries
+every step, not only the final answer. The visible Orca terminal runs
+`journalctl --user -f -n all -o json --all -u orch-claude-<uuid>` piped through
+`jq -nrR --unbuffered -f scripts/runner/claude-log.jq`: time-stamped, colored
+lines per text, tool call, and tool result, with paths relative to the worktree;
+systemd noise is hidden except a failed unit. Formatting is local and costs no
+tokens. Raw events stay in the journal.
 Interrupt a hung worker with `systemctl --user stop orch-claude-<uuid>`, then send
 its next step with `say`, or explicitly relaunch with `start --model anthropic/...`.
 Never open interactive `claude --resume` on a worker: two processes must not
@@ -234,12 +254,19 @@ or a queue file. Deferral alone exits 0; all other prompt errors remain failures
 ### Architect wakes
 
 On scheduled ticks (minute divisible by five), before the first V2 call, the
-runner scans open `orch:escalated` Issues. An escalation older than one hour,
-measured from its latest `labeled orch:escalated` Issue event, sends
-`orch-notify #<N> escalated-stale <event id> <age in hours>h`. After Orca accepts
-the send, the runner posts `orch-architect-wake <event id>` on the Issue. Only
-`OWNER`, `MEMBER`, or `COLLABORATOR` comments dedup that event; relabeling creates
-a new event. No state file is used. The scan still runs during a V2 outage.
+runner scans open `orch:escalated` Issues and wakes the architect on either of two
+conditions, measured from the Issue's latest `labeled orch:escalated` event:
+
+- **Asked:** an authorized `orch-escalation` comment is newer than that event (the
+  orchestrator escalated a judgment question). The wake fires on this tick and sends
+  `orch-notify #<N> escalated <event id> <age in hours>h`.
+- **Stale:** no such comment, and the label is older than one hour (the orchestrator
+  had its chance). The wake sends `orch-notify #<N> escalated-stale <event id> <age in hours>h`.
+
+Both share one dedup marker. After Orca accepts the send, the runner posts
+`orch-architect-wake <event id>` on the Issue, so one event wakes once. Only
+`OWNER`, `MEMBER`, or `COLLABORATOR` comments count as an `orch-escalation` or dedup that
+event; relabeling creates a new event. No state file is used. The scan still runs during a V2 outage.
 
 Each scheduled tick also reads one page of the orchestrator's idle messages
 (`session.message.list`, `type=idle`, `order=desc`, `limit=100`). Every failed
@@ -351,7 +378,7 @@ otherwise; there is no queue read on non-scheduled ticks.
 For three Issues with a PR, the ordinary first-page read cost is 17 per scheduled
 tick (one Issue list, then PR discovery/detail, comments, checks, and statuses
 per Issue, plus one escalated-Issue scan), or 102 in 30 minutes. Escalated Issues
-add event reads and, when old enough, comment reads; any BLOCKED smoke report in
+add event and comment reads; any BLOCKED smoke report in
 the PR history adds an Issue-comment read, even after a later FAIL. Pagination and new idle/question reasons
 also add calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`
 before/after also works when other consumers are not using the shared token.

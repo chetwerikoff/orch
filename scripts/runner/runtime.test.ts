@@ -567,6 +567,38 @@ test('stale escalation wakes after one hour, dedups by trusted event comment, an
   const firstV2 = f.calls.findIndex(c => c.file === 'opencode2');
   assert.ok(f.calls.findIndex(c => c.file === '/orca-cli') < firstV2);
 });
+const escalationComment = (f: ReturnType<typeof fixture>, number: number, minutesAgo: number, now = epoch) =>
+  f.comments.set(number, [...(f.comments.get(number) ?? []), { ...trustedComment('orch-escalation\nstage: REVIEW\nproposal: decide'), created_at: new Date(now - minutesAgo * 60_000).toISOString() }]);
+test('orch-escalation newer than the label wakes on the next tick, once, with the escalated text', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  staleIssue(f, 1, 10); escalationComment(f, 1, 5);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #1 escalated 10 0.17h']);
+  assert.equal(f.comments.get(1)!.at(-1)!.body, 'orch-architect-wake 10');
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(architectSends(f).length, 1);
+  // Past the hour the stale rule shares the same marker: still one wake for this event.
+  assert.equal(await f.runner.tick(false, epoch + 65 * 60_000), true);
+  assert.equal(architectSends(f).length, 1);
+});
+test('orch-escalation older than the label, or from an unauthorized author, does not wake early', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  staleIssue(f, 1, 10); escalationComment(f, 1, 20);
+  staleIssue(f, 2, 10); escalationComment(f, 2, 5); f.comments.get(2)![0].author_association = 'NONE';
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(architectSends(f).length, 0);
+  assert.equal(f.comments.get(1)!.length, 1);
+  // The hour rule still applies afterwards.
+  assert.equal(await f.runner.tick(false, epoch + 55 * 60_000), true);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #1 escalated-stale 10 1.08h', 'orch-notify #2 escalated-stale 20 1.08h']);
+});
+test('dry-run prints the early escalated wake without sends or comments', async () => {
+  const f = fixture(0); staleIssue(f, 1, 10); escalationComment(f, 1, 5);
+  assert.equal(await f.runner.tick(true, epoch), true);
+  assert.match(f.output.join('\n'), /orch-notify #1 escalated 10 0\.17h \(dry-run\)/);
+  assert.equal(architectSends(f).length, 0);
+  assert.equal(f.comments.get(1)!.length, 1);
+});
 test('architect send failure posts no marker, fails tick, continues other wakes and retries', async () => {
   for (const failure of ['unset', 'rejected', 'throws']) {
     const f = fixture(0); staleIssue(f, 1, 61); staleIssue(f, 2, 61);

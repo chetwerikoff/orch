@@ -4,6 +4,7 @@
 manager of orchestrator-pack with plain scripts plus local agents. This file is
 the single policy canon; the docs below own their topics.
 
+<!-- orch-policy:start -->
 ## Principles
 
 - **No bureaucracy.** No proof gates, receipts, attestations, or re-checks of
@@ -156,6 +157,7 @@ Load the matching named skill when available; its body owns the procedure.
 - Bulk-read delegation recipes: [`docs/coworker-delegation.md`](docs/coworker-delegation.md)
 - Publishing, scope, and verification: [`docs/repository_policy.md`](docs/repository_policy.md)
 - Linux development setup: [`docs/ubuntu-setup-runbook.md`](docs/ubuntu-setup-runbook.md)
+<!-- orch-policy:end -->
 
 ## Status
 
