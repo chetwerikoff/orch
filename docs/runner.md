@@ -241,12 +241,19 @@ or a queue file. Deferral alone exits 0; all other prompt errors remain failures
 ### Architect wakes
 
 On scheduled ticks (minute divisible by five), before the first V2 call, the
-runner scans open `orch:escalated` Issues. An escalation older than one hour,
-measured from its latest `labeled orch:escalated` Issue event, sends
-`orch-notify #<N> escalated-stale <event id> <age in hours>h`. After Orca accepts
-the send, the runner posts `orch-architect-wake <event id>` on the Issue. Only
-`OWNER`, `MEMBER`, or `COLLABORATOR` comments dedup that event; relabeling creates
-a new event. No state file is used. The scan still runs during a V2 outage.
+runner scans open `orch:escalated` Issues and wakes the architect on either of two
+conditions, measured from the Issue's latest `labeled orch:escalated` event:
+
+- **Asked:** an authorized `orch-escalation` comment is newer than that event (the
+  orchestrator escalated a judgment question). The wake fires on this tick and sends
+  `orch-notify #<N> escalated <event id> <age in hours>h`.
+- **Stale:** no such comment, and the label is older than one hour (the orchestrator
+  had its chance). The wake sends `orch-notify #<N> escalated-stale <event id> <age in hours>h`.
+
+Both share one dedup marker. After Orca accepts the send, the runner posts
+`orch-architect-wake <event id>` on the Issue, so one event wakes once. Only
+`OWNER`, `MEMBER`, or `COLLABORATOR` comments count as an `orch-escalation` or dedup that
+event; relabeling creates a new event. No state file is used. The scan still runs during a V2 outage.
 
 Each scheduled tick also reads one page of the orchestrator's idle messages
 (`session.message.list`, `type=idle`, `order=desc`, `limit=100`). Every failed
@@ -358,7 +365,7 @@ otherwise; there is no queue read on non-scheduled ticks.
 For three Issues with a PR, the ordinary first-page read cost is 17 per scheduled
 tick (one Issue list, then PR discovery/detail, comments, checks, and statuses
 per Issue, plus one escalated-Issue scan), or 102 in 30 minutes. Escalated Issues
-add event reads and, when old enough, comment reads; any BLOCKED smoke report in
+add event and comment reads; any BLOCKED smoke report in
 the PR history adds an Issue-comment read, even after a later FAIL. Pagination and new idle/question reasons
 also add calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`
 before/after also works when other consumers are not using the shared token.
