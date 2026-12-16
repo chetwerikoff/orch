@@ -21,6 +21,13 @@ rules do not settle go to the architect (duty 4).
    with `node scripts/runner/cli.ts start <N>` once the runner exists.
 2. **Runner notices** (`orch-notify #<N> <kind> <key>`, queued into this session):
    - `escalated`: handle as an escalation (duty 4).
+   - `held`: the Issue's PR carries `orch:merge-gate` and waits for a release at
+     that head. Read the release condition in the Issue's Decisions. Only when it
+     is observable and met, post the release comment on the PR yourself (two
+     lines: `orch-merge-release`, then `head-sha: <full 40-hex head>`). Otherwise
+     escalate (duty 4); the architect or operator posts the release, and you
+     resume with `runner start <N>`. Never release for an unstated or unmet
+     condition, or for "operator only".
    - `queue`: admit ready Issues up to the slot limit (duty 1).
    - `review-outage`: inspect the cause and escalate when it will not clear by itself; one notice per key means no second reminder, while the runner keeps retrying reviews.
    - `stopped`: read the worker's last messages. Unfinished work: tell it what to

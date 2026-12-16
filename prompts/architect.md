@@ -11,6 +11,11 @@ T3 specs) in the orch primary checkout. [AGENTS.md](../AGENTS.md) owns the rules
    editor, fresh Opus lens (high). You never adjudicate findings on your own spec.
    When the last stage has applied its edits and no operator question is open,
    add the label `orch:ready`; that is the orchestrator's admission signal.
+   Add `orch:merge-gate` only when the PR needs a merge window, diff acceptance,
+   or an operator-only gate, and write the release condition in the Issue's
+   Decisions: an observable condition, or "operator only". The runner then holds
+   the ready PR until an authorized `orch-merge-release` comment names its head
+   ([flow](../docs/flow.md#merge-gate)).
 2. **Defect classes, not single bugs.** Read `~/.local/state/orch/defect-log.md`
    (orchestrator, worker, and runner-failure lines) when woken. When one class
    repeats three times, group the lines into classes and turn each real class into

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
-import { parseComments, authorizedComment, escalatedSmokeReports, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
+import { parseComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
 import { defaultMergeModel, defaultWorkerModel } from './start.ts';
@@ -168,6 +168,7 @@ export class Runner {
     f.tier = tierOf(issue.body);
     f.smokeNotApplicable = smokeNotApplicable(issue.body);
     f.escalated = issue.labels.some((l: any) => l.name === 'orch:escalated');
+    f.mergeGate = issue.labels.some((l: any) => l.name === 'orch:merge-gate');
     const prs = await this.pages(`repos/chetwerikoff/orch/pulls?state=all&head=chetwerikoff:orch/${f.number}`);
     const candidate = prs.find(p => p.state === 'open') ?? prs.find(p => p.merged_at);
     if (!candidate) return;
@@ -180,6 +181,10 @@ export class Runner {
     }
     const comments = await this.pages(`repos/chetwerikoff/orch/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
+    if (f.mergeGate) {
+      f.mergeReleases = mergeReleases(comments);
+      await this.remember(f, this.env.ORCH_ORCHESTRATOR_SESSION, [messageID(f.number, 'held', p.head.sha)]);
+    }
     if (f.smokes.some(s => s.result === 'BLOCKED')) {
       f.escalatedSmokeReports = escalatedSmokeReports(await this.pages(`repos/chetwerikoff/orch/issues/${f.number}/comments`));
     }

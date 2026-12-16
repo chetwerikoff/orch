@@ -1,4 +1,4 @@
-export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'MERGED' | 'ESCALATED';
+export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
 export type Session = { id: string; active: boolean; created: number; idle?: number };
 export type Request = { id: string; session: string; text: string };
 export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string };
@@ -9,7 +9,7 @@ export type Facts = {
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
-  statuses: Record<string, string>; escalated?: boolean; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
+  statuses: Record<string, string>; escalated?: boolean; mergeGate?: boolean; mergeReleases?: string[]; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
 };
 export type Action =
   | { kind: 'none' }
@@ -101,7 +101,13 @@ export function decide(f: Facts): Decision {
       d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as docs/flow.md specifies.`);
     } else if (p.behind || p.conflict) {
       d = prompt('FIXING', 'base', `PR #${p.number} is behind main or conflicts. Update this branch from main, resolve conflicts, and push.`);
-    } else if (!f.merge) d = out('READY', { kind: 'merge' });
+    } else if (!f.merge) {
+      // The gate holds only the merge dispatch; every earlier branch above ran unchanged.
+      if (f.mergeGate && !f.mergeReleases?.includes(p.head)) {
+        const n = notice(f.number, 'held', p.head, `Issue #${f.number} PR #${p.number} head ${p.head} is held by orch:merge-gate. Release condition is in the Issue Decisions. To release, post this PR comment as an authorized author: "orch-merge-release" on the first line, then "head-sha: ${p.head}" on the second.`);
+        d = out('HELD', f.seen.includes(n.id) ? none : n);
+      } else d = out('READY', { kind: 'merge' });
+    }
     else if (f.merge.active) d = out('READY');
     else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped but PR is not merged; orchestrator must inspect.` });
     // A posted review whose status write was interrupted needs only status repair.
