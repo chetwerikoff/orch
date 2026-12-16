@@ -11,7 +11,8 @@ There is no runner state file.
   Claude Code (`claude`, for Claude workers and T3 reviews), and the running Orca
   desktop/CLI.
   Cursor workers require `cursor-agent`. Claude and Cursor workers also require
-  user systemd (`systemd-run`, `systemctl`, `journalctl`).
+  user systemd (`systemd-run`, `systemctl`, `journalctl`). Claude worker panes
+  also require `jq`.
 - A local operator checkout on `main` in this repository's git worktree list.
   Run commands from a checkout of this repository. Worker branches are `orch/<N>`.
 - `ORCA_CLI_COMMAND`: the exact executable for the selected Orca installation.
@@ -155,7 +156,11 @@ ends the request. Mid-turn lines in an active unit do not count.
 `msg_orch_<N>_say_<epoch-ms>`. For Claude it fails while the unit is active; retry
 after it stops. This is also how the orchestrator answers `orch-ask` requests.
 
-The visible Orca terminal runs `journalctl --user -f -u orch-claude-<uuid>`.
+Claude runs with `--output-format stream-json --verbose`, so the journal carries
+every step, not only the final answer. The visible Orca terminal runs
+`journalctl --user -f -o cat -u orch-claude-<uuid>` piped through
+`jq -rR --unbuffered -f scripts/runner/claude-log.jq`: one line per text, tool
+call, and tool result. Raw events stay in the journal.
 Interrupt a hung worker with `systemctl --user stop orch-claude-<uuid>`, then send
 its next step with `say`, or explicitly relaunch with `start --model anthropic/...`.
 Never open interactive `claude --resume` on a worker: two processes must not
