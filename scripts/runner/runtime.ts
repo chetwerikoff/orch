@@ -617,7 +617,7 @@ export class Runner {
       await this.run(this.orca(), ['--version'], this.cwd);
       const id = `ses_orch_${f.number}_merge_${f.pr!.head.slice(0, 7)}`;
       await this.api('session.create', {}, { id, location: { directory: operator }, model: defaultMergeModel });
-      await this.prompt(id, messageID(f.number, 'merge', f.pr!.head), `Merge chetwerikoff/orch PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. Reread live readiness; adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`, [{ id: 'merge-with-local-adoption' }]);
+      await this.prompt(id, messageID(f.number, 'merge', f.pr!.head), `Merge chetwerikoff/orch PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`, [{ id: 'merge-with-local-adoption' }]);
       return this.terminal(operator, id);
     }
   }

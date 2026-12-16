@@ -377,6 +377,16 @@ test('READY twice starts exactly one deterministic merge session and exact-ident
   assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
   assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
 });
+test('merge prompt states the READY contract with review and smoke settled', async () => {
+  const f = fixture();
+  f.comments.set(101, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: PASS\nscenarios:\n  - pass`)]);
+  await f.runner.tick(false, epoch);
+  const prompt = f.inboxes.get(`ses_orch_1_merge_${sha.slice(0, 7)}`)![0].text;
+  assert.match(prompt, /review and smoke are settled/);
+  assert.match(prompt, /review round and smoke PASS on an earlier head of this PR count after a base update/);
+  assert.match(prompt, /readiness here is only the exact head, mergeability, and current-head CI/i);
+  assert.doesNotMatch(prompt, /Reread live readiness/);
+});
 test('start reuses exact branch, advances worker suffix, and resumes escalation', async () => {
   const f = fixture(); f.issues.get(1).labels = [{ name: 'orch:escalated' }];
   await f.runner.start(1); await f.runner.start(1);
