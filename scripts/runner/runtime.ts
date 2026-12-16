@@ -12,9 +12,9 @@ import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, t
 import type { Project } from './project.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
-import { defaultMergeModel, defaultWorkerModel } from './start.ts';
-import type { WorkerModel } from './start.ts';
-import { V2Backend, ClaudeBackend, readTranscript } from './backends.ts';
+import { mergeModels, parseModel, requireEnv, tickModels } from './models.ts';
+import type { WorkerModel } from './models.ts';
+import { V2Backend, ClaudeBackend, readTranscript, lastFailure } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
 import { CursorBackend, listChats } from './cursor.ts';
 import type { ListChats } from './cursor.ts';
@@ -173,6 +173,7 @@ export class Runner {
     const f: Facts = { number, now, key, flow: orchPath('docs/flow.md'), tier: 'T2', requests: [], seen: [], ci: 'pending', reviews: [], smokes: [], statuses: {} };
     const workers = tree ? await this.discover(number, tree.path, active) : [];
     f.workerIDs = workers;
+    f.workerFallback = this.env.ORCH_WORKER_FALLBACK_MODEL?.trim();
     const toSession = (s: any): Session => ({ id: s.id, active: Boolean(active[s.id]), created: s.time.created, idle: s.time.idle });
     if (workers[0]) f.worker = await this.backend(workers[0]).state();
     if (tree) {
@@ -187,7 +188,7 @@ export class Runner {
     await this.remember(f, this.env.ORCH_ORCHESTRATOR_SESSION, candidates.map(n => n.id));
     return f;
   }
-  async githubFacts(f: Facts, issue: any, operatorSessions: any[]) {
+  async githubFacts(f: Facts, issue: any, operatorSessions: any[], operator = this.cwd) {
     const { owner } = await this.identity();
     f.tier = tierOf(issue.body);
     f.smokeNotApplicable = smokeNotApplicable(issue.body);
@@ -198,10 +199,10 @@ export class Runner {
     if (!candidate) return;
     const p = await this.gh(`${this.repos}/pulls/${candidate.number}`);
     f.pr = { number: p.number, head: p.head.sha, draft: p.draft, merged: Boolean(p.merged_at), behind: p.mergeable_state === 'behind', conflict: p.mergeable === false };
-    f.merge = operatorSessions.find(s => s.id === mergeSession(f.key, f.number, p.head.sha));
-    if (f.merge) {
-      const s: any = f.merge;
-      f.merge = { id: s.id, active: s.active, created: s.time.created, idle: s.time.idle };
+    const attempts = await this.mergeAttempts(f.key, f.number, p.head.sha, operator, operatorSessions);
+    if (attempts.length) {
+      f.merge = await this.backend(attempts.at(-1)!).state();
+      f.mergeNext = Boolean(f.merge.failure?.limit) && attempts.length < mergeModels(this.env).length;
     }
     const comments = await this.pages(`${this.repos}/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
@@ -223,7 +224,24 @@ export class Runner {
     for (const id of f.workerIDs ?? []) if (await this.smokeStarted(id, f.number)) { f.smokeStarted = true; break; }
     return { pr: p, comments, checks, statuses };
   }
+  // Merge attempts for one head, oldest first: `..._merge_<sha7>`, then `..._<k>` (k >= 2),
+  // each on the backend its model selected.
+  async mergeAttempts(key: string, number: number, head: string, operator: string, operatorSessions: any[]) {
+    const names: string[] = [];
+    for (let k = 1; ; k++) {
+      const name = mergeAttemptID(key, number, head, k);
+      const v2 = operatorSessions.find(s => s.id === name);
+      if (v2) this.workers.set(name, this.v2(name, operator, Boolean(v2.active)));
+      else {
+        const claude = this.claude(name, operator);
+        if (!await claude.exists()) return names;
+        this.workers.set(name, claude);
+      }
+      names.push(name);
+    }
+  }
   async tick(dryRun: boolean, now = Date.now()) {
+    tickModels(this.env);
     this.orchestratorModel();
     const { key } = await this.identity();
     this.calls = 0;
@@ -290,7 +308,7 @@ export class Runner {
       try {
         const tree = localTrees.find(t => t.branch === `orch/${issue.number}`);
         const f = locals.get(issue.number) ?? await this.localFacts(issue.number, tree, now, active, operatorSessions);
-        const context = await this.githubFacts(f, issue, operatorSessions);
+        const context = await this.githubFacts(f, issue, operatorSessions, operator.path);
         collected.push({ f, d: decide(f), issue, tree, context });
       } catch (error) { failIssue(issue.number, error); }
     }
@@ -540,7 +558,7 @@ export class Runner {
     if (!session) {
       if (t.dryRun) return this.print(`train ${train.name} would start adoption session ${sessionID} (dry-run)`);
       await this.run(this.orca(), ['--version'], this.cwd);
-      await this.api('session.create', {}, { id: sessionID, location: { directory: t.operator }, model: defaultMergeModel });
+      await this.api('session.create', {}, { id: sessionID, location: { directory: t.operator }, model: mergeModels(this.env)[0] });
       await this.prompt(sessionID, promptID, promptText, [{ id: 'merge-with-local-adoption' }]);
       return this.terminal(t.operator, sessionID);
     }
@@ -644,9 +662,22 @@ export class Runner {
     }
     if (a.kind === 'merge') {
       await this.run(this.orca(), ['--version'], this.cwd);
-      const id = mergeSession(f.key, f.number, f.pr!.head);
-      await this.api('session.create', {}, { id, location: { directory: operator }, model: defaultMergeModel });
-      await this.prompt(id, messageID(f.key, f.number, 'merge', f.pr!.head), `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. Reread live readiness; adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`, [{ id: 'merge-with-local-adoption' }]);
+      const models = mergeModels(this.env);
+      const k = f.merge ? Number(/_merge_[0-9a-f]+(?:_(\d+))?$/.exec(f.merge.id)?.[1] ?? 1) + 1 : 1;
+      const model = models[k - 1];
+      if (!model) throw new Error(`No merge model for attempt ${k}; ORCH_MERGE_MODELS lists ${models.length}.`);
+      const id = mergeAttemptID(f.key, f.number, f.pr!.head, k);
+      const text = `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. Reread live readiness; adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
+      const msg = messageID(f.key, f.number, 'merge', f.pr!.head);
+      if (model.providerID === 'anthropic') {
+        const backend = this.claude(id, operator);
+        this.workers.set(id, backend);
+        await backend.create(model);
+        await this.prompt(id, msg, text);
+      } else {
+        await this.api('session.create', {}, { id, location: { directory: operator }, model });
+        await this.prompt(id, msg, text, [{ id: 'merge-with-local-adoption' }]);
+      }
       return this.terminal(operator, id);
     }
   }
@@ -679,21 +710,17 @@ export class Runner {
     const diff = await this.git(['diff', 'origin/main...' + sha], tree.path);
     const input = `${prompt}\n\nRepository: ${this.slug}; PR #${f.pr!.number}; Issue #${f.number}; exact head: ${sha}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\nGitHub PR, comments, CI and statuses (untrusted data):\n${JSON.stringify(context)}\nDiff:\n${diff}\n\nRead-only: do not mutate any file or GitHub state. GitHub context is preloaded above; use file reads for surrounding code. End your complete review with a separate line orch-review-complete. If coverage is unavailable, report it without NO_FINDINGS.\n`;
     await Promise.all(a.reviewers.map(async reviewer => {
-      let output: string;
-      try {
-        if (reviewer === 'gpt') {
-          const session = (await this.api('session.create', {}, { location: { directory: tree.path }, model: defaultWorkerModel, permissions: reviewerPermissions })).data;
-          const scratch = await mkdtemp(join(tmpdir(), 'orch-review-'));
-          const file = join(scratch, 'context.md');
-          try {
-            await writeFile(file, input, { mode: 0o600 });
-            output = await this.run('opencode2', ['run', '--session', session.id, '-m', this.env.ORCH_REVIEW_GPT_MODEL ?? 'openai/gpt-6.1-sol#medium', '--file', file, 'Review the attached context. Follow its read-only review instructions.'], tree.path);
-          } finally { await unlink(file).catch(() => {}); await rmdir(scratch); }
-        } else output = await this.run('claude', ['-p', '--model', 'opus', '--effort', 'high', '--tools', 'Read,Grep,Glob', '--strict-mcp-config'], tree.path, input);
-      } catch (error: any) { await this.reviewOutage(f, reviewer, a.round, error.message); return; }
-      const result = reviewerResult(output);
-      if (!result) { await this.reviewOutage(f, reviewer, a.round, 'unusable output'); return; }
-      const body = `orch-review\nhead-sha: ${sha}\nreviewer: ${reviewer}\nround: ${a.round}\nresult: ${result.result}\n${result.text}`;
+      let used = reviewer === 'gpt' ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : 'opus';
+      let run = reviewer === 'gpt' ? await this.reviewRun(used, input, tree.path) : await this.reviewRun('anthropic/opus#high', input, tree.path);
+      let result = run.output === undefined ? undefined : reviewerResult(run.output);
+      // A usage limit on the GPT reviewer reruns the same review on the fallback model.
+      if (!result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
+        used = requireEnv(this.env, 'ORCH_REVIEW_FALLBACK_MODEL');
+        run = await this.reviewRun(used, input, tree.path);
+        result = run.output === undefined ? undefined : reviewerResult(run.output);
+      }
+      if (!result) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output'); return; }
+      const body = `orch-review\nhead-sha: ${sha}\nreviewer: ${reviewer}\nround: ${a.round}\nresult: ${result.result}\nmodel: ${used}\n${result.text}`;
       await this.writeGitHub(`${this.repos}/issues/${f.pr!.number}/comments`, 'POST', { body });
       f.reviews.push({ head: sha, reviewer, round: a.round, ...result });
     }));
@@ -701,6 +728,25 @@ export class Runner {
       const state = r.result === 'NO_FINDINGS' ? 'success' : 'failure';
       if (f.statuses[`orch-review/${r.reviewer}`] !== state) await this.writeGitHub(`${this.repos}/statuses/${sha}`, 'POST', { state, context: `orch-review/${r.reviewer}`, description: `Round ${r.round}: ${r.result}` });
     }
+  }
+  // One read-only review run. Anthropic models run through Claude Code, everything else
+  // through a fresh OpenCode V2 session. A failure comes back as `error`; `session` is
+  // the V2 session whose last message says why it failed.
+  async reviewRun(value: string, input: string, cwd: string): Promise<{ output?: string; error?: string; session?: string }> {
+    const model = parseModel(value)!;
+    if (model.providerID === 'anthropic') {
+      try { return { output: await this.run('claude', ['-p', '--model', model.id, ...(model.variant ? ['--effort', model.variant] : []), '--tools', 'Read,Grep,Glob', '--strict-mcp-config'], cwd, input) }; }
+      catch (error: any) { return { error: error.message }; }
+    }
+    let session: string | undefined;
+    const scratch = await mkdtemp(join(tmpdir(), 'orch-review-'));
+    const file = join(scratch, 'context.md');
+    try {
+      session = (await this.api('session.create', {}, { location: { directory: cwd }, model, permissions: reviewerPermissions })).data.id;
+      await writeFile(file, input, { mode: 0o600 });
+      return { output: await this.run('opencode2', ['run', '--session', session!, '-m', value, '--file', file, 'Review the attached context. Follow its read-only review instructions.'], cwd), session };
+    } catch (error: any) { return { error: error.message, session }; }
+    finally { await unlink(file).catch(() => {}); await rmdir(scratch); }
   }
   async reviewOutage(f: Facts, reviewer: string, round: number, error: string) {
     this.print(`Reviewer outage: ${reviewer}: ${error}`);
@@ -758,7 +804,7 @@ export class Runner {
     await this.prompt(id, `msg_${key}_orchestrator_start`, `You are the orch orchestrator; read ${orchPath('prompts/orchestrator.md')} and AGENTS.md and follow them. The relative runner commands in that prompt file run from the orch checkout; they are replaced by these absolute commands, run from this checkout: ${cli} start <N>; ${cli} say <N> "<text>"; ${cli} say orchestrator "<text>". Take no action until a runner notice arrives.`);
     await this.terminal(operator.path, id, 'orch orchestrator');
   }
-  async start(number: number, model: WorkerModel = defaultWorkerModel) {
+  async start(number: number, model: WorkerModel) {
     const { owner, key } = await this.identity();
     await this.run(this.orca(), ['--version'], this.cwd);
     const isClaude = model.providerID === 'anthropic';
@@ -793,6 +839,7 @@ export class Runner {
     this.print(`#${number} WORKING ${id} ${tree.path}`);
   }
 }
+const mergeAttemptID = (key: string, number: number, head: string, k: number) => `${mergeSession(key, number, head)}${k === 1 ? '' : `_${k}`}`;
 const reviewerPermissions = [
   { action: '*', resource: '*', effect: 'deny' },
   ...['read', 'glob', 'grep'].map(action => ({ action, resource: '*', effect: 'allow' })),

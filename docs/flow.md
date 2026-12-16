@@ -60,7 +60,9 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 - **Merge:** on READY the runner starts a fresh merge agent. It merges the PR,
   adopts the merged `main` in the operator checkout, applies any local adoption
   steps, and removes the worker's worktree. With two or more ready PRs the
-  runner lands them as one [merge train](#merge-train) instead.
+  runner lands them as one [merge train](#merge-train) instead. If the merge agent
+  stops on a provider usage limit, the runner starts the next model of
+  `ORCH_MERGE_MODELS` for the same head; any other stop escalates.
 - **Merge gate.** An Issue labelled `orch:merge-gate` holds its ready PR. The
   architect or operator adds it and states the release condition in the Issue's
   Decisions. In place of `merge`, the runner returns HELD and queues one `held`
@@ -79,7 +81,9 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
   only while no merge session exists for the head; a started session is not
   recalled (the operator stops it), and a stopped one escalates as usual. A HELD
   Issue keeps `orch:active` and its worker slot until it merges or is escalated.
-- **Reviewer outage** is retried on the next run and does not consume a round.
+- **Reviewer outage** is retried on the next run and does not consume a round. A GPT
+  reviewer usage limit is not an outage: the runner reruns the review in the same
+  tick on `ORCH_REVIEW_FALLBACK_MODEL` ([runner.md](runner.md)).
 - **Escalation** goes to the orchestrator and, from there, to the architect, who
   asks the operator only for what the system lacks. The
   runner never tries to resolve an unusual case itself. A BLOCKED smoke report

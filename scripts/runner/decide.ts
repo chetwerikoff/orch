@@ -1,11 +1,13 @@
 export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
-export type Session = { id: string; active: boolean; created: number; idle?: number };
+// `failure` is set when the session's last idle failed; `limit` marks a provider usage limit.
+export type Failure = { reason: string; limit: boolean };
+export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
 export type Request = { id: string; session: string; text: string };
 export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string };
 export type Smoke = { id?: number; head: string; result: 'PASS' | 'FAIL' | 'BLOCKED'; text: string };
 export type Facts = {
   number: number; now: number; key: string; flow: string; tier: 'T1' | 'T2' | 'T3';
-  worker?: Session; workerIDs?: string[]; merge?: Session; requests: Request[];
+  worker?: Session; workerIDs?: string[]; workerFallback?: string; merge?: Session; mergeNext?: boolean; requests: Request[];
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
@@ -36,11 +38,15 @@ export function queueNotice(key: string, issues: QueueIssue[], activeCount: numb
 }
 
 // These candidates also drive the free, local/V2-only read schedule.
-export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime'>) {
+export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'workerFallback' | 'localHead' | 'commitTime'>) {
   const notices: { kind: string; key: string | number; text: string }[] = [];
   for (const r of f.requests) notices.push({ kind: 'asks', key: r.id, text: `${r.session}: ${r.text}` });
   const w = f.worker;
-  if (w && !w.active && w.idle !== undefined) notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}` });
+  if (w && !w.active && w.idle !== undefined) {
+    const failed = w.failure ? `; failed ${w.failure.reason}` : '';
+    const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback}` : '';
+    notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}` });
+  }
   if (w?.active && f.localHead && f.commitTime !== undefined) {
     const periods = Math.floor((f.now - Math.max(f.commitTime, w.created)) / period);
     if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${periods}`, text: `${w.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head` });
@@ -48,7 +54,7 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
   return notices.map(n => ({ ...n, id: messageID(f.key, f.number, n.kind, n.key) }));
 }
 
-export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime' | 'seen'>): boolean {
+export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'workerFallback' | 'localHead' | 'commitTime' | 'seen'>): boolean {
   if (Math.floor(f.now / 60_000) % 5 === 0) return true;
   if (f.worker?.idle !== undefined && !f.worker.active && f.now >= f.worker.idle && f.now - f.worker.idle < 120_000) return true;
   return noticeCandidates(f).some(n => n.kind === 'asks' && !f.seen.includes(n.id));
@@ -111,7 +117,9 @@ export function decide(f: Facts): Decision {
       } else d = out('READY', { kind: 'merge' });
     }
     else if (f.merge.active) d = out('READY');
-    else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped but PR is not merged; orchestrator must inspect.` });
+    // A usage limit moves to the next configured merge model; any other stop escalates.
+    else if (f.merge.failure?.limit && f.mergeNext) d = out('READY', { kind: 'merge' });
+    else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped${f.merge.failure ? ` (failed ${f.merge.failure.reason})` : ''} but PR is not merged; orchestrator must inspect.` });
     // A posted review whose status write was interrupted needs only status repair.
     if (d.stage !== 'REVIEW' && last.some(r => r.head === p.head && f.statuses[`orch-review/${r.reviewer}`] !== (r.result === 'NO_FINDINGS' ? 'success' : 'failure'))) {
       d = out('REVIEW', { kind: 'review', round, reviewers: [] });
