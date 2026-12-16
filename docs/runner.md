@@ -17,6 +17,31 @@ There is no runner state file.
   Run commands from a checkout of this repository. Worker branches are `orch/<N>`.
 - `ORCA_CLI_COMMAND`: the exact executable for the selected Orca installation.
   Never set it to bare `orca` (on Linux that may be the screen reader).
+- **Role models** live only in the per-project env file, for orch
+  `~/.config/orch/orch.env` (the runner unit loads it with
+  `EnvironmentFile=%h/.config/orch/orch.env`). The `cli.ts` entrypoint loads the
+  same file with `process.loadEnvFile` before dispatch, so commands run outside the
+  unit (the orchestrator's `start` and `say`) see the same values; a value already
+  in the environment wins, and a missing file is an error naming it. This doc names
+  the variables, never their values; there are no model defaults in code. An unset
+  or empty variable fails the command that needs it with an error naming the
+  variable, before any side effect: `tick` (including `--dry-run`) checks the
+  four tick variables at its start; `start` checks `ORCH_WORKER_MODEL` only when
+  `--model` is absent. Values are `<providerID>/<modelID>[#<variant>]`.
+  **Every `anthropic/` model runs through Claude Code on the subscription**
+  (`claude -p --model <model> --effort <variant>`), never through OpenCode, which
+  has no Anthropic key; every other provider runs through OpenCode V2. This holds
+  for workers, merge agents, and reviewers.
+  - `ORCH_WORKER_MODEL`: the `start` model when `--model` is absent.
+  - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
+    failed on a usage limit; the orchestrator relaunches with it.
+  - `ORCH_MERGE_MODELS`: comma-separated, tried in order for the merge agent. The
+    merge-train adoption session uses the first entry with no fallback and stays
+    OpenCode-only, so `tick` rejects an `anthropic/` first entry.
+  - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
+  - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit.
+  The Claude Code Opus roles (architect, Opus reviewer, lens, editor) use `opus`,
+  which no variable owns.
 - `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID or
   Cursor first-user `orch-worker:` identity in the operator checkout on `main`).
   Notices queue there; the runner never answers a form or permission request.
@@ -45,8 +70,7 @@ and deletion in fake-backed tests until a live smoke run is explicitly authorize
 
 ```sh
 node scripts/runner/cli.ts start 12
-node scripts/runner/cli.ts start 12 --model zai-coding-plan/glm-5.3#high
-node scripts/runner/cli.ts start 12 --model anthropic/sonnet#high
+node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high
 node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]'
 node scripts/runner/cli.ts say 12 "Continue with the Issue's specified option."
 node scripts/runner/cli.ts tick --dry-run
@@ -66,11 +90,13 @@ Each explicit repeat creates
 the next worker session (`ses_orch_<N>`, then `ses_orch_<N>_2`, etc.), so it also
 recovers an interrupted start or resumes an escalated worker. It is not an
 automatic restart command: the orchestrator decides whether to call it.
-The default model is `openai/gpt-6.1-sol#medium`. An explicit `--model` applies to
+Without `--model`, the model is `ORCH_WORKER_MODEL`. An explicit `--model` applies to
 both the first start and relaunch; without `#variant`, no variant is sent.
-After a provider usage limit, the orchestrator uses
-`--model zai-coding-plan/glm-5.3#high`. There is no model auto-detection or retry
-change.
+After a provider usage limit, the `stopped` notice carries the failure reason (a
+failed V2 idle's `error.type`, such as `provider.chatgpt-limit`, or the Claude
+transcript's `rate_limit` API error) and the command
+`start <N> --model <ORCH_WORKER_FALLBACK_MODEL>`; the orchestrator decides whether
+to run it. There is no model auto-detection or automatic relaunch.
 
 `orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL=cursor/<model>` and a new
 `ORCH_ORCHESTRATOR_SESSION`. It refuses an existing chat, otherwise creates it in
@@ -78,7 +104,7 @@ the operator checkout on `main`, prompts it to read the orchestrator instruction
 and wait for runner notices, and opens an Orca terminal titled `orch orchestrator`
 running `node scripts/runner/cli.ts orchestrator-chat`. Its identity is not a
 worker (`ses_orch_<N>[_k]`). After merge and adoption, the operator sets
-`ORCH_ORCHESTRATOR_MODEL=cursor/grok-4.7-medium` and the new session name in the
+`ORCH_ORCHESTRATOR_MODEL=cursor/<model>` and the new session name in the
 runner unit, then runs this command. Until the chat exists, notices fail with
 `No Cursor transcript` and retry; unsetting the model returns to V2. No history
 is migrated.
@@ -422,11 +448,17 @@ SHA, not anything the reviewer printed. A lost status write is repaired from the
 posted comment without rerunning the reviewer. A dirty or wrong-head checkout
 fails rather than resetting the worker's work.
 
-Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`, defaulting to
-`openai/gpt-6.1-sol#medium`. After a usage-limit outage the orchestrator escalates;
-the architect can set `zai-coding-plan/glm-5.3#high` in the runner environment.
-There is no automatic switch. The runner still publishes the review comment and
-`orch-review/gpt` status under the `gpt` slot, including for the configured fallback.
+Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When `opencode2 run` fails or
+returns unusable output, the runner reads the review session's last message; on a
+usage limit (`error.type` starting `provider.` and containing `limit`) it reruns the
+same review in the same tick with `ORCH_REVIEW_FALLBACK_MODEL`. The runner still
+publishes the review comment and `orch-review/gpt` status under the `gpt` slot; the
+first body line after `result:` is `model: <value>`, the model actually used. Any
+other outage, or a failing fallback, is a reviewer outage as above.
+
+A merge agent that stopped on a usage limit is replaced for the same head by the
+next `ORCH_MERGE_MODELS` entry (session `ses_orch_<N>_merge_<sha7>_<k>`, k >= 2);
+a non-limit stop or the end of the list escalates.
 
 ### Orchestrator notices
 

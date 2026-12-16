@@ -39,10 +39,10 @@ rules do not settle go to the architect (duty 4).
      the Issue, the PR, and the open findings; after that
      escalate. Two steps you
    gave for the same problem without effect: escalate, no third attempt.
-3. **Model limit.** Workers run `openai/gpt-6.1-sol`. When one fails on a
-   provider usage or rate limit, relaunch it on `zai-coding-plan/glm-5.3` (variant
-   `high`) and log the switch. A GPT reviewer failing on a limit: escalate; the
-   architect switches the reviewer model.
+3. **Model limit.** A `stopped` notice that names a usage limit also names the
+   command `start <N> --model <fallback>`; run that command and log the switch. The
+   runner already moves a merge agent or GPT reviewer to its next model; a
+   `review-outage` after that fallback: escalate.
 4. **Escalations** (`orch:escalated`, `orch-escalation` comment): decide when the
    Issue and code settle it. Otherwise escalate to the architect: remove
    `orch:active`, add `orch:escalated`, post `orch-escalation` with the stage, what
