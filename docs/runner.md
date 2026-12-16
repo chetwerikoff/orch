@@ -277,8 +277,8 @@ architect with their journal timestamp as the failure ID, using the same
 half-open window. This survives `--collect` unloading the failed unit; it does
 not use `systemctl show`'s lost result. Wakes still go to the architect terminal.
 
-Orchestrator health wakes (scheduled ticks only, configured backend only) run
-before the failure scan above. All are stateless time windows over facts the
+Orchestrator health wakes (scheduled ticks only, configured backend only) are
+checked on the same scan; `missing` runs before the failure scan. All are stateless time windows over facts the
 backend returns; no marker, file or store is added, and a wake that repeats
 means the restore has not happened yet. `next:` names the architect's action.
 
@@ -294,11 +294,7 @@ means the restore has not happened yet. `next:` names the architect's action.
 inbox entry, so several queued notices wake once per hour per stuck episode. A
 Cursor chat cannot exist without its first `orch-worker:` message, and Cursor
 `stale` is not detected. A failed orchestrator turn (including a usage limit that
-ends it) is already `orchestrator-failed`. Architect duty 5 in
-[prompts/architect.md](../prompts/architect.md) owns the response.
-
-The 55-minute architect review prompt that runs this duty is the user timer
-`orch-architect-review.timer`; it is machine configuration, not tracked here.
+ends it) is already `orchestrator-failed`.
 
 Both notices use `$ORCA_CLI_COMMAND terminal send --terminal
 "$ORCH_ARCHITECT_TERMINAL" --enter --json --text "<text>"`. JSON `"ok": true`

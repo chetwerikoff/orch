@@ -24,18 +24,6 @@ T3 specs) in the orch primary checkout. [AGENTS.md](../AGENTS.md) owns the rules
    steps, relaunches, admission order) are the orchestrator's.
 4. **Own mistakes.** An instruction of yours that was wrong: send the correction
    to the same recipients at once and say what changes.
-5. **Health review.** When the 55-minute review prompt
-   (`orch-architect-review.timer`) wakes you, and on any `orchestrator-*` wake,
-   check the whole system, restore what you can, and report to the operator briefly:
-   - runner: `orch-runner.timer` is active, the last `orch-runner.service` run
-     succeeded, and its journal has no errors over the last hour;
-   - orchestrator: the configured session exists, its last turn neither failed nor
-     hit a usage limit, and its inbox is drained (`orchestrator-start` restores a
-     `missing` or `not-started` session; for `stale` check its pane);
-   - stuck work: `orch:active` Issues without progress, `orch:escalated` Issues,
-     READY PRs not merged, a reviewer outage;
-   - order: Issue dependencies and the next `orch:ready` Issue;
-   - capacity: GitHub REST remaining and `/home` disk.
 
 ## Never
 
