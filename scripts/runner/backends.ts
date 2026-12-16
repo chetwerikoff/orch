@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isSmokeStart } from './decide.ts';
 import type { Session, Request } from './decide.ts';
 import type { Run } from './runtime.ts';
 import type { WorkerModel } from './start.ts';
@@ -15,15 +16,15 @@ export interface WorkerBackend {
   smokeStarted(number: number): Promise<boolean>;
 }
 type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[]) => Promise<any>;
-const smokeID = (id: string, n: number) => id.startsWith(`msg_orch_${n}_smoke_`) && !id.startsWith(`msg_orch_${n}_smoke_fix_`);
 
 export class V2Backend implements WorkerBackend {
   name: string;
+  key: string;
   directory: string;
   api: API;
   active: boolean;
-  constructor(name: string, directory: string, api: API, active = false) {
-    this.name = name; this.directory = directory; this.api = api; this.active = active;
+  constructor(name: string, key: string, directory: string, api: API, active = false) {
+    this.name = name; this.key = key; this.directory = directory; this.api = api; this.active = active;
   }
   async create(model: WorkerModel) {
     await this.api('session.create', {}, { id: this.name, location: { directory: this.directory }, model });
@@ -46,11 +47,11 @@ export class V2Backend implements WorkerBackend {
       ...permissions.map((r: any) => ({ id: r.id, session: this.name, text: `${r.action} ${JSON.stringify(r.resources)} ${r.message ?? ''}` }))];
   }
   async smokeStarted(number: number) {
-    if ((await this.api('session.inbox.list', { sessionID: this.name })).data.some((m: any) => smokeID(m.id, number))) return true;
+    if ((await this.api('session.inbox.list', { sessionID: this.name })).data.some((m: any) => isSmokeStart(this.key, number, m.id))) return true;
     let cursor: string | undefined;
     do {
       const page = await this.api('session.message.list', { sessionID: this.name, type: 'user', limit: '100', ...(cursor ? { cursor } : {}) });
-      if (page.data.some((m: any) => smokeID(m.id, number))) return true;
+      if (page.data.some((m: any) => isSmokeStart(this.key, number, m.id))) return true;
       cursor = page.data.length === 100 ? page.cursor?.next : undefined;
     } while (cursor);
     return false;
@@ -89,11 +90,12 @@ export class ClaudeBackend implements WorkerBackend {
   readonly path: string;
   model?: WorkerModel;
   name: string;
+  key: string;
   directory: string;
   run: Run;
   read: ReadTranscript;
-  constructor(name: string, directory: string, run: Run, read = readTranscript, home = homedir()) {
-    this.name = name; this.directory = directory; this.run = run; this.read = read;
+  constructor(name: string, key: string, directory: string, run: Run, read = readTranscript, home = homedir()) {
+    this.name = name; this.key = key; this.directory = directory; this.run = run; this.read = read;
     this.uuid = claudeUUID(name); this.unit = `orch-claude-${this.uuid}`;
     this.path = join(home, '.claude/projects', directory.replace(/[^A-Za-z0-9]/g, '-'), `${this.uuid}.jsonl`);
   }
@@ -109,7 +111,7 @@ export class ClaudeBackend implements WorkerBackend {
   async exists() { return Boolean(await this.read(this.path)) || await this.active(); }
   async create(model: WorkerModel) { this.model = model; }
   async hasMessage(id: string) { return (await this.read(this.path))?.entries.some(e => entryID(e) === id) ?? false; }
-  async smokeStarted(number: number) { return (await this.read(this.path))?.entries.some(e => smokeID(entryID(e) ?? '', number)) ?? false; }
+  async smokeStarted(number: number) { return (await this.read(this.path))?.entries.some(e => isSmokeStart(this.key, number, entryID(e) ?? '')) ?? false; }
   async state() {
     const t = await this.read(this.path);
     const first = t?.entries.find(e => e.type === 'user');

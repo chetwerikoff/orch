@@ -4,7 +4,7 @@ export type Request = { id: string; session: string; text: string };
 export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string };
 export type Smoke = { id?: number; head: string; result: 'PASS' | 'FAIL' | 'BLOCKED'; text: string };
 export type Facts = {
-  number: number; now: number; tier: 'T1' | 'T2' | 'T3';
+  number: number; now: number; key: string; flow: string; tier: 'T1' | 'T2' | 'T3';
   worker?: Session; workerIDs?: string[]; merge?: Session; requests: Request[];
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
@@ -21,20 +21,22 @@ export type Action =
   | { kind: 'escalate'; reason: string; smokeReport?: number };
 export type Decision = { stage: Stage; action: Action };
 const period = 20 * 60_000;
-export const messageID = (n: number, kind: string, key: string | number) => `msg_orch_${n}_${kind}_${key}`;
-export function notice(number: number, kind: string, key: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
-  return { kind: 'notify', id: messageID(number, kind, key), text: `orch-notify #${number} ${kind} ${key}\n${facts.replace(/\s*\n\s*/g, ' ')}` };
+// `key` is the project key; every message ID carries it because V2 message IDs are global.
+export const messageID = (key: string, n: number, kind: string, suffix: string | number) => `msg_${key}_${n}_${kind}_${suffix}`;
+export const isSmokeStart = (key: string, n: number, id: string) => id.startsWith(messageID(key, n, 'smoke', '')) && !id.startsWith(messageID(key, n, 'smoke_fix', ''));
+export function notice(key: string, number: number, kind: string, suffix: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
+  return { kind: 'notify', id: messageID(key, number, kind, suffix), text: `orch-notify #${number} ${kind} ${suffix}\n${facts.replace(/\s*\n\s*/g, ' ')}` };
 }
 export type QueueIssue = { number: number; title: string; state: string; labels: { name: string }[]; pull_request?: unknown };
-export function queueNotice(issues: QueueIssue[], activeCount: number, seen: string[]): Action {
+export function queueNotice(key: string, issues: QueueIssue[], activeCount: number, seen: string[]): Action {
   const ready = issues.filter(i => i.state === 'open' && !i.pull_request && i.labels.some(l => l.name === 'orch:ready') && !i.labels.some(l => ['orch:active', 'orch:escalated'].includes(l.name))).sort((a, b) => a.number - b.number);
   if (activeCount >= 2 || !ready.length) return { kind: 'none' };
-  const n = notice(0, 'queue', `${ready.map(i => i.number).join('-')}_a${activeCount}`, ready.map(i => `#${i.number} ${i.title}`).join('; '));
+  const n = notice(key, 0, 'queue', `${ready.map(i => i.number).join('-')}_a${activeCount}`, ready.map(i => `#${i.number} ${i.title}`).join('; '));
   return seen.includes(n.id) ? { kind: 'none' } : n;
 }
 
 // These candidates also drive the free, local/V2-only read schedule.
-export function noticeCandidates(f: Pick<Facts, 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime'>) {
+export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime'>) {
   const notices: { kind: string; key: string | number; text: string }[] = [];
   for (const r of f.requests) notices.push({ kind: 'asks', key: r.id, text: `${r.session}: ${r.text}` });
   const w = f.worker;
@@ -43,10 +45,10 @@ export function noticeCandidates(f: Pick<Facts, 'number' | 'now' | 'requests' | 
     const periods = Math.floor((f.now - Math.max(f.commitTime, w.created)) / period);
     if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${periods}`, text: `${w.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head` });
   }
-  return notices.map(n => ({ ...n, id: messageID(f.number, n.kind, n.key) }));
+  return notices.map(n => ({ ...n, id: messageID(f.key, f.number, n.kind, n.key) }));
 }
 
-export function shouldReadGitHub(f: Pick<Facts, 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime' | 'seen'>): boolean {
+export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'localHead' | 'commitTime' | 'seen'>): boolean {
   if (Math.floor(f.now / 60_000) % 5 === 0) return true;
   if (f.worker?.idle !== undefined && !f.worker.active && f.now >= f.worker.idle && f.now - f.worker.idle < 120_000) return true;
   return noticeCandidates(f).some(n => n.kind === 'asks' && !f.seen.includes(n.id));
@@ -56,7 +58,7 @@ export function decide(f: Facts): Decision {
   const none: Action = { kind: 'none' };
   const out = (stage: Stage, action: Action = none): Decision => ({ stage, action });
   const prompt = (stage: Stage, reason: string, text: string): Decision => {
-    const id = messageID(f.number, reason, f.pr!.head);
+    const id = messageID(f.key, f.number, reason, f.pr!.head);
     return out(stage, f.seen.includes(id) ? none : { kind: 'prompt', id, text });
   };
   let d: Decision;
@@ -98,7 +100,7 @@ export function decide(f: Facts): Decision {
         ? out('ESCALATED', { kind: 'escalate', reason: 'Smoke failed twice; operator decision required.' })
         : prompt('FIXING', 'smoke_fix', `Fix orch-smoke-report failure on PR #${p.number}, head ${p.head}; push the fix.`);
     } else if (!pass) {
-      d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as docs/flow.md specifies.`);
+      d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as ${f.flow} specifies.`);
     } else if (p.behind || p.conflict) {
       d = prompt('FIXING', 'base', `PR #${p.number} is behind main or conflicts. Update this branch from main, resolve conflicts, and push.`);
     } else if (!f.merge) d = out('READY', { kind: 'merge' });
