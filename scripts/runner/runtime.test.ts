@@ -1548,10 +1548,10 @@ test('train: red train blocks builds, members take the per-PR path, notice once;
   assert.ok(trainPushes(f).includes(`push origin ${rebuilt}:refs/heads/${train.name}`));
   const pending = fixture(2);
   readyPR(pending, 1); readyPR(pending, 2);
-  const late = makeTrain(pending, [1, 2], { time: epoch - 31 * 60_000 });
+  const late = makeTrain(pending, [1, 2], { time: epoch - 61 * 60_000 });
   pending.checkRuns.set(late.tip, []);
   await pending.runner.tick(false, epoch);
-  assert.match(pending.output.join('\n'), /red: no green CI 31 minutes after the train commit/);
+  assert.match(pending.output.join('\n'), /red: no green CI 61 minutes after the train commit/);
   assert.equal(pending.inboxes.get('ses_orchestrator')![0].id, `msg_orch_0_train-red_${late.tip.slice(0, 7)}`);
 });
 test('train: no new train while a current train exists; a non-member candidate still merges per-PR', async () => {

@@ -571,7 +571,7 @@ train state file: branch names are the state.
   always removed.
 - **CI.** `.github/workflows/ci.yml` runs on `push` to `orch/train/**`; there
   is no carrier PR. Green means every check run on the exact train SHA
-  succeeds; no statuses are read for trains. No green CI 30 minutes after the
+  succeeds; no statuses are read for trains. No green CI 60 minutes after the
   train commit counts as red.
 - **Landing.** `git push origin <train sha>:refs/heads/main`, a plain
   fast-forward, never forced. After any push failure the runner re-reads

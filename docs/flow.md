@@ -193,7 +193,7 @@ dry-run output, REST cost): [runner.md](runner.md#merge-trains).
   appear.
 - **CI and landing.** CI runs on the train branch push. When every check on the
   train SHA succeeds, the runner fast-forwards `main` to the train (a plain
-  push, never forced). A failed check — or no green CI 30 minutes after the
+  push, never forced). A failed check — or no green CI 60 minutes after the
   train commit — leaves the red branch in place as the fact "this combination
   is red on this `main`", queues one `train-red` notice, and every member falls
   back to the per-PR path until a head or `main` change makes the train stale.
