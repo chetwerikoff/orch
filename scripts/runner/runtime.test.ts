@@ -1548,6 +1548,7 @@ test('train: red train blocks builds, members take the per-PR path, notice once;
   assert.ok(trainPushes(f).includes(`push origin ${rebuilt}:refs/heads/${train.name}`));
   const pending = fixture(2);
   readyPR(pending, 1); readyPR(pending, 2);
+  // 61 minutes clears the 60-minute train timeout without green CI.
   const late = makeTrain(pending, [1, 2], { time: epoch - 61 * 60_000 });
   pending.checkRuns.set(late.tip, []);
   await pending.runner.tick(false, epoch);
