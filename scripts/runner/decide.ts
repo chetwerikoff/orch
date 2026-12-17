@@ -87,6 +87,7 @@ export function decide(f: Facts): Decision {
   };
   let d: Decision;
   const p = f.pr;
+  const base = () => prompt('FIXING', 'base', `PR #${p!.number} is behind main or conflicts. Update this branch from main, resolve conflicts, and push.`);
   const failures = (f.ciFailures ?? []).slice(0, 10).join('\n');
   if (p?.merged) return out('MERGED', { kind: 'finish' });
   if (f.escalated) return out('ESCALATED', { kind: 'finish' });
@@ -95,6 +96,7 @@ export function decide(f: Facts): Decision {
       ? prompt('WORKING', 'cidone', `CI ${f.ci} on draft PR #${p.number}, head ${p.head}; fix it, or mark the PR ready when the Issue is done.${failures ? `\n${failures}` : ''}`)
       : out('WORKING');
   }
+  else if (f.ci !== 'success' && p.conflict) d = base();
   else if (f.ci === 'failure') d = prompt('FIXING', 'ci', `Fix failing CI on PR #${p.number}, head ${p.head}; push the fix.${failures ? `\n${failures}` : ''}`);
   else if (f.ci !== 'success') d = out('CI');
   else {
@@ -126,7 +128,7 @@ export function decide(f: Facts): Decision {
     } else if (!pass) {
       d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as ${f.flow} specifies.`);
     } else if (p.behind || p.conflict) {
-      d = prompt('FIXING', 'base', `PR #${p.number} is behind main or conflicts. Update this branch from main, resolve conflicts, and push.`);
+      d = base();
     } else if (!f.merge) {
       // The gate holds only the merge dispatch; every earlier branch above ran unchanged.
       if (f.mergeGate && !f.mergeReleases?.includes(p.head)) {
