@@ -52,18 +52,24 @@ project's own `AGENTS.md` owns project rules.
         adding one). Do not duplicate a class already covered by an open Issue.
         Mark the batched lines `batched #<N>`; report one-offs as noise.
      2. Change-effect review, derived from git and GitHub (no label, no local
-        store). Inputs: process changes merged in the last 21 days (for orch:
-        merges on `main` touching `AGENTS.md`, `prompts/`, `docs/`,
-        `scripts/runner/`, `.claude/skills/`; for a project: merges touching its
-        own AGENTS.md rules) whose Issue has an `Expected effect:` line and no
-        final `orch-effect` verdict yet. Count all others as "no stated effect".
-        Judge each change from before/after counts in the logs and GitHub
-        against its `Expected effect:` line: `keep` (worked); `revert` (no effect
-        or regression; open a revert Issue); `not-applied` (find why: rule
-        unread, wrong owner, contradicted elsewhere; fix that or revert);
-        `watch` (no evidence yet; the 21-day window forces a decision by the
-        third week). Record each verdict as one `orch-effect` comment on that
-        change's Issue: `verdict: <v> | evidence: <before/after> | next: #<N> or none`.
+        store). Inputs: (a) rule-text commits on `main` found with
+        `git log --since=21.days --grep '^why:'`, whose `why:`/`stops:`/`removed:`
+        lines replace `Expected effect:`; and (b) merged Issue-flow process
+        changes (code) in the last 21 days (for orch: merges on `main` touching
+        `AGENTS.md`, `prompts/`, `docs/`, `scripts/runner/`, `.claude/skills/`;
+        for a project: merges touching its own AGENTS.md rules) whose Issue has
+        an `Expected effect:` line and no final `orch-effect` verdict yet. Count
+        all others as "no stated effect". Judge each change from before/after
+        counts in the logs and GitHub against its `Expected effect:` (or
+        `why:`/`stops:`/`removed:` lines): `keep` (worked); `revert` (no effect
+        or regression; open a revert Issue, or for a rule-text commit revert it
+        directly via the [rule-text fast path](../AGENTS.md)); `not-applied`
+        (find why: rule unread, wrong owner, contradicted elsewhere; fix that or
+        revert); `watch` (no evidence yet; the 21-day window forces a decision by
+        the third week). Record each Issue-flow verdict as one `orch-effect`
+        comment on that change's Issue:
+        `verdict: <v> | evidence: <before/after> | next: #<N> or none`.
+        Rule-text commit verdicts go in the weekly summary.
      3. End the turn with a short summary in the architect pane: classes with
         Issues, noise, verdicts.
    - **Growth check.** The orch weekly batch reports `wc -l` of `AGENTS.md` and
