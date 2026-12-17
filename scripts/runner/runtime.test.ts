@@ -176,6 +176,7 @@ function fixture(count = 1, origin = orchOrigin) {
         const s = { ...body, id: body.id ?? 'ses_reviewer', time: { created: epoch } };
         sessions.push(s); return json({ data: s });
       }
+      if (op === 'session.switchModel') return '';
       if (op === 'session.get') return json({ data: sessions.find(s => s.id === params.sessionID) ?? fail('SessionNotFoundError') });
       if (op === 'session.message.get') return messages.get(params.sessionID)?.has(params.messageID) ? json({ data: { id: params.messageID } }) : fail('MessageNotFoundError');
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
@@ -447,6 +448,40 @@ test('start parses default and explicit models, including optional variants', as
     ['1', '--unknown', 'p/m'], ['1', '--model', 'p/m', 'extra'],
     ...['model', '/model', 'provider/', 'p/m#', 'p/m#v#x', 'p /m', 'p/m#v x'].map(model => ['1', '--model', model])]) {
     assert.throws(() => parseStartArgs(args, modelEnv), /Usage:/);
+  }
+});
+test('V2 start and relaunch re-apply the configured model variant after opening the terminal', async () => {
+  const f = fixture();
+  f.sessions.splice(1); f.trees.splice(1);
+  const first = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'max' };
+  const relaunch = { providerID: 'zai-coding-plan', id: 'glm-5.4', variant: 'high' };
+  await f.runner.start(1, first);
+  await f.runner.start(1, relaunch);
+  for (const [id, model] of [['ses_orch_1', first], ['ses_orch_1_2', relaunch]] as const) {
+    const terminal = f.calls.findIndex(c => c.file === '/orca-cli' && c.args[0] === 'terminal' && c.args.includes(`opencode2 --session ${id}`));
+    const sw = f.calls.findIndex(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel' && c.args.includes(`sessionID=${id}`));
+    assert.ok(terminal >= 0, `terminal call for ${id}`);
+    assert.ok(sw > terminal, `switchModel after terminal for ${id}`);
+    const call = f.calls[sw];
+    assert.deepEqual(JSON.parse(call.args[call.args.indexOf('--data') + 1]), { model });
+  }
+  assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel').length, 2);
+});
+test('V2 orchestrator-start re-applies the configured model variant after opening the terminal', async () => {
+  for (const recovery of [false, true]) {
+    const f = fixture(0);
+    f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+    if (recovery) f.messages.set('ses_orchestrator', new Set());
+    else f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_orchestrator_new';
+    await f.runner.orchestratorStart();
+    const id = recovery ? 'ses_orchestrator' : 'ses_orch_orchestrator_new';
+    const terminal = f.calls.findIndex(c => c.file === '/orca-cli' && c.args[0] === 'terminal' && c.args[1] === 'create');
+    const sw = f.calls.findIndex(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel' && c.args.includes(`sessionID=${id}`));
+    assert.ok(terminal >= 0, `terminal call (recovery=${recovery})`);
+    assert.ok(sw > terminal, `switchModel after terminal (recovery=${recovery})`);
+    const call = f.calls[sw];
+    assert.deepEqual(JSON.parse(call.args[call.args.indexOf('--data') + 1]), { model: { providerID: 'opencode-go', id: 'deepseek-v4.1-flash', variant: 'high' } });
+    if (recovery) assert.ok(!f.calls.some(c => c.args[1] === 'session.create'));
   }
 });
 test('three-Issue 30-minute dry-run schedule adds six escalation scans to its 96 GitHub calls', async () => {

@@ -40,6 +40,7 @@ function fixture() {
       if (args[1] === 'session.message.get') throw Object.assign(new Error('missing'), { stdout: '{"_tag":"MessageNotFoundError"}' });
       if (args[1] === 'session.inbox.list') return '{"data":[]}';
       if (args[1] === 'session.prompt') return '{}';
+      if (args[1] === 'session.switchModel') return '';
     }
     if (file === 'gh') {
       const path = args[args.indexOf('--method') + 2];
@@ -68,6 +69,7 @@ test('Cursor model selection, variant rejection, create-chat and journal termina
   assert.ok(f.calls.some(c => c.file === 'cursor-agent' && c.args[0] === '--version'));
   assert.deepEqual(f.calls.find(c => c.file === 'cursor-agent' && c.args[0] === 'create-chat'), { file: 'cursor-agent', args: ['create-chat'], cwd: directory });
   assert.ok(f.calls.some(c => c.file === '/orca-cli' && c.args.includes(`journalctl --user -f -u orch-cursor-${uuid}`)));
+  assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel'));
   const delivery = f.calls.find(c => c.file === 'systemd-run' && c.args[0] === '--user')!;
   assert.deepEqual(delivery.args.slice(0, -1), ['--user', '--collect', '--unit', `orch-cursor-${uuid}`, '--expand-environment=no', '--setenv=PATH', '--working-directory', directory,
     'cursor-agent', '-p', '--resume', uuid, '--model', model.id, '--force', '--trust', '--output-format', 'text']);

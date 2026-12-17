@@ -38,6 +38,9 @@ export class V2Backend implements WorkerBackend {
   async create(model: WorkerModel) {
     await this.api('session.create', {}, { id: this.name, location: { directory: this.directory }, model });
   }
+  async switchModel(model: WorkerModel) {
+    await this.api('session.switchModel', { sessionID: this.name }, { model });
+  }
   async hasMessage(id: string) {
     if (await this.api('session.message.get', { sessionID: this.name, messageID: id }, undefined, ['MessageNotFoundError'])) return true;
     return (await this.api('session.inbox.list', { sessionID: this.name })).data.some((m: any) => m.id === id);
