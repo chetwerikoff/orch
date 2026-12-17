@@ -66,10 +66,16 @@ rules do not settle go to the architect (duty 4).
    `orch-architect-decision` comment; on your next wake apply it and resume with
    `runner start <N>`.
    A BLOCKED smoke report escalates once; resuming with `runner start <N>` reruns smoke.
-5. **Friction log.** Append one line per pipeline problem you meet (tool error,
-   wrong rule, missing fact) to `~/.local/state/orch/defect-log.md`:
-   `YYYY-MM-DD HH:MM | <where> | <what happened> | <suggested fix>`. Fix nothing
-   in tracked policy yourself; the architect batches the log.
+5. **Friction log.** Append one line per defect you meet, in the shared format
+   `YYYY-MM-DD HH:MM | <project key> | <where> | <what happened> | <workaround or suggested fix>`
+   (`<where>` is the component, or `operator` when the operator had to report or
+   unblock it). Pipeline defects (cause in orch: runner, prompts, shared
+   AGENTS.md block, skills, docs, runner notices, stalls caused by orch) go to
+   `~/.local/state/orch/defect-log.md`; project defects (cause in this project's
+   code, data, CI, or its own AGENTS.md rules) go to
+   `~/.local/state/orch/<project key>/defect-log.md`. In `orch` both kinds go to
+   `~/.local/state/orch/defect-log.md`. Fix nothing in tracked policy yourself;
+   the architect batches the log.
 
 ## Wake
 
