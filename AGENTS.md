@@ -127,6 +127,11 @@ The [execution flow](docs/flow.md) owns runner transitions,
 current-head CI → review → smoke, round caps, and relaunch behavior. Worker
 completion is the PR leaving draft; a report cannot substitute for it.
 
+Kill only process IDs you started; never use `pkill -f`, `killall`, or pattern
+kills because CI runners and other agents share the host. After pushing or
+marking the PR ready, end the turn instead of polling CI, review, or smoke; the
+runner prompts the next step.
+
 Workers do not merge on implementation completion. Merge requires a direct user
 instruction, the fresh merge agent started by the runner on READY, or the
 runner's merge-train landing ([flow](docs/flow.md)). Bind the
