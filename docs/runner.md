@@ -13,24 +13,101 @@ There is no runner state file.
   Cursor workers require `cursor-agent`. Claude and Cursor workers also require
   user systemd (`systemd-run`, `systemctl`, `journalctl`). Claude worker panes
   also require `jq`.
-- A local operator checkout on `main` in this repository's git worktree list.
-  Run commands from a checkout of this repository. Worker branches are `orch/<N>`.
+- A local operator checkout on `main` in the target repository's git worktree
+  list. Run commands from a checkout of the target repository ([below](#target-repository-and-project-key)).
+  Worker branches are `orch/<N>`.
 - `ORCA_CLI_COMMAND`: the exact executable for the selected Orca installation.
   Never set it to bare `orca` (on Linux that may be the screen reader).
+- **Role models** live only in the per-project env file,
+  `~/.config/orch/<project>.env` (for orch, `~/.config/orch/orch.env`); the runner
+  template loads it with `EnvironmentFile=-%h/.config/orch/%i.env`. The `cli.ts`
+  entrypoint always loads `~/.config/orch/orch.env` with `process.loadEnvFile`
+  before dispatch, even for another project; a value already in the environment
+  wins, and a missing `orch.env` is an error naming it. For manual commands
+  outside the project's runner unit, load the project's env file into the shell
+  first ([Commands](#commands)). This doc names
+  the variables, never their values; there are no model defaults in code. An unset
+  or empty variable fails the command that needs it with an error naming the
+  variable, before any side effect: `tick` (including `--dry-run`) checks the
+  four tick variables at its start; `start` checks `ORCH_WORKER_MODEL` only when
+  `--model` is absent. Values are `<providerID>/<modelID>[#<variant>]`.
+  **Every `anthropic/` model runs through Claude Code on the subscription**
+  (`claude -p --model <model> --effort <variant>`), never through OpenCode, which
+  has no Anthropic key; every other provider runs through OpenCode V2. This holds
+  for workers, merge agents, and reviewers.
+  - `ORCH_WORKER_MODEL`: the `start` model when `--model` is absent.
+  - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
+    failed on a usage limit; the orchestrator relaunches with it.
+  - `ORCH_MERGE_MODELS`: comma-separated, tried in order for the merge agent. The
+    merge-train adoption session uses the first entry with no fallback and stays
+    OpenCode-only, so `tick` rejects an `anthropic/` first entry.
+  - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
+  - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit.
+  The Claude Code Opus roles (architect, Opus reviewer, lens, editor) use `opus`,
+  which no variable owns.
 - `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID or
   Cursor first-user `orch-worker:` identity in the operator checkout on `main`).
   Notices queue there; the runner never answers a form or permission request.
-- `ORCH_ORCHESTRATOR_MODEL`: unset preserves V2; `cursor/<model>` selects Cursor
-  Agent. Any other value makes `tick` and `orchestrator-start` fail with a
-  configuration error. Cursor uses its saved `orch-worker-model:` on later
-  prompts; changing the variable does not change an existing chat's model.
-- `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle, read
-  by the runner unit from `EnvironmentFile=-%h/.config/orch/architect.env`.
-  The architect refreshes that file after a reboot; it is operator configuration.
-- GitHub labels `orch:ready`, `orch:active`, and `orch:escalated` must exist. Create
+- `ORCH_ORCHESTRATOR_MODEL` (operator value in the project's
+  `~/.config/orch/<project>.env`; no orchestrator model literal lives in code).
+  Every reader (`tick`, `say orchestrator`, `orchestrator-start`) applies one contract:
+  - unset: V2 for `tick` and `say`; `orchestrator-start` fails and asks to set it;
+  - `cursor/<model>`: Cursor Agent. Cursor uses its saved `orch-worker-model:` on
+    later prompts; changing the variable does not change an existing chat's model;
+  - `anthropic/<model>[#variant]`: a configuration error everywhere (`tick`
+    fails too). Anthropic models run only through Claude Code, which the
+    orchestrator lacks;
+  - any other `<provider>/<model>[#variant]`: V2 for `tick`, `say` and
+    `orchestrator-start`. It sets the model only when `orchestrator-start` creates
+    the session; an existing session keeps its own model;
+  - `orchestrator-chat` stays Cursor-only.
+- `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle for the
+  project, in `~/.config/orch/<project>.env` (loaded by the runner template). The
+  architect refreshes that file after a reboot; it is operator configuration.
+- GitHub labels `orch:ready`, `orch:active`, `orch:escalated`, and `orch:merge-gate` must exist. Create
   each once with `gh label create <label>` if needed.
   The GitHub credential needs Issues/PR/comment/status writes, and `workflow`
   scope when publishing the required CI workflow.
+
+## Target repository and project key
+
+The runner drives the GitHub repository of the checkout it runs from: started
+from the orch checkout it handles orch, started from a LeoPoker or AppliedIn
+checkout it handles that repository's Issues and PRs. There is no config file
+and no flag.
+
+- **Identity.** `owner/name` comes from `git remote get-url origin` in the
+  runner's working directory. Accepted forms are `https://github.com/<o>/<n>`
+  and `git@github.com:<o>/<n>`, each with or without `.git`. Any other origin
+  makes `tick`, `start`, `say` and `orchestrator-start` fail with a
+  configuration error naming the origin URL. Every `repos/<o>/<n>/...` path, the
+  PR head filter `<o>:orch/<N>`, and every prompt text naming the repository are
+  built from it.
+- **Project key.** `<key>` is the repository name lowercased with every
+  character outside `[a-z0-9]` replaced by `_` (`orch`, `leopoker`,
+  `appliedin`). Worker, merge and train session names are
+  `ses_<key>_<N>[_k]`, `ses_<key>_<N>_merge_<sha7>` and `ses_<key>_train_<sha7>`;
+  V2 message IDs are `msg_<key>_<N>_<kind>_<suffix>` and
+  `msg_<key>_orchestrator_start`. V2 message and inbox IDs are global primary
+  keys in the shared OpenCode database, so the key must be in every ID. For
+  `orch` every name and ID is byte-identical to the unkeyed form. Everywhere
+  below, `ses_<key>_...` and `msg_<key>_...` are written in this form.
+- **Key rule.** Projects run on one machine must have distinct keys, and no key
+  may start with another key followed by `_`. Names such as `acme/Widget` and
+  `other/Widget`, or `a-b` and `a_b`, share a key; keys `orch` (#2, attempt 3) and
+  `orch_2` (#3) both produce `ses_<key>_2_3`. The runner does not
+  enforce the rule.
+- **Unchanged in every repository:** branch names `orch/<N>` and
+  `orch/train/**`, labels `orch:*`, and the default branch, which must be
+  `main`. All checks on a PR head are required.
+- **orch-owned files use absolute paths**, resolved from the runner module
+  location. The worker start prompt tells the worker to read the target
+  repository's own `AGENTS.md` and `<orch root>/docs/flow.md`; the smoke prompt
+  names `<orch root>/docs/flow.md`; the orchestrator start prompt names
+  `<orch root>/prompts/orchestrator.md` and gives absolute `start` and `say`
+  commands that replace the relative commands in that file. The orchestrator
+  terminal runs `<orch root>/scripts/runner/cli.ts orchestrator-chat` with the
+  target checkout as its working directory.
 
 Use the installed V2 API contract for integration details, without web access:
 
@@ -43,10 +120,20 @@ and deletion in fake-backed tests until a live smoke run is explicitly authorize
 
 ## Commands
 
+For a manual command in another project, first load that project's env file into
+the shell from its checkout; its values win over `~/.config/orch/orch.env`, which
+`cli.ts` still loads and requires to exist:
+
+```sh
+set -a
+. ~/.config/orch/<project>.env
+set +a
+node <orch root>/scripts/runner/cli.ts orchestrator-start
+```
+
 ```sh
 node scripts/runner/cli.ts start 12
-node scripts/runner/cli.ts start 12 --model zai-coding-plan/glm-5.3#high
-node scripts/runner/cli.ts start 12 --model anthropic/sonnet#high
+node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high
 node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]'
 node scripts/runner/cli.ts say 12 "Continue with the Issue's specified option."
 node scripts/runner/cli.ts tick --dry-run
@@ -64,25 +151,40 @@ the exact `orch/<N>` branch, creates the worker session, queues the Issue prompt
 opens a visible backend terminal (V2: `opencode2 --session <id>`), removes
 `orch:escalated`, and adds `orch:active`. An existing worktree is reused.
 Each explicit repeat creates
-the next worker session (`ses_orch_<N>`, then `ses_orch_<N>_2`, etc.), so it also
+the next worker session (`ses_<key>_<N>`, then `ses_<key>_<N>_2`, etc.), so it also
 recovers an interrupted start or resumes an escalated worker. It is not an
 automatic restart command: the orchestrator decides whether to call it.
-The default model is `openai/gpt-6.1-sol#medium`. An explicit `--model` applies to
+Without `--model`, the model is `ORCH_WORKER_MODEL`. An explicit `--model` applies to
 both the first start and relaunch; without `#variant`, no variant is sent.
-After a provider usage limit, the orchestrator uses
-`--model zai-coding-plan/glm-5.3#high`. There is no model auto-detection or retry
-change.
+After a provider usage limit, the `stopped` notice carries the failure reason (a
+failed V2 idle's `error.type`, such as `provider.chatgpt-limit`, or the Claude
+transcript's `rate_limit` API error) and the command
+`start <N> --model <ORCH_WORKER_FALLBACK_MODEL>`; the orchestrator decides whether
+to run it. There is no model auto-detection or automatic relaunch.
 
-`orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL=cursor/<model>` and a new
-`ORCH_ORCHESTRATOR_SESSION`. It refuses an existing chat, otherwise creates it in
-the operator checkout on `main`, prompts it to read the orchestrator instructions
-and wait for runner notices, and opens an Orca terminal titled `orch orchestrator`
-running `node scripts/runner/cli.ts orchestrator-chat`. Its identity is not a
-worker (`ses_orch_<N>[_k]`). After merge and adoption, the operator sets
-`ORCH_ORCHESTRATOR_MODEL=cursor/grok-4.7-medium` and the new session name in the
-runner unit, then runs this command. Until the chat exists, notices fail with
-`No Cursor transcript` and retry; unsetting the model returns to V2. No history
-is migrated.
+`orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL` (contract above) and a new
+`ORCH_ORCHESTRATOR_SESSION`; it works for V2 and Cursor. It always sends the start
+message `msg_<key>_orchestrator_start` (read the orchestrator instructions, wait
+for runner notices) and opens an Orca terminal titled `orch orchestrator` in the
+operator checkout on `main`. Its identity is not a worker (`ses_<key>_<N>[_k]`).
+There is one orchestrator per project: its session lives in the `main` worktree
+of the working directory (that project's operator checkout), and the project's
+`~/.config/orch/<project>.env` sets its session name and model. The operator sets
+`ORCH_ORCHESTRATOR_MODEL` and the session name there, then runs this command. For
+a non-orch project, `~/.config/orch/orch.env` must still exist because `cli.ts`
+loads it, and the project's env file must be loaded into the shell first so its
+values override `orch.env` ([Commands](#commands)).
+
+- Cursor (`cursor/<model>`): refuses an existing chat, otherwise creates it; the
+  pane runs `node scripts/runner/cli.ts orchestrator-chat`. Until the chat exists,
+  notices fail with `No Cursor transcript` and retry. No history is migrated.
+- V2 (any other non-anthropic provider): creates the V2 session
+  `ORCH_ORCHESTRATOR_SESSION` with that model in the operator checkout; the pane
+  runs `opencode2 --session <id>`. It refuses an existing session, except a
+  `not-started` one (see [Architect wakes](#architect-wakes)): then it skips
+  creation and only sends the start message and opens the pane. This recovers a
+  partial start and answers the `not-started` wake. The start message is
+  idempotent by ID.
 
 `bootstrap <target checkout>` installs orch's shared policy into another project.
 It writes the part of orch `AGENTS.md` between `<!-- orch-policy:start -->` and
@@ -97,7 +199,7 @@ that is not a directory or is the orch root, and a target `AGENTS.md` with a lon
 reversed, or duplicate marker, before writing anything. It does not commit.
 
 `say orchestrator "<text>"` sends to `ORCH_ORCHESTRATOR_SESSION` through the
-configured backend (V2 queues the message when the model is unset). For Cursor,
+configured backend (V2 queues the message unless the model selects Cursor). For Cursor,
 it waits for the same transient unit used by the runner to stop, polling every
 2 seconds for up to 10 minutes; a timeout exits 1 without sending.
 
@@ -109,11 +211,12 @@ prints `sent` or an error on stderr and input continues. Ctrl-D ends input and
 closes the journal follower after queued lines; Ctrl-C stops it and any pending
 send immediately. It does not start an interactive Cursor agent.
 
-To reopen a closed pane, use the runner unit's environment (including its PATH,
-`ORCH_ORCHESTRATOR_SESSION`, and `ORCH_ORCHESTRATOR_MODEL`) and run:
+To reopen a closed pane, use the project runner instance's environment (including
+its PATH and variables from `~/.config/orch/<project>.env`, such as
+`ORCH_ORCHESTRATOR_SESSION` and `ORCH_ORCHESTRATOR_MODEL`) and run:
 
 ```sh
-orca terminal create --worktree path:<operator checkout> --title "orch orchestrator" --command "node scripts/runner/cli.ts orchestrator-chat"
+orca terminal create --worktree path:<operator checkout> --title "orch orchestrator" --command "node <orch root>/scripts/runner/cli.ts orchestrator-chat"
 ```
 
 ### Claude Code workers
@@ -124,8 +227,8 @@ and `systemd-run --version` instead of `opencode2 --version`.
 The executable is the `claude` resolved by the runner's
 PATH, also used by Opus reviews. Merge agents remain V2.
 
-Worker names share suffixes across all three backends: `ses_orch_<N>`,
-`ses_orch_<N>_2`, etc. Each fresh process reads the full V2 session list and Cursor
+Worker names share suffixes across all three backends: `ses_<key>_<N>`,
+`ses_<key>_<N>_2`, etc. Each fresh process reads the full V2 session list and Cursor
 transcript names, then probes Claude names from suffix 1 upward.
 A Claude worker exists when its transcript
 exists or its unit is active (including before its first transcript write).
@@ -156,7 +259,7 @@ An active unit is the only lock: ordinary prompts wait for a later tick, with no
 queue, and systemd rejects a second launch with the same active unit name.
 
 Every Claude prompt starts with `orch-msg: <message-id>`. Dedup reads exact first
-lines of user entries; smoke-start history checks `msg_orch_<N>_smoke_` IDs,
+lines of user entries; smoke-start history checks `msg_<key>_<N>_smoke_` IDs,
 excluding `smoke_fix_`, across all worker suffixes just as V2 does.
 
 Print mode has no forms. When it needs an answer, the worker ends its turn with
@@ -166,7 +269,7 @@ Print mode has no forms. When it needs an answer, the worker ends its turn with
 ends the request. Mid-turn lines in an active unit do not count.
 
 `say <N> "<text>"` sends to the latest worker through its backend with ID
-`msg_orch_<N>_say_<epoch-ms>`. For Claude it fails while the unit is active; retry
+`msg_<key>_<N>_say_<epoch-ms>`. For Claude it fails while the unit is active; retry
 after it stops. This is also how the orchestrator answers `orch-ask` requests.
 
 Claude runs with `--output-format stream-json --verbose`, so the journal carries
@@ -191,7 +294,7 @@ a worker backend; merge agents and reviewers are unchanged.
 
 Start runs `cursor-agent create-chat` (no workspace option), which returns a bare
 UUID. The first prompt starts with `orch-msg: <message-id>`, then
-`orch-worker: ses_orch_<N>[_k]`, then `orch-worker-model: cursor/<model>` and the
+`orch-worker: ses_<key>_<N>[_k]`, then `orch-worker-model: cursor/<model>` and the
 existing start text. Later processes recover identity and model from that first
 user message in
 `~/.cursor/projects/<encoded-worktree>/agent-transcripts/<chat-id>/<chat-id>.jsonl`.
@@ -215,7 +318,7 @@ Claude. The active unit is the only lock: ordinary prompts wait for another tick
 `say <N> "<text>"` fails while active. Never run a concurrent interactive resume.
 Dedup checks the exact `orch-msg:` first prompt line in user messages, after
 Cursor's timestamp/`<user_query>` prefix (when present). Smoke history
-counts `msg_orch_<N>_smoke_` IDs but not `msg_orch_<N>_smoke_fix_`, across suffixes.
+counts `msg_<key>_<N>_smoke_` IDs but not `msg_<key>_<N>_smoke_fix_`, across suffixes.
 Idle time is transcript mtime; creation time is file birth time, not an entry
 timestamp. Pending requests are empty; the orchestrator reads a last-message
 question as `asks` on a stopped notice.
@@ -283,13 +386,33 @@ architect with their journal timestamp as the failure ID, using the same
 half-open window. This survives `--collect` unloading the failed unit; it does
 not use `systemctl show`'s lost result. Wakes still go to the architect terminal.
 
+Orchestrator health wakes (scheduled ticks only, configured backend only) are
+checked on the same scan; `missing` runs before the failure scan. All are stateless time windows over facts the
+backend returns; no marker, file or store is added, and a wake that repeats
+means the restore has not happened yet. `next:` names the architect's action.
+
+| Condition | Fact | Wakes when | Text |
+| --- | --- | --- | --- |
+| `missing` | no session/chat named `ORCH_ORCHESTRATOR_SESSION` (V2 `session.get` not found; Cursor `chat()` finds none; an ambiguous Cursor identity is a runner error, not `missing`) | the tick falls in minutes 0-4 of the hour, i.e. the :00 tick | `orch-notify #0 orchestrator-missing <session>; next: orchestrator-start` |
+| `not-started` (V2 only) | no `msg_<key>_orchestrator_start` message, and the first user message is not a `say orchestrator` message | the session's `time.created` age is in `[5 + 60k, 10 + 60k)` minutes, k >= 0 | `orch-notify #0 orchestrator-not-started <session>; next: orchestrator-start` |
+| `stale` (V2 only) | the session inbox holds a notice whose `time.created` is 15 minutes old or more, active session or not (a turn stuck retrying a usage limit counts) | the oldest inbox entry's age is in `[15 + 60k, 20 + 60k)` minutes | `orch-notify #0 orchestrator-stale <session> <oldest inbox entry id>; next: check the orch orchestrator pane` |
+
+`missing` is evaluated first; while it holds, the tick skips the
+`orchestrator-failed`, `not-started` and `stale` reads, and fails with an error
+(a configuration fault). Its latency is up to one hour. `stale` keys on the oldest
+inbox entry, so several queued notices wake once per hour per stuck episode. A
+Cursor chat cannot exist without its first `orch-worker:` message, and Cursor
+`stale` is not detected. A failed orchestrator turn (including a usage limit that
+ends it) is already `orchestrator-failed`.
+
 Both notices use `$ORCA_CLI_COMMAND terminal send --terminal
 "$ORCH_ARCHITECT_TERMINAL" --enter --json --text "<text>"`. JSON `"ok": true`
 means Orca accepted the input, **not** that the architect started a turn: the wake
 is best-effort. An unset terminal or failed send uses the per-Issue failure path
 (`#0` for orchestrator failures); other work continues and the tick exits 1.
 No escalation marker is posted after a failed send, so the next scheduled tick
-retries it. The existing operator `OnFailure=` unit logs tick failures.
+retries it. The `orch-runner-failed@%i.service` `OnFailure=` template logs tick
+failures.
 Dry-run prints due wakes marked `(dry-run)` but sends and posts nothing.
 
 A non-scheduled tick with no `orch/<N>` worktree makes **zero V2 calls**,
@@ -303,41 +426,55 @@ notice stays first). `runner start <N>` resumes in a new worker session, where
 the unchanged smoke prompt ID can be sent again. A handled BLOCKED report still
 counts as smoke started, but not as a failure; remaining reports decide the stage.
 
-For effectful ticks use the same systemd unit as the timer, including on demand:
+For effectful ticks use the same systemd unit as the timer, including on demand,
+for the project instance (here `orch`):
 
 ```sh
-systemctl --user start orch-runner.service
-journalctl --user -u orch-runner.service -n 100 --no-pager
+systemctl --user start orch-runner@orch.service
+journalctl --user -u orch-runner@orch.service -n 100 --no-pager
 ```
 
-Direct `node scripts/runner/cli.ts tick` is the unit's entrypoint, not a second
-concurrent scheduler. Run it manually only with the timer stopped and no active
-unit. systemd serializes timer and on-demand starts of the **same** oneshot unit;
-reviewers finish inside that invocation. There is no additional lock or lease.
+Direct `node <orch root>/scripts/runner/cli.ts tick` is the unit's entrypoint, not
+a second concurrent scheduler. Run it manually only with that instance's timer
+stopped and no active unit. systemd serializes timer and on-demand starts of the
+**same** oneshot unit; reviewers finish inside that invocation. There is no
+additional lock or lease.
 
 ## Scheduling
 
-Create `~/.config/systemd/user/orch-runner.service`, replacing the example paths
-and session ID with current native values. Use absolute executable paths in
-`PATH`/`ExecStart` as needed; systemd does not load interactive shell dotfiles.
-Keep credentials out of the unit; use the selected tools' normal authentication.
+The runner is a systemd user template, instanced by the project checkout's
+directory name under `~/Projects/<project>`. Create
+`~/.config/systemd/user/orch-runner@.service`, replacing the example paths with
+current native values. Use absolute executable paths in `PATH`/`ExecStart` as
+needed; systemd does not load interactive shell dotfiles. Keep credentials out of
+the unit; use the selected tools' normal authentication.
 
 ```ini
 [Unit]
-Description=orch runner tick
+Description=orch runner tick (%i)
+OnFailure=orch-runner-failed@%i.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/absolute/path/to/orch
+WorkingDirectory=%h/Projects/%i
 Environment=PATH=/absolute/path/to/tools:/usr/local/bin:/usr/bin:/bin
-Environment=ORCA_CLI_COMMAND=/absolute/path/to/orca-cli
-Environment=ORCH_ORCHESTRATOR_SESSION=ses_current_orchestrator
-EnvironmentFile=-%h/.config/orch/architect.env
-ExecStart=/absolute/path/to/node scripts/runner/cli.ts tick
+EnvironmentFile=-%h/.config/orch/%i.env
+ExecStart=/absolute/path/to/node /absolute/path/to/orch/scripts/runner/cli.ts tick
 TimeoutStartSec=infinity
 ```
 
-Create `~/.config/systemd/user/orch-runner.timer`:
+The project's `~/.config/orch/<project>.env` is loaded as
+`~/.config/orch/%i.env`; for orch it is `~/.config/orch/orch.env`. It holds that
+project's `ORCH_ORCHESTRATOR_SESSION`, `ORCH_ARCHITECT_TERMINAL`,
+`ORCH_ORCHESTRATOR_MODEL`, and `ORCA_CLI_COMMAND`, plus its role models
+([Requirements](#requirements)). The leading `-` makes the file optional to
+systemd; the runner still fails on an unset variable it needs.
+
+Failure handling stays the template `orch-runner-failed@.service`, named per
+instance by `OnFailure=orch-runner-failed@%i.service`; its existing operator hook
+logs tick failures.
+
+Create `~/.config/systemd/user/orch-runner@.timer`:
 
 ```ini
 [Unit]
@@ -346,7 +483,7 @@ Description=Run orch every minute
 [Timer]
 OnCalendar=*-*-* *:*:00
 AccuracySec=1s
-Unit=orch-runner.service
+Unit=orch-runner@%i.service
 
 [Install]
 WantedBy=timers.target
@@ -354,8 +491,12 @@ WantedBy=timers.target
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user enable --now orch-runner.timer
+systemctl --user enable --now orch-runner@orch.timer
 ```
+
+Each project enables its own timer instance; for example
+`systemctl --user enable --now orch-runner@leopoker.timer` runs the runner in
+`~/Projects/leopoker`.
 
 Every minute reads local git and worker-backend facts for all local worker branches.
 On minutes divisible by five it lists labelled Issues and refreshes their GitHub
@@ -382,6 +523,23 @@ add event and comment reads; any BLOCKED smoke report in
 the PR history adds an Issue-comment read, even after a later FAIL. Pagination and new idle/question reasons
 also add calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`
 before/after also works when other consumers are not using the shared token.
+
+### Migrating orch
+
+The existing single-project orch unit becomes the `orch` instance:
+
+1. Merge `~/.config/orch/architect.env` into the existing
+   `~/.config/orch/orch.env` rather than replacing it: append its
+   `ORCH_ARCHITECT_TERMINAL` setting and preserve the existing role-model values.
+   Also move the old unit's inline `ORCH_ORCHESTRATOR_SESSION`,
+   `ORCH_ORCHESTRATOR_MODEL`, and `ORCA_CLI_COMMAND` settings into `orch.env`,
+   keeping the current values.
+2. Disable `orch-runner.timer` and enable `orch-runner@orch.timer`:
+
+   ```sh
+   systemctl --user disable --now orch-runner.timer
+   systemctl --user enable --now orch-runner@orch.timer
+   ```
 
 ## Merge trains
 
@@ -421,7 +579,7 @@ train state file: branch names are the state.
   train means landed; a main different from the base deletes the train (the
   next scheduled tick rebuilds); anything else is a runner error and the train
   stays. Landed trains complete idempotently: close open member Issues, start
-  `ses_orch_train_<sha7>` (merge model) with the `merge-with-local-adoption`
+  `ses_<key>_train_<sha7>` (merge model) with the `merge-with-local-adoption`
   skill and an Orca terminal — re-prompting it if it exists but was never
   prompted — and delete the branch only after that session
   stops and every member still listed with `orch:active` reads `merged_at`.
@@ -444,16 +602,22 @@ SHA, not anything the reviewer printed. A lost status write is repaired from the
 posted comment without rerunning the reviewer. A dirty or wrong-head checkout
 fails rather than resetting the worker's work.
 
-Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`, defaulting to
-`openai/gpt-6.1-sol#medium`. After a usage-limit outage the orchestrator escalates;
-the architect can set `zai-coding-plan/glm-5.3#high` in the runner environment.
-There is no automatic switch. The runner still publishes the review comment and
-`orch-review/gpt` status under the `gpt` slot, including for the configured fallback.
+Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When `opencode2 run` fails or
+returns unusable output, the runner reads the review session's last message; on a
+usage limit (`error.type` starting `provider.` and containing `limit`) it reruns the
+same review in the same tick with `ORCH_REVIEW_FALLBACK_MODEL`. The runner still
+publishes the review comment and `orch-review/gpt` status under the `gpt` slot; the
+first body line after `result:` is `model: <value>`, the model actually used. Any
+other outage, or a failing fallback, is a reviewer outage as above.
+
+A merge agent that stopped on a usage limit is replaced for the same head by the
+next `ORCH_MERGE_MODELS` entry (session `ses_<key>_<N>_merge_<sha7>_<k>`, k >= 2);
+a non-limit stop or the end of the list escalates.
 
 ### Orchestrator notices
 
 All notices queue into `ORCH_ORCHESTRATOR_SESSION` with delivery `queue`, ID
-`msg_orch_<N>_<kind>_<key>`, and text `orch-notify #<N> <kind> <key>` followed by
+`msg_<key>_<N>_<kind>_<suffix>`, and text `orch-notify #<N> <kind> <suffix>` followed by
 one facts line. An ID already in the session's messages or inbox is skipped; no
 separate dedup store is used. Existing worker notices are `asks` (request ID),
 `stopped` (idle timestamp), and `no-progress` (HEAD plus 20-minute period).
@@ -477,7 +641,7 @@ separate dedup store is used. Existing worker notices are `asks` (request ID),
 - `train-adoption`: Issue number **0**; key = train SHA7; facts = member
   worktrees left after the adoption session stopped. Queued once before the
   train branch is deleted.
-- `asks` from a train adoption session (`ses_orch_train_<sha7>`): Issue number
+- `asks` from a train adoption session (`ses_<key>_train_<sha7>`): Issue number
   **0**, one per unseen pending request, read on each scheduled tick while the
   session exists; without it a session blocked on a permission request would
   keep the branch undeleted and unnoticed forever.
@@ -492,7 +656,7 @@ BLOCKED smoke reports, while CI remains bound to the current head.
 For a draft PR whose head CI has concluded (`success` or `failure`), an inactive
 worker receives a CI-done prompt: the head and result, followed by "fix it, or mark
 the PR ready when the Issue is done". Its ID is
-`msg_orch_<N>_cidone_<head sha>`, sent once per head (checked in messages and inbox).
+`msg_<key>_<N>_cidone_<head sha>`, sent once per head (checked in messages and inbox).
 It is not sent while CI is pending or the worker is active, and takes precedence
 over a `stopped` notice on that tick. Pending questions still take priority.
 Both this prompt and the non-draft CI-red prompt include up to 10 failure lines:
@@ -501,7 +665,7 @@ check run `name | conclusion | details_url` and commit status
 
 The runner queues work with head-keyed message IDs and checks both messages and
 inbox before sending. Pending questions take priority over work. Merge sessions
-are `ses_orch_<N>_merge_<sha7>` in the operator checkout. Existing active merge
+are `ses_<key>_<N>_merge_<sha7>` in the operator checkout. Existing active merge
 sessions are left alone; inactive unmerged ones escalate rather than restart.
 An escalation first queues its notice, posts the reason and next decision owner,
 adds `orch:escalated`, then removes `orch:active`. Inspect the Issue and session,

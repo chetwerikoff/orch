@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Runner, parseWorktrees, runCommand } from './runtime.ts';
+import { claudeUUID } from './backends.ts';
 import type { Run } from './runtime.ts';
 import { parseComments, ciState, ciFacts, reviewerResult, tierOf, smokeNotApplicable } from './github.ts';
 import { decide, trainCandidate } from './decide.ts';
@@ -9,8 +13,10 @@ import { trainBranchName } from './train.ts';
 import { facts } from './decide.test.ts';
 import { parseStartArgs } from './start.ts';
 import { CursorBackend } from './cursor.ts';
+import { readTranscript } from './backends.ts';
 import type { Transcript } from './backends.ts';
-import { cli } from './cli.ts';
+import { cli, loadOrchEnv } from './cli.ts';
+import { parseOrigin, orchCli, orchPath } from './project.ts';
 
 const issueBody = '## Goal\nTest\n```complexity-tier\ntier: T2\nbecause: test\n```';
 const sha = 'a'.repeat(40);
@@ -18,11 +24,20 @@ const main = '/repo/main', worker = '/repo/worker';
 const epoch = 30 * 60_000;
 const base = 'b'.repeat(40);
 const shaFor = (tag: string) => createHash('sha1').update(tag).digest('hex');
+const modelEnv = {
+  ORCH_WORKER_MODEL: 'anthropic/claude-sonnet-5-5#high', ORCH_WORKER_FALLBACK_MODEL: 'zai-coding-plan/glm-5.4#high',
+  ORCH_MERGE_MODELS: 'openai/gpt-6-luna#medium,zai-coding-plan/glm-5.3-flash#high,anthropic/claude-haiku-5-5',
+  ORCH_REVIEW_GPT_MODEL: 'openai/gpt-6.1-sol#medium', ORCH_REVIEW_FALLBACK_MODEL: 'anthropic/claude-opus-5-5#medium',
+};
+const v2Model = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'medium' };
 const trustedComment = (body: string) => ({ body, user: { login: 'maintainer' }, author_association: 'OWNER' });
-function fixture(count = 1) {
+const orchOrigin = 'https://github.com/chetwerikoff/orch.git';
+function fixture(count = 1, origin = orchOrigin) {
+  const project = parseOrigin(origin.includes('github.com') ? origin : orchOrigin); // other origins only test the error path
+  const key = project.key;
   const calls: { file: string; args: string[]; cwd?: string; input?: string }[] = [];
   const output: string[] = [];
-  const messages = new Map<string, Set<string>>();
+  const messages = new Map<string, Set<string>>([['ses_orchestrator', new Set(['msg_orch_orchestrator_start'])]]);
   const inboxes = new Map<string, any[]>();
   const issues = new Map<number, any>();
   const sessions: any[] = [{ id: 'ses_orchestrator', location: { directory: main }, time: { created: epoch } }];
@@ -30,6 +45,8 @@ function fixture(count = 1) {
   const comments = new Map<number, any[]>();
   const events = new Map<number, any[]>();
   const idleMessages: any[] = [];
+  const lastMessages = new Map<string, any>();
+  const units = new Set<string>();
   const statuses = new Map<string, any[]>();
   const live: Record<string, any> = {};
   const forms = new Map<string, any[]>(), permissions = new Map<string, any[]>();
@@ -40,12 +57,13 @@ function fixture(count = 1) {
   const heads = new Map<string, string>();
   const conflicts = new Set<string>();
   const pushes: { args: string[]; cwd?: string }[] = [];
+  let opencodeRun: (() => string) | undefined;
   let pushFailure: ((args: string[]) => Error | undefined) | undefined;
   for (let n = 1; n <= count; n++) {
     issues.set(n, { number: n, state: 'open', body: issueBody, labels: [{ name: 'orch:active' }] });
     trees.push({ path: `${worker}${n}`, branch: `orch/${n}`, head: sha });
-    sessions.push({ id: `ses_orch_${n}`, location: { directory: `${worker}${n}` }, time: { created: epoch } });
-    live[`ses_orch_${n}`] = { type: 'running' };
+    sessions.push({ id: `ses_${key}_${n}`, location: { directory: `${worker}${n}` }, time: { created: epoch } });
+    live[`ses_${key}_${n}`] = { type: 'running' };
     prs.set(n, { number: n + 100, head: { sha }, draft: false, merged_at: null, state: 'open', mergeable: true, mergeable_state: 'clean' });
     remoteRefs.set(`refs/heads/orch/${n}`, sha);
   }
@@ -64,6 +82,7 @@ function fixture(count = 1) {
       throw new Error(`fake git: unknown object ${ref}`);
     };
     if (file === 'git') {
+      if (args[0] === 'remote') return `${origin}\n`;
       if (args[0] === 'worktree') {
         if (args[1] === 'add') { const dir = args.at(-2)!; heads.set(dir, resolve(args.at(-1)!)); return ''; }
         if (args[1] === 'remove') { heads.delete(args.at(-1)!); return ''; }
@@ -147,7 +166,7 @@ function fixture(count = 1) {
     }
     if (file === 'opencode2') {
       if (args[0] === '--version') return 'v2.2.5';
-      if (args[0] === 'run') return 'NO_FINDINGS\norch-review-complete\n';
+      if (args[0] === 'run') return opencodeRun ? opencodeRun() : 'NO_FINDINGS\norch-review-complete\n';
       const op = args[1];
       const params = Object.fromEntries(args.flatMap((a, i) => a === '--param' ? [args[i + 1].split(/=(.*)/s).slice(0, 2)] : []));
       const body = args.includes('--data') ? JSON.parse(args[args.indexOf('--data') + 1]) : undefined;
@@ -160,6 +179,7 @@ function fixture(count = 1) {
       if (op === 'session.get') return json({ data: sessions.find(s => s.id === params.sessionID) ?? fail('SessionNotFoundError') });
       if (op === 'session.message.get') return messages.get(params.sessionID)?.has(params.messageID) ? json({ data: { id: params.messageID } }) : fail('MessageNotFoundError');
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
+      if (op === 'session.message.list' && params.limit === '1' && !params.type) return json({ data: lastMessages.has(params.sessionID) ? [lastMessages.get(params.sessionID)] : [], cursor: {} });
       if (op === 'session.message.list') return json({ data: params.type === 'idle' ? idleMessages : [...(messages.get(params.sessionID) ?? [])].map(id => ({ id })), cursor: {} });
       if (op === 'session.form.list') return json({ data: forms.get(params.sessionID) ?? [] });
       if (op === 'session.permission.list') return json({ data: permissions.get(params.sessionID) ?? [] });
@@ -168,6 +188,11 @@ function fixture(count = 1) {
         return json({ data: body });
       }
     }
+    if (file === 'systemctl') {
+      if (units.has(args.at(-1)!)) return 'active\n';
+      throw Object.assign(new Error('inactive'), { stdout: 'inactive\n', code: 3 });
+    }
+    if (file === 'systemd-run') { units.add(args[args.indexOf('--unit') + 1]); return ''; }
     if (file === 'claude') return 'NO_FINDINGS\norch-review-complete\n';
     if (file === '/orca-cli') {
       if (args[0] === '--version') return 'orca test';
@@ -182,7 +207,7 @@ function fixture(count = 1) {
     if (file === 'gh') {
       const method = args[args.indexOf('--method') + 1];
       const url = new URL(args[args.indexOf('--method') + 2], 'https://api.github.com/');
-      const path = url.pathname.replace('/repos/chetwerikoff/orch/', '');
+      const path = url.pathname.replace(`/repos/${project.owner}/${project.repo}/`, '');
       const fields: Record<string, any> = {};
       for (let i = 0; i < args.length; i++) if (args[i] === '-f') {
         const [k, v] = args[i + 1].split(/=(.*)/s);
@@ -216,8 +241,8 @@ function fixture(count = 1) {
     }
     throw new Error(`Unhandled fake command ${file} ${args.join(' ')}`);
   };
-  const runner = new Runner(main, { ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
-  return { runner, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, statuses, live, trees, forms, permissions,
+  const runner = new Runner(main, { ...modelEnv, ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
+  return { project, runner, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
     commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; } };
 }
 
@@ -389,7 +414,7 @@ test('merge prompt states the READY contract with review and smoke settled', asy
 });
 test('start reuses exact branch, advances worker suffix, and resumes escalation', async () => {
   const f = fixture(); f.issues.get(1).labels = [{ name: 'orch:escalated' }];
-  await f.runner.start(1); await f.runner.start(1);
+  await f.runner.start(1, v2Model); await f.runner.start(1, v2Model);
   assert.ok(f.sessions.some(s => s.id === 'ses_orch_1_2')); assert.ok(f.sessions.some(s => s.id === 'ses_orch_1_3'));
   assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[1] === 'create' && c.args[0] === 'worktree').length, 0);
   assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:active' }]);
@@ -398,7 +423,7 @@ test('start reuses exact branch, advances worker suffix, and resumes escalation'
 test('start new branch and start after worktree-only crash both use base worker ID', async () => {
   for (const exists of [true, false]) {
     const f = fixture(); f.sessions.splice(1); if (!exists) f.trees.splice(1);
-    await f.runner.start(1);
+    await f.runner.start(1, v2Model);
     assert.ok(f.sessions.some(s => s.id === 'ses_orch_1'));
     assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create').length, exists ? 0 : 1);
     if (!exists) assert.ok(f.calls.find(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create')!.args.includes('--no-parent'));
@@ -406,12 +431,13 @@ test('start new branch and start after worktree-only crash both use base worker 
 });
 test('start parses default and explicit models, including optional variants', async () => {
   const cases = [
-    { args: ['1'], model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'medium' } },
+    { args: ['1'], model: { providerID: 'anthropic', id: 'claude-sonnet-5-5', variant: 'high' } },
     { args: ['1', '--model', 'zai-coding-plan/glm-5.3#high'], model: { providerID: 'zai-coding-plan', id: 'glm-5.3', variant: 'high' } },
     { args: ['1', '--model', 'zai-coding-plan/glm-5.3'], model: { providerID: 'zai-coding-plan', id: 'glm-5.3' } },
   ];
   for (const { args, model } of cases) {
-    const parsed = parseStartArgs(args); assert.deepEqual(parsed, { number: 1, model });
+    const parsed = parseStartArgs(args, modelEnv); assert.deepEqual(parsed, { number: 1, model });
+    if (model.providerID === 'anthropic') continue; // Claude start is covered in backends.test.ts
     const f = fixture(); f.sessions.splice(1); f.trees.splice(1);
     await f.runner.start(parsed.number, parsed.model);
     await f.runner.start(parsed.number, parsed.model);
@@ -420,7 +446,7 @@ test('start parses default and explicit models, including optional variants', as
   for (const args of [[], ['0'], ['-1'], ['1.5'], ['9007199254740992'], ['1', '--model'],
     ['1', '--unknown', 'p/m'], ['1', '--model', 'p/m', 'extra'],
     ...['model', '/model', 'provider/', 'p/m#', 'p/m#v#x', 'p /m', 'p/m#v x'].map(model => ['1', '--model', model])]) {
-    assert.throws(() => parseStartArgs(args), /Usage:/);
+    assert.throws(() => parseStartArgs(args, modelEnv), /Usage:/);
   }
 });
 test('three-Issue 30-minute dry-run schedule adds six escalation scans to its 96 GitHub calls', async () => {
@@ -668,6 +694,111 @@ test('failed orchestrator sends fail the tick without hiding later failed idles'
   assert.equal(architectSends(f).at(-1)!.args.at(-1), 'orch-notify #0 orchestrator-failed second');
   assert.match(f.output.join('\n'), /#0 error: terminal unavailable/);
 });
+const hour = 60 * 60_000, min5 = 5 * 60_000;
+const orchestratorWakes = (f: ReturnType<typeof fixture>) => architectSends(f).map(c => c.args.at(-1)!).filter(t => /orchestrator-(missing|not-started|stale)/.test(t));
+const orchestratorReads = (f: ReturnType<typeof fixture>) => f.calls.filter(c => c.file === 'opencode2' && ['session.message.list', 'session.inbox.list'].includes(c.args[1]) || c.file === 'journalctl');
+test('missing V2 orchestrator wakes only on the :00 tick, skips every other orchestrator read, and fails the tick', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact'; f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_gone';
+  for (let t = hour; t < 2 * hour; t += min5) assert.equal(await f.runner.tick(false, t + 20_000), false);
+  assert.deepEqual(orchestratorWakes(f), ['orch-notify #0 orchestrator-missing ses_orch_gone; next: orchestrator-start']);
+  assert.equal(orchestratorReads(f).length, 0);
+  assert.match(f.output.join('\n'), /#0 error: Orchestrator session ses_orch_gone does not exist/);
+  await f.runner.tick(false, 2 * hour);
+  assert.equal(orchestratorWakes(f).length, 2);
+  const d = fixture(0); d.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_gone';
+  await d.runner.tick(true, hour);
+  assert.match(d.output.join('\n'), /orch-notify #0 orchestrator-missing ses_orch_gone; next: orchestrator-start \(dry-run\)/);
+});
+test('missing Cursor orchestrator wakes like V2 and ambiguous identity stays a runner error', async () => {
+  const f = fixture(0), c = cursorOrchestrator(f, false); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  for (let t = hour; t < 2 * hour; t += min5) await f.runner.tick(false, t);
+  assert.deepEqual(orchestratorWakes(f), [`orch-notify #0 orchestrator-missing ${c.name}; next: orchestrator-start`]);
+  assert.equal(orchestratorReads(f).length, 0);
+  const a = fixture(0), ca = cursorOrchestrator(a); a.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  a.runner.listChats = async () => ['x', 'y'];
+  a.runner.readTranscript = async () => [...ca.transcripts.values()][0];
+  assert.equal(await a.runner.tick(false, hour), false);
+  assert.match(a.output.join('\n'), /Ambiguous Cursor worker/);
+  assert.deepEqual(orchestratorWakes(a), []);
+});
+test('not-started V2 orchestrator wakes once per hour on the tick in its age window', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.messages.set('ses_orchestrator', new Set());
+  for (let t = epoch; t < epoch + 2 * hour + min5; t += min5) assert.equal(await f.runner.tick(false, t + 5_000), true);
+  assert.deepEqual(orchestratorWakes(f), Array(2).fill('orch-notify #0 orchestrator-not-started ses_orchestrator; next: orchestrator-start'));
+  const read = f.calls.find(c => c.args[1] === 'session.message.list' && c.args.includes('type=user'))!;
+  for (const param of ['type=user', 'order=asc', 'limit=1']) assert.ok(read.args.includes(param));
+  // Exactly the ticks at age 5 and 65 minutes woke the architect.
+  const g = fixture(0); g.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact'; g.messages.set('ses_orchestrator', new Set());
+  for (const age of [0, 5, 10, 15, 60, 65, 70]) await g.runner.tick(false, epoch + age * 60_000);
+  assert.equal(orchestratorWakes(g).length, 2);
+  const say = fixture(0); say.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact'; say.messages.set('ses_orchestrator', new Set(['msg_orch_0_say_1_x']));
+  await say.runner.tick(false, epoch + min5);
+  assert.deepEqual(orchestratorWakes(say), []);
+});
+test('stale V2 orchestrator wakes once per hour per stuck episode, even for an active session', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.live.ses_orchestrator = { type: 'running' };
+  f.inboxes.set('ses_orchestrator', [
+    { id: 'msg_orch_1_stopped_9', time: { created: epoch }, text: 'a' }, { id: 'msg_orch_2_asks_x', time: { created: epoch + 60_000 }, text: 'b' }, { id: 'no-time' }]);
+  for (const age of [0, 10, 14, 15, 20, 25, 60, 75, 80]) assert.equal(await f.runner.tick(false, epoch + age * 60_000), true);
+  assert.deepEqual(orchestratorWakes(f), Array(2).fill('orch-notify #0 orchestrator-stale ses_orchestrator msg_orch_1_stopped_9; next: check the orch orchestrator pane'));
+  const d = fixture(0); d.inboxes.set('ses_orchestrator', [{ id: 'old', time: { created: epoch } }]);
+  await d.runner.tick(true, epoch + 15 * 60_000);
+  assert.match(d.output.join('\n'), /orchestrator-stale ses_orchestrator old; next: check the orch orchestrator pane \(dry-run\)/);
+});
+test('healthy V2 and Cursor orchestrators cause no health wake', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  for (let t = epoch; t < epoch + 3 * hour; t += min5) assert.equal(await f.runner.tick(false, t), true);
+  assert.deepEqual(orchestratorWakes(f), []);
+  const c = fixture(0); cursorOrchestrator(c); c.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  for (let t = hour; t < 3 * hour; t += min5) assert.equal(await c.runner.tick(false, t), true);
+  assert.deepEqual(orchestratorWakes(c), []);
+});
+test('V2 ORCH_ORCHESTRATOR_MODEL keeps tick and say on V2; anthropic is a configuration error', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(await cli(['say', 'orchestrator', 'hello'], f.runner), 0);
+  assert.ok(f.calls.some(c => c.args.includes('session.prompt') && c.args.join(' ').includes('hello')));
+  assert.ok(!f.calls.some(c => ['cursor-agent', 'systemd-run', 'systemctl'].includes(c.file)));
+  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/opus#high';
+  await assert.rejects(a.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
+  const errors: string[] = [];
+  assert.equal(await cli(['say', 'orchestrator', 'x'], a.runner, line => errors.push(line)), 1);
+  assert.match(errors.join('\n'), /ORCH_ORCHESTRATOR_MODEL/);
+});
+test('V2 orchestrator-start creates the session with the env model, sends the start message and opens the pane', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_orchestrator_new'; f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  f.runner.cwd = '/repo/pr-checkout';
+  await f.runner.orchestratorStart();
+  const create = f.calls.find(c => c.args[1] === 'session.create')!;
+  assert.deepEqual(JSON.parse(create.args[create.args.indexOf('--data') + 1]), { id: 'ses_orch_orchestrator_new', location: { directory: main }, model: { providerID: 'opencode-go', id: 'deepseek-v4.1-flash', variant: 'high' } });
+  const prompt = f.calls.find(c => c.args[1] === 'session.prompt')!;
+  const body = JSON.parse(prompt.args[prompt.args.indexOf('--data') + 1]);
+  assert.equal(body.id, 'msg_orch_orchestrator_start');
+  assert.match(body.text, /read \S+\/prompts\/orchestrator.md and AGENTS.md/);
+  const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[1] === 'create')!;
+  assert.ok(terminal.args.includes('opencode2 --session ses_orch_orchestrator_new'));
+  assert.equal(terminal.args[terminal.args.indexOf('--title') + 1], 'orch orchestrator');
+  await assert.rejects(f.runner.orchestratorStart(), /already exists/);
+  assert.equal(f.calls.filter(c => c.args[1] === 'session.create').length, 1);
+});
+test('V2 orchestrator-start completes a not-started session without creating it, and rejects anthropic or an unset model', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  f.messages.set('ses_orchestrator', new Set());
+  await f.runner.orchestratorStart();
+  assert.ok(!f.calls.some(c => c.args[1] === 'session.create'));
+  assert.equal(f.calls.filter(c => c.args[1] === 'session.prompt').length, 1);
+  assert.ok(f.calls.some(c => c.file === '/orca-cli' && c.args[1] === 'create' && c.args.includes('opencode2 --session ses_orchestrator')));
+  const started = fixture(0); started.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  await assert.rejects(started.runner.orchestratorStart(), /already exists/);
+  assert.ok(!started.calls.some(c => c.args[1] === 'session.prompt' || c.args[1] === 'session.create'));
+  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/opus';
+  await assert.rejects(a.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);
+  const u = fixture(0);
+  await assert.rejects(u.runner.orchestratorStart(), /requires ORCH_ORCHESTRATOR_MODEL/);
+  assert.equal(a.calls.length + u.calls.length, 0);
+});
 test('stale escalation wakes before a V2 outage, and a fresh relabel restarts the clock', async () => {
   const f = fixture(0); staleIssue(f, 1, 61); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
   const run = f.runner.run;
@@ -721,12 +852,14 @@ test('empty, truncated and failed reviewers notify once per key while every refr
     assert.equal(f.comments.get(101), undefined); assert.equal(f.statuses.size, 0);
   }
 });
-test('GPT reviewer argv reads configured model on each run, defaulting to primary; slot stays gpt', async () => {
-  for (const model of [undefined, 'zai-coding-plan/glm-5.3#high']) {
+test('GPT reviewer argv and session model read ORCH_REVIEW_GPT_MODEL on each run; slot stays gpt', async () => {
+  for (const model of ['openai/gpt-6.1-sol#medium', 'zai-coding-plan/glm-5.3#high']) {
     const f = fixture(); f.runner.env.ORCH_REVIEW_GPT_MODEL = model;
     await f.runner.tick(false, epoch);
     const args = f.calls.find(c => c.file === 'opencode2' && c.args[0] === 'run')!.args;
-    assert.equal(args[args.indexOf('-m') + 1], model ?? 'openai/gpt-6.1-sol#medium');
+    assert.equal(args[args.indexOf('-m') + 1], model);
+    const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
+    assert.equal(JSON.parse(create.args[create.args.indexOf('--data') + 1]).model.id, model.split('/')[1].split('#')[0]);
     assert.match(f.comments.get(101)![0].body, /reviewer: gpt/);
   }
   const f = fixture(); const run = f.runner.run;
@@ -788,6 +921,7 @@ test('session discovery follows V2 cursors without repeating first-page order', 
 test('smoke history follows V2 message cursors and preserves the user-type filter', async () => {
   const calls: string[][] = [];
   const runner = new Runner(main, {}, async (file, args) => {
+    if (file === 'git') return orchOrigin;
     assert.equal(file, 'opencode2'); calls.push(args);
     assert.ok(args.includes('sessionID=ses_orch_1'));
     if (args[1] === 'session.inbox.list') return JSON.stringify({ data: [] });
@@ -799,7 +933,7 @@ test('smoke history follows V2 message cursors and preserves the user-type filte
   assert.equal(calls.length, 3);
 });
 test('start emits installed-V2 session and queued-prompt request shapes', async () => {
-  const f = fixture(); await f.runner.start(1);
+  const f = fixture(); await f.runner.start(1, v2Model);
   const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
   assert.deepEqual(JSON.parse(create.args[create.args.indexOf('--data') + 1]), {
     id: 'ses_orch_1_2', location: { directory: `${worker}1` },
@@ -1093,6 +1227,7 @@ function cursorOrchestrator(f: ReturnType<typeof fixture>, exists = true) {
   f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'cursor/grok-4.7-medium';
   const transcripts = new Map<string, Transcript>();
   const user = (text: string) => ({ role: 'user', message: { content: text } });
+  f.runner.project = parseOrigin(orchOrigin);
   const project = f.runner.cursor(name, main).project;
   const path = `${project}/${chatID}/${chatID}.jsonl`;
   if (exists) transcripts.set(path, { entries: [user(`orch-msg: start\norch-worker: ${name}\norch-worker-model: cursor/grok-4.7-medium\nwait`)], mtime: epoch, birthtime: epoch });
@@ -1189,10 +1324,11 @@ test('Cursor orchestrator selection routes history and prompts; V2 remains defau
   const args = c.deliveries().at(-1)!.args;
   assert.equal(args[args.indexOf('--model') + 1], 'grok-4.7-medium');
   const v = fixture(0);
+  v.runner.project = parseOrigin(orchOrigin);
   v.runner.configureOrchestrator(main);
   await v.runner.prompt('ses_orchestrator', 'v2', 'notice');
   assert.equal(await v.runner.hasMessage('ses_orchestrator', 'v2'), true);
-  for (const value of ['', 'openai/grok', 'cursor/', 'cursor/grok#medium']) {
+  for (const value of ['', 'anthropic/opus', 'anthropic/opus#high', 'cursor/', 'cursor/grok#medium', 'noslash']) {
     const bad = fixture(0); bad.runner.env.ORCH_ORCHESTRATOR_MODEL = value;
     await assert.rejects(bad.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
     await assert.rejects(bad.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);
@@ -1223,10 +1359,15 @@ test('orchestrator-start creates in operator checkout, sends wait instructions a
   const delivery = c.deliveries()[0];
   assert.equal(delivery.cwd, main);
   assert.match(delivery.args.at(-1)!, new RegExp(`orch-worker: ${c.name}\\norch-worker-model: cursor/grok-4.7-medium`));
-  assert.match(delivery.args.at(-1)!, /read prompts\/orchestrator.md and AGENTS.md/);
+  assert.match(delivery.args.at(-1)!, new RegExp(`read ${orchPath('prompts/orchestrator.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} and AGENTS.md`));
+  assert.ok(delivery.args.at(-1)!.includes(`node ${orchCli()} start <N>`));
+  assert.ok(delivery.args.at(-1)!.includes(`node ${orchCli()} say <N> "<text>"`));
+  assert.ok(delivery.args.at(-1)!.includes(`node ${orchCli()} say orchestrator "<text>"`));
+  assert.ok(delivery.args.at(-1)!.startsWith('orch-msg: msg_orch_orchestrator_start\n'));
   assert.match(delivery.args.at(-1)!, /Take no action until a runner notice arrives/);
   const terminal = f.calls.find(c => c.file === '/orca-cli' && c.args[1] === 'create')!;
-  assert.ok(terminal.args.includes('node scripts/runner/cli.ts orchestrator-chat'));
+  assert.ok(terminal.args.includes(`node ${orchCli()} orchestrator-chat`));
+  assert.ok(f.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args.includes(`path:${main}`)));
   assert.equal(terminal.args[terminal.args.indexOf('--title') + 1], 'orch orchestrator');
   await assert.rejects(f.runner.orchestratorStart(), /already exists/);
   assert.equal(f.calls.filter(c => c.file === 'cursor-agent' && c.args[0] === 'create-chat').length, 1);
@@ -1608,4 +1749,314 @@ test('review r1: a member already contained in main is dropped, not merged as a 
   assert.match(two.output.join('\n'), /train not built: fewer than two members merge cleanly/);
   assert.ok(![...two.remoteRefs.keys()].some(k => k.startsWith('refs/heads/orch/train/')));
   assert.deepEqual(two.pushes, []);
+});
+const release = (head: string) => `orch-merge-release\nhead-sha: ${head}`;
+const gate = (f: ReturnType<typeof fixture>, n: number) => f.issues.get(n)!.labels.push({ name: 'orch:merge-gate' });
+const mergeSessions = (f: ReturnType<typeof fixture>) => f.sessions.filter(s => s.id.includes('_merge_'));
+test('merge gate: without the label READY merges as today', async () => {
+  const f = fixture(1);
+  const h = readyPR(f, 1);
+  await f.runner.tick(false, epoch);
+  assert.ok(f.sessions.some(s => s.id === `ses_orch_1_merge_${h.slice(0, 7)}`));
+});
+test('merge gate: HELD sends one notice per head, starts no merge session, and ignores bad releases', async () => {
+  const f = fixture(1);
+  const h = readyPR(f, 1); gate(f, 1);
+  await f.runner.tick(false, epoch);
+  assert.match(f.output.join('\n'), /#1 HELD/);
+  const notices = () => (f.inboxes.get('ses_orchestrator') ?? []).filter((m: any) => m.id === `msg_orch_1_held_${h}`);
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0].text, new RegExp(`#1 held ${h}`));
+  assert.match(notices()[0].text, /orch-merge-release/);
+  assert.equal(mergeSessions(f).length, 0);
+  const old = 'c'.repeat(40);
+  f.comments.get(101)!.push(trustedComment(release(old)),
+    { body: release(h), user: { login: 'stranger' }, author_association: 'NONE' });
+  await f.runner.tick(false, epoch);
+  await f.runner.tick(false, epoch);
+  assert.equal(notices().length, 1);
+  assert.equal(mergeSessions(f).length, 0);
+  assert.equal(f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'), true); // keeps its slot
+});
+test('merge gate: a release for the current head leads to the normal merge; a new head needs a new release', async () => {
+  const f = fixture(1);
+  const h = readyPR(f, 1); gate(f, 1);
+  f.comments.get(101)!.push(trustedComment(release(h)));
+  await f.runner.tick(false, epoch);
+  assert.ok(f.sessions.some(s => s.id === `ses_orch_1_merge_${h.slice(0, 7)}`));
+  const g = fixture(1);
+  const h1 = readyPR(g, 1); gate(g, 1);
+  g.comments.get(101)!.push(trustedComment(release(h1)));
+  const h2 = readyPR(g, 1, shaFor('head-1-new'));
+  g.comments.get(101)!.push(trustedComment(`orch-review\nhead-sha: ${h2}\nreviewer: gpt\nround: 1\nresult: NO_FINDINGS\nNO_FINDINGS`));
+  await g.runner.tick(false, epoch);
+  assert.match(g.output.join('\n'), /#1 HELD/);
+  assert.equal(mergeSessions(g).length, 0);
+  assert.equal((g.inboxes.get('ses_orchestrator') ?? []).filter((m: any) => m.id === `msg_orch_1_held_${h2}`).length, 1);
+});
+test('merge gate: a held PR behind main still gets the base-update prompt', async () => {
+  const f = fixture(1);
+  readyPR(f, 1); gate(f, 1);
+  f.prs.get(1)!.mergeable_state = 'behind';
+  await f.runner.tick(false, epoch);
+  assert.match(f.output.join('\n'), /#1 FIXING/);
+  assert.equal(f.inboxes.get('ses_orch_1')!.length, 1);
+  assert.match(f.inboxes.get('ses_orch_1')![0].id, /_base_/);
+  assert.equal(mergeSessions(f).length, 0);
+});
+test('merge gate: a held PR joins no new train and deletes a train that holds it; a released one joins', async () => {
+  const f = fixture(2);
+  readyPR(f, 1); readyPR(f, 2); gate(f, 2);
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(trainPushes(f), []);
+  assert.ok(![...f.remoteRefs.keys()].some(k => k.startsWith('refs/heads/orch/train/')));
+  assert.ok(f.sessions.some(s => s.id === `ses_orch_1_merge_${f.prs.get(1)!.head.sha.slice(0, 7)}`)); // ungated #1 merges alone
+  assert.ok(!f.sessions.some(s => s.id.startsWith('ses_orch_2_merge')));
+  const existing = fixture(2);
+  readyPR(existing, 1); readyPR(existing, 2);
+  const t = makeTrain(existing, [1, 2]);
+  existing.checkRuns.set(t.tip, []);
+  gate(existing, 2);
+  await existing.runner.tick(false, epoch);
+  assert.ok(trainPushes(existing).includes(`push origin --delete refs/heads/${t.name}`));
+  const released = fixture(2);
+  const r1 = readyPR(released, 1), r2 = readyPR(released, 2); gate(released, 1); gate(released, 2);
+  released.comments.get(101)!.push(trustedComment(release(r1)));
+  released.comments.get(102)!.push(trustedComment(release(r2)));
+  await released.runner.tick(false, epoch);
+  assert.deepEqual(trainPushes(released), [`push origin ${shaFor(`merge-${shaFor(`merge-${base}-${r1}`)}-${r2}`)}:refs/heads/orch/train/bbbbbbb/1-2`]);
+});
+
+// --- ORCH_* model environment contract (orch#46) ---
+const limitIdle = (type = 'provider.chatgpt-limit') => ({ id: 'idle_1', type: 'idle', outcome: 'failed', error: { type, message: 'limit' }, time: { created: epoch } });
+const merges = (f: ReturnType<typeof fixture>) => f.sessions.filter(s => s.id.includes('_merge_')).map(s => s.id);
+const claudeLimit = [
+  { type: 'user', timestamp: '2026-12-16T00:00:00Z', message: { content: 'orch-msg: start\nwork' } },
+  { type: 'assistant', uuid: 'a1', isApiErrorMessage: true, error: 'rate_limit', message: { content: [{ type: 'text', text: "You've hit your weekly limit" }] } },
+  { type: 'cost-state' }, { type: 'last-prompt' },
+];
+
+test('each model variable missing or empty fails tick naming it, before any side effect; anthropic first merge entry fails', async () => {
+  for (const name of ['ORCH_WORKER_FALLBACK_MODEL', 'ORCH_MERGE_MODELS', 'ORCH_REVIEW_GPT_MODEL', 'ORCH_REVIEW_FALLBACK_MODEL']) {
+    for (const value of [undefined, '', '  ']) for (const dryRun of [true, false]) {
+      const f = fixture(); f.runner.env[name] = value;
+      await assert.rejects(f.runner.tick(dryRun, epoch), new RegExp(name));
+      assert.deepEqual(f.calls, []);
+    }
+  }
+  const f = fixture(); f.runner.env.ORCH_MERGE_MODELS = 'anthropic/claude-haiku-5-5,openai/gpt-6-luna';
+  await assert.rejects(f.runner.tick(true, epoch), /ORCH_MERGE_MODELS.*anthropic/);
+  assert.deepEqual(f.calls, []);
+});
+test('start takes ORCH_WORKER_MODEL only without --model, and names it when missing, before any command', async () => {
+  assert.deepEqual(parseStartArgs(['3'], modelEnv), { number: 3, model: { providerID: 'anthropic', id: 'claude-sonnet-5-5', variant: 'high' } });
+  assert.deepEqual(parseStartArgs(['3', '--model', 'zai-coding-plan/glm-5.4#high'], {}).model, { providerID: 'zai-coding-plan', id: 'glm-5.4', variant: 'high' });
+  for (const value of [undefined, '']) assert.throws(() => parseStartArgs(['3'], { ORCH_WORKER_MODEL: value }), /ORCH_WORKER_MODEL/);
+  assert.throws(() => parseStartArgs(['3'], { ORCH_WORKER_MODEL: 'nonsense' }), /ORCH_WORKER_MODEL/);
+  const f = fixture(); const errors: string[] = [];
+  assert.equal(await cli(['start', '999999'], new Runner(main, { ORCH_WORKER_MODEL: '' }, f.runner.run), line => errors.push(line)), 1);
+  assert.match(errors[0], /ORCH_WORKER_MODEL/); assert.deepEqual(f.calls, []);
+});
+test('a failed provider.chatgpt-limit V2 idle puts the reason and the fallback start command in the stopped notice', async () => {
+  const f = fixture(); f.prs.get(1)!.draft = true; delete f.live.ses_orch_1; f.sessions[1].time.idle = epoch;
+  f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
+  f.lastMessages.set('ses_orch_1', limitIdle());
+  await f.runner.tick(false, epoch);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.chatgpt-limit; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high$/);
+  // A non-limit failure names the reason but no relaunch command.
+  const g = fixture(); g.prs.get(1)!.draft = true; delete g.live.ses_orch_1; g.sessions[1].time.idle = epoch;
+  g.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
+  g.lastMessages.set('ses_orch_1', limitIdle('provider.timeout'));
+  await g.runner.tick(false, epoch);
+  const text = g.inboxes.get('ses_orchestrator')![0].text;
+  assert.match(text, /failed provider\.timeout/); assert.doesNotMatch(text, /relaunch/);
+});
+test('merge session failed on a limit moves to the next model; non-limit failure and exhaustion escalate', async () => {
+  const f = fixture(); const h = readyPR(f, 1), h7 = h.slice(0, 7);
+  const create = (id: string) => f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').map(c => JSON.parse(c.args[c.args.indexOf('--data') + 1])).find(b => b.id === id);
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(merges(f), [`ses_orch_1_merge_${h7}`]);
+  assert.deepEqual(create(`ses_orch_1_merge_${h7}`).model, { providerID: 'openai', id: 'gpt-6-luna', variant: 'medium' });
+  f.lastMessages.set(`ses_orch_1_merge_${h7}`, limitIdle());
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(merges(f), [`ses_orch_1_merge_${h7}`, `ses_orch_1_merge_${h7}_2`]);
+  assert.deepEqual(create(`ses_orch_1_merge_${h7}_2`).model, { providerID: 'zai-coding-plan', id: 'glm-5.3-flash', variant: 'high' });
+  // The third entry is anthropic: Claude Code, journal terminal, skill named in the prompt text.
+  f.lastMessages.set(`ses_orch_1_merge_${h7}_2`, limitIdle());
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(merges(f), [`ses_orch_1_merge_${h7}`, `ses_orch_1_merge_${h7}_2`]);
+  const claude = f.calls.find(c => c.file === 'systemd-run')!;
+  assert.ok(claude.args.includes('claude') && claude.args[claude.args.indexOf('--model') + 1] === 'claude-haiku-5-5');
+  assert.ok(!claude.args.includes('--effort'));
+  assert.match(claude.args.at(-1)!, /Follow merge-with-local-adoption/);
+  const pane = f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'terminal').at(-1)!;
+  assert.ok(pane.args.some(a => a.startsWith('journalctl --user -f ') && a.includes(' -u orch-claude-')), JSON.stringify([pane.args, f.output]));
+  // An active Claude merge attempt yields no second merge action.
+  const spawned = f.calls.length;
+  await f.runner.tick(false, epoch);
+  assert.equal(f.calls.slice(spawned).filter(c => c.file === 'systemd-run' || c.args[1] === 'session.create').length, 0);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  // The last model fails on a rate limit: the list is exhausted, so the Issue escalates.
+  f.units.clear();
+  f.runner.readTranscript = async path => path.includes(claudeUUID(`ses_orch_1_merge_${h7}_3`)) ? { entries: claudeLimit, mtime: 1 } : undefined;
+  await f.runner.tick(false, epoch);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.match(f.comments.get(1)!.at(-1)!.body, /failed rate_limit/);
+  assert.equal(f.calls.filter(c => c.file === 'systemd-run').length, 1);
+  // A non-limit failure escalates without trying another model.
+  const g = fixture(); const g7 = readyPR(g, 1).slice(0, 7);
+  await g.runner.tick(false, epoch);
+  g.lastMessages.set(`ses_orch_1_merge_${g7}`, limitIdle('provider.timeout'));
+  await g.runner.tick(false, epoch);
+  assert.deepEqual(merges(g), [`ses_orch_1_merge_${g7}`]);
+  assert.ok(g.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+});
+test('GPT reviewer usage limit reruns the review once on the fallback model through Claude Code', async () => {
+  const f = fixture();
+  f.setOpencodeRun(() => { f.lastMessages.set('ses_reviewer', limitIdle()); throw new Error('opencode2 run failed'); });
+  await f.runner.tick(false, epoch);
+  const claude = f.calls.filter(c => c.file === 'claude');
+  assert.equal(claude.length, 1);
+  assert.deepEqual(claude[0].args.slice(0, 5), ['-p', '--model', 'claude-opus-5-5', '--effort', 'medium']);
+  assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'run').length, 1);
+  assert.equal(f.comments.get(101)!.length, 1);
+  assert.match(f.comments.get(101)![0].body, /^orch-review\nhead-sha: [a-f0-9]+\nreviewer: gpt\nround: 1\nresult: NO_FINDINGS\nmodel: anthropic\/claude-opus-5-5#medium\n/);
+  const parsed = parseComments(f.comments.get(101)!);
+  assert.deepEqual(parsed.reviews.map(r => [r.reviewer, r.round, r.result]), [['gpt', 1, 'NO_FINDINGS']]);
+  assert.equal(f.inboxes.get('ses_orchestrator'), undefined);
+  assert.equal(f.statuses.get(sha)![0].state, 'success');
+  // A limit on both models is an outage: no comment, a review-outage notice.
+  const g = fixture();
+  g.setOpencodeRun(() => { g.lastMessages.set('ses_reviewer', limitIdle()); throw new Error('opencode2 run failed'); });
+  const run = g.runner.run;
+  g.runner.run = async (file, args, cwd, input) => { if (file === 'claude') throw new Error('claude limit'); return run(file, args, cwd, input); };
+  await g.runner.tick(false, epoch);
+  assert.equal(g.comments.get(101), undefined);
+  assert.match(g.inboxes.get('ses_orchestrator')![0].text, /review-outage[\s\S]*claude limit/);
+  // The primary model's own review carries its model line.
+  const h = fixture(); await h.runner.tick(false, epoch);
+  assert.match(h.comments.get(101)![0].body, /result: NO_FINDINGS\nmodel: openai\/gpt-6\.1-sol#medium\n/);
+});
+test('a non-limit GPT reviewer failure keeps the outage behaviour and runs no fallback', async () => {
+  const f = fixture();
+  f.setOpencodeRun(() => { f.lastMessages.set('ses_reviewer', limitIdle('provider.timeout')); throw new Error('opencode2 run failed'); });
+  await f.runner.tick(false, epoch);
+  assert.equal(f.calls.filter(c => c.file === 'claude').length, 0);
+  assert.equal(f.comments.get(101), undefined);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /review-outage/);
+});
+test('the CLI loads ~/.config/orch/orch.env; a missing file is an error naming it, and existing values win', () => {
+  const loaded: string[] = [];
+  loadOrchEnv('/home/test', path => { loaded.push(path); });
+  assert.deepEqual(loaded, ['/home/test/.config/orch/orch.env']);
+  assert.throws(() => loadOrchEnv('/home/test', () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); }), /\/home\/test\/\.config\/orch\/orch\.env/);
+  const dir = mkdtempSync(join(tmpdir(), 'orch-env-'));
+  try {
+    mkdirSync(join(dir, '.config/orch'), { recursive: true });
+    writeFileSync(join(dir, '.config/orch/orch.env'), 'ORCH_TEST_A=file\nORCH_TEST_B=file\n');
+    process.env.ORCH_TEST_A = '';
+    loadOrchEnv(dir);
+    assert.equal(process.env.ORCH_TEST_A, ''); assert.equal(process.env.ORCH_TEST_B, 'file');
+  } finally { delete process.env.ORCH_TEST_A; delete process.env.ORCH_TEST_B; rmSync(dir, { recursive: true }); }
+});
+
+// A second project: every GitHub path, name and message ID follows the origin.
+const widgetOrigin = 'git@github.com:acme/Widget.git';
+const ghPaths = (f: ReturnType<typeof fixture>) => f.calls.filter(c => c.file === 'gh').map(c => c.args[c.args.indexOf('--method') + 2]);
+test('widget origin: a tick requests only repos/acme/Widget paths, filters PR heads by acme, and names sessions by key', async () => {
+  const f = fixture(1, widgetOrigin);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const paths = ghPaths(f);
+  assert.ok(paths.length > 0);
+  assert.ok(paths.every(p => p.startsWith('repos/acme/Widget/')), paths.join('\n'));
+  assert.ok(paths.some(p => p.includes('/pulls?state=all&head=acme:orch/1&')));
+  assert.equal(f.inboxes.get('ses_widget_1')?.length ?? 0, 0);
+  assert.match(f.output.join('\n'), /#1 REVIEW/);
+  assert.ok(f.calls.some(c => c.file === 'git' && c.args.join(' ') === 'remote get-url origin' && c.cwd === main));
+});
+test('widget origin: merge and train sessions and message IDs carry the key; escalated paths follow the origin', async () => {
+  const f = fixture(1, widgetOrigin);
+  f.comments.set(101, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: PASS\nscenarios:\n  - pass`)]);
+  await f.runner.tick(false, epoch);
+  const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
+  assert.equal(JSON.parse(create.args[create.args.indexOf('--data') + 1]).id, `ses_widget_1_merge_${sha.slice(0, 7)}`);
+  const prompt = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.prompt')!;
+  const body = JSON.parse(prompt.args[prompt.args.indexOf('--data') + 1]);
+  assert.equal(body.id, `msg_widget_1_merge_${sha}`);
+  assert.match(body.text, /^Merge acme\/Widget PR #101 /);
+  assert.ok(ghPaths(f).every(p => p.startsWith('repos/acme/Widget/')));
+  const t = fixture(2, widgetOrigin);
+  readyPR(t, 1); readyPR(t, 2);
+  const train = makeTrain(t, [1, 2]);
+  t.checkRuns.set(train.tip, green());
+  assert.equal(await t.runner.tick(false, epoch), true);
+  const tp = JSON.parse(t.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.prompt')!.args.at(-1)!);
+  assert.equal(tp.id, `msg_widget_0_train_${train.tip.slice(0, 7)}`);
+  assert.match(tp.text, /merge train \S+ on acme\/Widget by/);
+  assert.ok(t.sessions.some(s => s.id === `ses_widget_train_${train.tip.slice(0, 7)}`));
+  assert.ok(ghPaths(t).every(p => p.startsWith('repos/acme/Widget/')));
+});
+test('widget origin: start names the worker and start message by key and reads acme paths', async () => {
+  const f = fixture(1, widgetOrigin);
+  await f.runner.start(1, v2Model);
+  const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
+  assert.equal(JSON.parse(create.args[create.args.indexOf('--data') + 1]).id, 'ses_widget_1_2');
+  const body = JSON.parse(f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.prompt')!.args.at(-1)!);
+  assert.equal(body.id, 'msg_widget_1_start_2');
+  assert.match(body.text, /^You are the worker for acme\/Widget#1, in your own worktree on orch\/1\. Read this repository's own AGENTS\.md, /);
+  assert.ok(body.text.includes(orchPath('docs/flow.md')));
+  assert.ok(ghPaths(f).every(p => p.startsWith('repos/acme/Widget/')));
+  assert.ok(ghPaths(f).some(p => p.startsWith('repos/acme/Widget/pulls?state=open&head=acme:orch/1')));
+});
+test('widget origin: smoke prompts and smoke-start detection use the key and the orch flow doc path', async () => {
+  const f = fixture(1, widgetOrigin);
+  f.comments.set(101, [trustedComment(`orch-review\nhead-sha: ${sha}\nreviewer: gpt\nround: 1\nresult: NO_FINDINGS\nNO_FINDINGS`)]);
+  f.statuses.set(sha, [{ context: 'orch-review/gpt', state: 'success' }]);
+  f.issues.get(1).body += '\n```smoke-test-plan\n- action: check | expected: pass\n```';
+  await f.runner.tick(false, epoch);
+  const inbox = f.inboxes.get('ses_widget_1')!;
+  assert.equal(inbox.length, 1);
+  assert.equal(inbox[0].id, `msg_widget_1_smoke_${sha}`);
+  assert.ok(inbox[0].text.includes(`as ${orchPath('docs/flow.md')} specifies`));
+  assert.equal(await f.runner.smokeStarted('ses_widget_1', 1), true);
+  const other = fixture(1, widgetOrigin);
+  other.inboxes.set('ses_widget_1', [{ id: `msg_orch_1_smoke_${sha}` }]);
+  assert.equal(await other.runner.smokeStarted('ses_widget_1', 1), false);
+});
+test('a non-GitHub origin fails tick, start, say and orchestrator-start naming the origin URL, before any other command', async () => {
+  const origin = 'https://gitlab.example/acme/Widget.git';
+  const f = fixture(1, origin);
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'cursor/test'; f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orchestrator';
+  for (const operation of [() => f.runner.tick(false, epoch), () => f.runner.start(1, v2Model), () => f.runner.say(1, 'hi'), () => f.runner.say('orchestrator', 'hi'), () => f.runner.orchestratorStart()]) {
+    await assert.rejects(operation(), error => error instanceof Error && error.message.startsWith('Configuration error:') && error.message.includes(origin));
+  }
+  assert.ok(f.calls.every(c => c.file === 'git' && c.args[0] === 'remote'));
+  assert.equal(await cli(['tick', '--dry-run'], f.runner, () => {}), 1);
+});
+test('widget origin: orchestrator terminal and start prompt use the absolute orch cli.ts in the target checkout', async () => {
+  const f = fixture(0, widgetOrigin), c = cursorOrchestrator(f, false);
+  f.runner.project = undefined; // resolve from the fake origin, not the test helper
+  await f.runner.orchestratorStart();
+  assert.equal(f.runner.project?.key, 'widget');
+  const delivery = c.deliveries()[0];
+  assert.equal(delivery.cwd, main);
+  const text = delivery.args.at(-1)!;
+  assert.ok(text.startsWith('orch-msg: msg_widget_orchestrator_start\n'));
+  assert.ok(text.includes(orchPath('prompts/orchestrator.md')));
+  for (const command of ['start <N>', 'say <N> "<text>"', 'say orchestrator "<text>"']) assert.ok(text.includes(`node ${orchCli()} ${command}`), command);
+  assert.ok(!/ node scripts\/runner\/cli\.ts/.test(text));
+  const worktree = f.calls.find(x => x.file === '/orca-cli' && x.args[0] === 'worktree')!;
+  assert.ok(worktree.args.includes(`path:${main}`));
+  const terminal = f.calls.find(x => x.file === '/orca-cli' && x.args[1] === 'create')!;
+  assert.equal(terminal.args[terminal.args.indexOf('--command') + 1], `node ${orchCli()} orchestrator-chat`);
+});
+test('Cursor discovery with key widget accepts ses_widget_3 and ignores ses_orch_3', async () => {
+  const f = fixture(0, widgetOrigin);
+  const transcripts = new Map<string, Transcript>();
+  const user = (name: string) => ({ role: 'user', message: { content: `orch-msg: start\norch-worker: ${name}\norch-worker-model: cursor/test\nwork` } });
+  const dir = new CursorBackend('', 'widget', worker, f.runner.run, readTranscript, undefined, undefined).project;
+  transcripts.set(`${dir}/c1/c1.jsonl`, { entries: [user('ses_widget_3')], mtime: epoch, birthtime: epoch });
+  transcripts.set(`${dir}/c2/c2.jsonl`, { entries: [user('ses_orch_3')], mtime: epoch, birthtime: epoch });
+  const backend = new CursorBackend('', 'widget', worker, f.runner.run, async path => transcripts.get(path), undefined, async () => ['c1', 'c2']);
+  assert.deepEqual([...(await backend.chats()).keys()], ['ses_widget_3']);
 });
