@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isOrchestratorSay, isSmokeStart, orchestratorStartID } from './decide.ts';
 import type { Session, Request, Failure } from './decide.ts';
 import type { Run } from './runtime.ts';
@@ -18,6 +19,10 @@ export interface WorkerBackend {
 type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[]) => Promise<any>;
 // A V2 usage limit is a failed idle whose error type is `provider.<...>limit...`.
 export const v2UsageLimit = (type: unknown) => typeof type === 'string' && type.startsWith('provider.') && type.includes('limit');
+// OpenCode 2.5.1 resets a V2 session's variant to `default` when the TUI attaches
+// shortly after terminal create returns; poll for that reset for about 10 seconds.
+const TUI_ATTACH_POLL_MS = 250;
+const TUI_ATTACH_POLLS = 40;
 // The failure reason is on the newest message, not on `session.get`.
 export async function lastFailure(api: API, sessionID: string): Promise<Failure | undefined> {
   const m = (await api('session.message.list', { sessionID, limit: '1' })).data?.[0];
@@ -40,6 +45,17 @@ export class V2Backend implements WorkerBackend {
   }
   async switchModel(model: WorkerModel) {
     await this.api('session.switchModel', { sessionID: this.name }, { model });
+  }
+  // Wait for the TUI's variant reset before switching so the runner's model is the last write.
+  async switchModelAfterAttach(model: WorkerModel, wait: (ms: number) => Promise<unknown> = delay) {
+    if (model.variant && model.variant !== 'default') {
+      for (let attempt = 0; attempt < TUI_ATTACH_POLLS; attempt++) {
+        const session = await this.get();
+        if (!session || session.model?.variant === 'default') break;
+        if (attempt + 1 < TUI_ATTACH_POLLS) await wait(TUI_ATTACH_POLL_MS);
+      }
+    }
+    await this.switchModel(model);
   }
   async hasMessage(id: string) {
     if (await this.api('session.message.get', { sessionID: this.name, messageID: id }, undefined, ['MessageNotFoundError'])) return true;

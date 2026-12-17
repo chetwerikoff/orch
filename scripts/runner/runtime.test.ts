@@ -40,7 +40,7 @@ function fixture(count = 1, origin = orchOrigin) {
   const messages = new Map<string, Set<string>>([['ses_orchestrator', new Set(['msg_orch_orchestrator_start'])]]);
   const inboxes = new Map<string, any[]>();
   const issues = new Map<number, any>();
-  const sessions: any[] = [{ id: 'ses_orchestrator', location: { directory: main }, time: { created: epoch } }];
+  const sessions: any[] = [{ id: 'ses_orchestrator', model: { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'default' }, location: { directory: main }, time: { created: epoch } }];
   const prs = new Map<number, any>();
   const comments = new Map<number, any[]>();
   const events = new Map<number, any[]>();
@@ -51,6 +51,8 @@ function fixture(count = 1, origin = orchOrigin) {
   const live: Record<string, any> = {};
   const forms = new Map<string, any[]>(), permissions = new Map<string, any[]>();
   const trees = [{ path: main, branch: 'main', head: base }];
+  const pendingTerminalResets = new Map<string, number>();
+  let terminalResetPolls = 0;
   const commits = new Map<string, { parents: string[]; time: number }>([[base, { parents: [], time: epoch }]]);
   const remoteRefs = new Map<string, string>([['refs/heads/main', base]]);
   const checkRuns = new Map<string, any[]>();
@@ -176,8 +178,20 @@ function fixture(count = 1, origin = orchOrigin) {
         const s = { ...body, id: body.id ?? 'ses_reviewer', time: { created: epoch } };
         sessions.push(s); return json({ data: s });
       }
-      if (op === 'session.switchModel') return '';
-      if (op === 'session.get') return json({ data: sessions.find(s => s.id === params.sessionID) ?? fail('SessionNotFoundError') });
+      if (op === 'session.switchModel') {
+        const s = sessions.find(s => s.id === params.sessionID);
+        if (s) s.model = body.model;
+        return '';
+      }
+      if (op === 'session.get') {
+        const s = sessions.find(s => s.id === params.sessionID);
+        const left = pendingTerminalResets.get(params.sessionID);
+        if (s && left !== undefined) {
+          if (left <= 1) { pendingTerminalResets.delete(params.sessionID); s.model = { ...s.model, variant: 'default' }; }
+          else pendingTerminalResets.set(params.sessionID, left - 1);
+        }
+        return json({ data: s ?? fail('SessionNotFoundError') });
+      }
       if (op === 'session.message.get') return messages.get(params.sessionID)?.has(params.messageID) ? json({ data: { id: params.messageID } }) : fail('MessageNotFoundError');
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
       if (op === 'session.message.list' && params.limit === '1' && !params.type) return json({ data: lastMessages.has(params.sessionID) ? [lastMessages.get(params.sessionID)] : [], cursor: {} });
@@ -203,7 +217,16 @@ function fixture(count = 1, origin = orchOrigin) {
         return json({ ok: true, result: {} });
       }
       if (args[0] === 'worktree') return json({ ok: true, result: { worktree: { id: 'repo::path', identity: { key: 'wt2:local:exact' } } } });
-      if (args[0] === 'terminal') return json({ ok: true });
+      if (args[0] === 'terminal') {
+        const command = args[args.indexOf('--command') + 1];
+        const id = /^opencode2 --session (\S+)$/.exec(command ?? '')?.[1];
+        const s = id && sessions.find(s => s.id === id);
+        if (s?.model) {
+          if (terminalResetPolls) pendingTerminalResets.set(id!, terminalResetPolls);
+          else s.model = { ...s.model, variant: 'default' };
+        }
+        return json({ ok: true });
+      }
     }
     if (file === 'gh') {
       const method = args[args.indexOf('--method') + 1];
@@ -244,7 +267,8 @@ function fixture(count = 1, origin = orchOrigin) {
   };
   const runner = new Runner(main, { ...modelEnv, ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
   return { project, runner, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
-    commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; } };
+    commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; },
+    delayTerminalReset: (polls: number) => { terminalResetPolls = polls; } };
 }
 
 // A member PR at its own head: CI green, review complete, smoke not-applicable.
@@ -466,6 +490,19 @@ test('V2 start and relaunch re-apply the configured model variant after opening 
     assert.deepEqual(JSON.parse(call.args[call.args.indexOf('--data') + 1]), { model });
   }
   assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel').length, 2);
+});
+test('V2 start waits for the TUI variant reset before re-applying the model', async () => {
+  const f = fixture();
+  f.sessions.splice(1); f.trees.splice(1);
+  f.delayTerminalReset(2);
+  const model = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'max' };
+  await f.runner.start(1, model);
+  const terminal = f.calls.findIndex(c => c.file === '/orca-cli' && c.args[0] === 'terminal');
+  const sw = f.calls.findIndex(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel');
+  const gets = f.calls.slice(terminal + 1, sw).filter(c => c.file === 'opencode2' && c.args[1] === 'session.get');
+  assert.equal(gets.length, 2);
+  assert.ok(sw > terminal);
+  assert.deepEqual(f.sessions.find(s => s.id === 'ses_orch_1').model, model);
 });
 test('V2 orchestrator-start re-applies the configured model variant after opening the terminal', async () => {
   for (const recovery of [false, true]) {

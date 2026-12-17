@@ -167,6 +167,36 @@ test('inactive Claude orch-ask blocks CI-done and yields asks; active mid-turn l
   assert.deepEqual(await f.backend().pendingRequests(), []);
 });
 
+test('V2 switchModelAfterAttach waits for the TUI variant reset and switches after bounded polls', async () => {
+  const operations: string[] = [];
+  const waits: number[] = [];
+  const maxModel = { providerID: 'openai', id: 'model', variant: 'max' };
+  let variant = 'max';
+  const api = async (operation: string, params?: Record<string, string>, body?: unknown) => {
+    operations.push(operation);
+    if (operation === 'session.get') return { data: { id: name, model: { providerID: maxModel.providerID, id: maxModel.id, variant }, time: { created: 1 } } };
+    if (operation === 'session.switchModel') {
+      assert.equal(params?.sessionID, name);
+      assert.deepEqual(body, { model: maxModel });
+      return undefined;
+    }
+    throw new Error(`Unexpected ${operation}`);
+  };
+  const b = new V2Backend(name, 'orch', directory, api);
+  let polls = 0;
+  await b.switchModelAfterAttach(maxModel, async ms => {
+    waits.push(ms);
+    if (++polls === 2) variant = 'default';
+  });
+  assert.deepEqual(operations, ['session.get', 'session.get', 'session.get', 'session.switchModel']);
+  assert.deepEqual(waits, [250, 250]);
+  operations.length = 0; waits.length = 0; variant = 'max';
+  await b.switchModelAfterAttach(maxModel, async ms => { waits.push(ms); });
+  assert.equal(operations.filter(op => op === 'session.get').length, 40);
+  assert.equal(waits.length, 39);
+  assert.equal(operations.at(-1), 'session.switchModel');
+});
+
 test('provider selects backend, Claude preflight and journal terminal; next start shares suffixes', async () => {
   const f = fixture();
   await f.runtime().start(1, parseStartArgs(['1', '--model', 'anthropic/sonnet#high'], {}).model);
