@@ -6,3 +6,4 @@ import './cursor.test.ts';
 import './chat.test.ts';
 import './project.test.ts';
 import './bootstrap.test.ts';
+import './train.test.ts';
