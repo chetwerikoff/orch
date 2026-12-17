@@ -64,6 +64,21 @@ test('draft CI-done still respects pending questions', () => {
   f.seen.push(messageID('orch', 4, 'asks', 'form_1'));
   assert.equal(decide(f).action.kind, 'none');
 });
+test('a conflicting PR gets the base prompt before CI; behind alone waits for CI', () => {
+  const f = facts({ ci: 'pending', pr: { ...facts().pr!, conflict: true } });
+  const d = decide(f);
+  assert.equal(d.stage, 'FIXING');
+  assert.deepEqual(d.action, {
+    kind: 'prompt',
+    id: 'msg_orch_4_base_abc',
+    text: 'PR #5 is behind main or conflicts. Update this branch from main, resolve conflicts, and push.',
+  });
+  if (d.action.kind !== 'prompt') return;
+  f.seen.push(d.action.id);
+  assert.deepEqual(decide(f), { stage: 'FIXING', action: { kind: 'none' } });
+  const behind = facts({ ci: 'pending', pr: { ...facts().pr!, behind: true } });
+  assert.deepEqual(decide(behind), { stage: 'CI', action: { kind: 'none' } });
+});
 test('admitted worker, draft, pending and failing CI', () => {
   assert.equal(decide(facts({ pr: undefined })).stage, 'WORKING');
   const f = facts(); f.pr!.draft = true;
