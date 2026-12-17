@@ -14,6 +14,7 @@ because: <named fact that answered yes; empty for T1>
 
 ## Decisions and non-goals
 - <one line per decision or explicit non-goal>
+- Expected effect: <observable outcome and where it shows>
 
 ## Scope
 In: <files or directories the worker may change>
@@ -29,6 +30,10 @@ Out: <what must not change, if not obvious>
 ```
 ````
 
+- **Expected effect** is an optional Decisions line, required for process
+  changes (rules, prompts, pipeline steps, reviewers/lens): `<observable outcome
+  and where it shows>`. The weekly batch uses it to judge the change from git
+  and GitHub ([architect](../prompts/architect.md)).
 - **Smoke** scenarios describe executable behaviour; the worker runs them and
   publishes the report ([flow](flow.md#smoke)). For documentation, policy,
   prompt, or skill text only, the fence holds `not-applicable: true` and a

@@ -498,8 +498,8 @@ systemctl --user enable --now orch-runner@orch.timer
 ```
 
 Each project enables its own timer instance; for example
-`systemctl --user enable --now orch-runner@leopoker.timer` runs the runner in
-`~/Projects/leopoker`.
+`systemctl --user enable --now orch-runner@LeoPoker.timer` runs the runner in
+`~/Projects/LeoPoker`.
 
 Every minute reads local git and worker-backend facts for all local worker branches.
 On minutes divisible by five it lists labelled Issues and refreshes their GitHub
@@ -543,6 +543,58 @@ The existing single-project orch unit becomes the `orch` instance:
    systemctl --user disable --now orch-runner.timer
    systemctl --user enable --now orch-runner@orch.timer
    ```
+
+### Weekly architect batch
+
+Once a week each project's architect runs the weekly batch
+([architect.md](../prompts/architect.md)). Install the template units
+`~/.config/systemd/user/orch-architect-weekly@.service` and
+`~/.config/systemd/user/orch-architect-weekly@.timer` like the runner units
+(machine config, not tracked). The timer fires Monday 10:00 with
+`Persistent=true`, so a missed run fires at the next boot.
+
+```ini
+[Unit]
+Description=orch weekly architect batch (%i)
+
+[Service]
+Type=oneshot
+Environment=PATH=/absolute/path/to/tools:/usr/local/bin:/usr/bin:/bin
+ExecStart=/absolute/path/to/bash /absolute/path/to/orch/scripts/architect-weekly.sh %i
+```
+
+```ini
+[Unit]
+Description=Weekly orch architect batch
+
+[Timer]
+OnCalendar=Mon *-*-* 10:00:00
+Persistent=true
+Unit=orch-architect-weekly@%i.service
+
+[Install]
+WantedBy=timers.target
+```
+
+`scripts/architect-weekly.sh <instance>` creates `~/.local/state/orch/` if
+missing, sources `~/.config/orch/<instance>.env` only if it exists (no fallback
+to another instance's env file), and checks `ORCH_ARCHITECT_TERMINAL` and
+`ORCA_CLI_COMMAND`. When either is unset, or the `"$ORCA_CLI_COMMAND" terminal
+send --terminal "$ORCH_ARCHITECT_TERMINAL" --enter --json` send fails, it appends
+one pipeline-log line (`<where>` = `architect-weekly`, project key = instance
+lowercased with non-alphanumerics as `_`) and exits non-zero without retrying.
+Otherwise it wakes the architect once with a batch prompt naming
+`~/Projects/orch/prompts/architect.md`, section "Defect logs and weekly batch".
+
+Enable the timer per instance. `LeoPoker` and `AppliedIn` need
+`ORCA_CLI_COMMAND` in their env files before enabling their weekly timers:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now orch-architect-weekly@orch.timer
+systemctl --user enable --now orch-architect-weekly@LeoPoker.timer
+systemctl --user enable --now orch-architect-weekly@AppliedIn.timer
+```
 
 ## Merge trains
 
