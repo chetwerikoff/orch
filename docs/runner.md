@@ -155,7 +155,10 @@ the next worker session (`ses_<key>_<N>`, then `ses_<key>_<N>_2`, etc.), so it a
 recovers an interrupted start or resumes an escalated worker. It is not an
 automatic restart command: the orchestrator decides whether to call it.
 Without `--model`, the model is `ORCH_WORKER_MODEL`. An explicit `--model` applies to
-both the first start and relaunch; without `#variant`, no variant is sent.
+both the first start and relaunch; without `#variant`, no variant is sent. For V2,
+after opening the pane, `start` (first start and relaunch) and `orchestrator-start`
+wait for OpenCode 2.5.1 to reset the variant to `default` as the TUI attaches, then
+re-apply the configured model and variant with `session.switchModel` so they stay.
 After a provider usage limit, the `stopped` notice carries the failure reason (a
 failed V2 idle's `error.type`, such as `provider.chatgpt-limit`, or the Claude
 transcript's `rate_limit` API error) and the command
