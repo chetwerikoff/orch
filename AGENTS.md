@@ -140,6 +140,14 @@ drift returns to the runner's flow. Authorization never makes failed checks pass
 Report GitHub merge, operator-checkout adoption, local activation, and exact
 worker-worktree cleanup separately and truthfully; preserve unrelated local work.
 
+**Rule-text fast path.** An architect changes its own project's rule text (policy
+docs, prompts, skill text; the orch architect also this shared block) by committing
+directly to `main`, without an Issue, worker, or review, when the change holds no
+executable code, configuration, or runner transition. The commit message carries
+`why:` (defect-log line or operator order), `stops:` (what must stop happening),
+and `removed:` (what was deleted or merged, or `none`); the weekly batch judges
+these commits. Everything else follows the Issue flow.
+
 ## Auto-invoked skills
 
 Load the matching named skill when available; its body owns the procedure.
