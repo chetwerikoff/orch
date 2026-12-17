@@ -22,7 +22,7 @@ export function trainBranchName(mainSha: string, members: number[]): string {
 }
 
 // CI is one job; zero check runs must not stay pending forever.
-export const trainRedAfter = 30 * 60_000;
+export const trainRedAfter = 60 * 60_000;
 export function trainIsRed(ci: Facts['ci'], commitTime: number, now: number): boolean {
   if (ci === 'failure') return true;
   return ci !== 'success' && now - commitTime > trainRedAfter;
