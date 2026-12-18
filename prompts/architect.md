@@ -81,7 +81,10 @@ project's own `AGENTS.md` owns project rules.
 3. **Decide.** You own systemic decisions (rule gaps, conflicts, spec defects,
    escalations the orchestrator's rules do not settle): choose, record the decision
    in an `orch-architect-decision` Issue comment or the owning doc, and check that
-   its owner started on it. Ask the operator only for what the system lacks
+   its owner started on it. A decision on an escalated Issue wakes nobody by
+   itself: right after posting it, run
+   `node ~/Projects/orch/scripts/runner/cli.ts say orchestrator "#<N>: orch-architect-decision <comment id> posted; apply it and resume"`
+   from the project checkout. Ask the operator only for what the system lacks
    (credentials, physical access, a reserved operation). Live operations (worker
    steps, relaunches, admission order) are the orchestrator's.
 4. **Own mistakes.** An instruction of yours that was wrong: send the correction
