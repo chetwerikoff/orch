@@ -292,7 +292,9 @@ Print mode has no forms. When it needs an answer, the worker ends its turn with
 `orch-ask: <question>`. A line in the last assistant entry is one pending request
 (its UUID is the request ID), but only while the unit is inactive. It emits an
 `asks` notice and blocks ordinary prompts, including CI-done; a later user entry
-ends the request. Mid-turn lines in an active unit do not count.
+ends the request. Mid-turn lines in an active unit do not count. A line with no real
+question (empty, or `none`, `n/a`, `no`, `nothing`, `-`, case-insensitive, punctuation
+trimmed) is ignored.
 
 `say <N> "<text>"` sends to the latest worker through its backend with ID
 `msg_<key>_<N>_say_<epoch-ms>`. For Claude it fails while the unit is active; retry

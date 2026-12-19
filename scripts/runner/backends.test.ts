@@ -80,7 +80,7 @@ test('Claude first delivery uses session-id, literal prompt argv and transient-u
   const call = f.calls.find(c => c.file === 'systemd-run')!;
   assert.deepEqual(call.args, ['--user', '--unit', b.unit, '--collect', '--expand-environment=no', '--setenv=PATH', '--working-directory', directory,
     'claude', '-p', '--session-id', b.uuid, '--model', 'sonnet', '--effort', 'high', '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose',
-    'orch-msg: start\norch-worker-model: anthropic/sonnet#high\nWhen you need an answer, end your turn with a line orch-ask: <question>.\nliteral $HOME and ${X}']);
+    'orch-msg: start\norch-worker-model: anthropic/sonnet#high\nWhen you need an answer, end your turn with a line orch-ask: <question>. Write this line only when you need an answer; otherwise omit it.\nliteral $HOME and ${X}']);
   assert.equal(call.cwd, directory);
   assert.equal((await b.state()).active, true);
   await assert.rejects(b.prompt('second', 'do not queue'), /is active/);
@@ -165,6 +165,16 @@ test('inactive Claude orch-ask blocks CI-done and yields asks; active mid-turn l
   f.units.clear();
   f.save([user('start'), assistant('orch-ask: old?'), user('answer')]);
   assert.deepEqual(await f.backend().pendingRequests(), []);
+});
+
+test('inactive Claude orch-ask without a real question is not a pending request', async () => {
+  const f = fixture();
+  for (const end of ['orch-ask: none', 'orch-ask: None.', 'orch-ask:', 'orch-ask: n/a', 'orch-ask: -']) {
+    f.save([user('start', 'orch-worker-model: anthropic/sonnet'), assistant(`Done\n${end}`)]);
+    assert.deepEqual(await f.backend().pendingRequests(), [], end);
+  }
+  f.save([user('start', 'orch-worker-model: anthropic/sonnet'), assistant('Done\norch-ask: Which table?')]);
+  assert.equal((await f.backend().pendingRequests()).length, 1);
 });
 
 test('V2 switchModelAfterAttach waits for the TUI variant reset and switches after bounded polls', async () => {
