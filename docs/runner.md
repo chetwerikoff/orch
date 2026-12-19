@@ -95,9 +95,12 @@ and no flag.
   `ses_<key>_<N>[_k]`, `ses_<key>_<N>_merge_<sha7>` and `ses_<key>_train_<sha7>`;
   V2 message IDs are `msg_<key>_<N>_<kind>_<suffix>` and
   `msg_<key>_orchestrator_start`. V2 message and inbox IDs are global primary
-  keys in the shared OpenCode database, so the key must be in every ID. For
-  `orch` every name and ID is byte-identical to the unkeyed form. Everywhere
-  below, `ses_<key>_...` and `msg_<key>_...` are written in this form.
+  keys in the shared OpenCode database, so the key must be in every ID; a
+  per-attempt prompt never reuses an ID in another session, so merge attempt
+  k >= 2 for one head and a work prompt repeated to relaunched worker k >= 2
+  append `_k` to the suffix. For `orch` every name and ID is byte-identical
+  to the unkeyed form. Everywhere below, `ses_<key>_...` and `msg_<key>_...`
+  are written in this form.
 - **Key rule.** Projects run on one machine must have distinct keys, and no key
   may start with another key followed by `_`. Names such as `acme/Widget` and
   `other/Widget`, or `a-b` and `a_b`, share a key; keys `orch` (#2, attempt 3) and
