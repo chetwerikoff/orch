@@ -77,5 +77,6 @@ operator instead of guessing.
 
 The spec is ready for a worker when the last stage of its tier has applied its
 edits and no operator question is open. That last stage (T1: the author) then adds
-`orch:ready` itself when every `depends on #N` is merged; otherwise it names the open
-question or unmerged dependency in its Issue comment and leaves the label off.
+`orch:ready` itself, even while a `depends on #N` is still open: the label means the
+spec is done, and the orchestrator admits it once its dependencies merge. With an open
+operator question it names the question in its Issue comment and leaves the label off.
