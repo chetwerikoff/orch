@@ -49,7 +49,7 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 - **Order:** CI → review → smoke. A review is due until its one round is complete.
   A smoke fix goes back through CI to smoke, not to a new review round.
 - **Fixes:** the same worker session applies review and smoke findings. It may
-  decline a finding with a one-line reason in the PR. If the session is dead or
+  decline a finding with a one-line reason in the PR. A turn that ends with no new head counts as handled; the runner proceeds to smoke. If the session is dead or
   compacted, start a fresh worker in the same worktree from the Issue, the PR, and the findings.
 - **Review rounds:** every tier gets 1 round. After it the worker applies the
   findings, CI runs on the new head, then smoke; there is no extra review of
