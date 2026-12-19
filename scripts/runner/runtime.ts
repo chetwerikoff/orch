@@ -5,7 +5,7 @@ import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
 import { parseComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
@@ -728,7 +728,7 @@ export class Runner {
       if (!model) throw new Error(`No merge model for attempt ${k}; ORCH_MERGE_MODELS lists ${models.length}.`);
       const id = mergeAttemptID(f.key, f.number, f.pr!.head, k);
       const text = `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
-      const msg = messageID(f.key, f.number, 'merge', f.pr!.head);
+      const msg = messageID(f.key, f.number, 'merge', attemptSuffix(f.pr!.head, k));
       if (model.providerID === 'anthropic') {
         const backend = this.claude(id, operator);
         this.workers.set(id, backend);

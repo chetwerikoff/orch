@@ -25,6 +25,10 @@ export type Decision = { stage: Stage; action: Action };
 const period = 20 * 60_000;
 // `key` is the project key; every message ID carries it because V2 message IDs are global.
 export const messageID = (key: string, n: number, kind: string, suffix: string | number) => `msg_${key}_${n}_${kind}_${suffix}`;
+// The suffix of a per-attempt message ID: attempt 1 keeps the plain suffix and attempt k >= 2
+// appends `_k`, as the session names do. A V2 message ID is a global primary key, so an ID
+// already used in another session is rejected with HTTP 409.
+export const attemptSuffix = (suffix: string, k: number) => k === 1 ? suffix : `${suffix}_${k}`;
 export const isSmokeStart = (key: string, n: number, id: string) => id.startsWith(messageID(key, n, 'smoke', '')) && !id.startsWith(messageID(key, n, 'smoke_fix', ''));
 export function notice(key: string, number: number, kind: string, suffix: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
   return { kind: 'notify', id: messageID(key, number, kind, suffix), text: `orch-notify #${number} ${kind} ${suffix}\n${facts.replace(/\s*\n\s*/g, ' ')}` };

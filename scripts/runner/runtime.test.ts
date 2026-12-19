@@ -1915,6 +1915,15 @@ test('merge gate: a held PR joins no new train and deletes a train that holds it
 
 // --- ORCH_* model environment contract (orch#46) ---
 const limitIdle = (type = 'provider.chatgpt-limit') => ({ id: 'idle_1', type: 'idle', outcome: 'failed', error: { type, message: 'limit' }, time: { created: epoch } });
+// V2 message IDs are global primary keys: a prompt whose ID another session already holds is HTTP 409.
+const globalMessageIDs = (f: ReturnType<typeof fixture>) => {
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    const body = file === 'opencode2' && args[1] === 'session.prompt' ? JSON.parse(args[args.indexOf('--data') + 1]) : undefined;
+    if (body && [...f.inboxes.values()].some(inbox => inbox.some(m => m.id === body.id))) throw new Error('Request failed with status code 409 Conflict');
+    return run(file, args, cwd, input);
+  };
+};
 const merges = (f: ReturnType<typeof fixture>) => f.sessions.filter(s => s.id.includes('_merge_')).map(s => s.id);
 const claudeLimit = [
   { type: 'user', timestamp: '2026-12-16T00:00:00Z', message: { content: 'orch-msg: start\nwork' } },
@@ -2069,6 +2078,23 @@ test('ORCH_ORCHESTRATOR_FALLBACK_MODEL is optional; a set value must be a V2 mod
       assert.deepEqual(f.calls, [], value);
     }
   }
+});
+test('each merge attempt for one head is prompted with its own message id, on V2 and Claude', async () => {
+  // V2: attempt 1 keeps today's ID; attempt 2 for the same head carries the attempt number.
+  const f = fixture(); globalMessageIDs(f); const h = readyPR(f, 1), h7 = h.slice(0, 7);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(f.inboxes.get(`ses_orch_1_merge_${h7}`)!.map(m => m.id), [`msg_orch_1_merge_${h}`]);
+  f.lastMessages.set(`ses_orch_1_merge_${h7}`, limitIdle());
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(f.inboxes.get(`ses_orch_1_merge_${h7}_2`)!.map(m => m.id), [`msg_orch_1_merge_${h}_2`]);
+  // Claude Code as the second entry: the attempt number is in the orch-msg marker too.
+  const c = fixture(); c.runner.env.ORCH_MERGE_MODELS = 'openai/gpt-6-luna#medium,anthropic/claude-haiku-5-5'; readyPR(c, 1);
+  await c.runner.tick(false, epoch);
+  assert.deepEqual(c.inboxes.get(`ses_orch_1_merge_${h7}`)!.map(m => m.id), [`msg_orch_1_merge_${h}`]);
+  c.lastMessages.set(`ses_orch_1_merge_${h7}`, limitIdle());
+  assert.equal(await c.runner.tick(false, epoch), true);
+  const claude = c.calls.find(x => x.file === 'systemd-run')!;
+  assert.ok(claude.args.at(-1)!.startsWith(`orch-msg: msg_orch_1_merge_${h}_2\norch-worker-model: anthropic/claude-haiku-5-5\n`), claude.args.at(-1));
 });
 test('merge session failed on a limit moves to the next model; non-limit failure and exhaustion escalate', async () => {
   const f = fixture(); const h = readyPR(f, 1), h7 = h.slice(0, 7);
