@@ -73,25 +73,27 @@ export class Runner {
   get slug() { return `${this.target.owner}/${this.target.repo}`; }
   get repos() { return `repos/${this.slug}`; }
   v2(id: string, directory = this.cwd, active = false) { return new V2Backend(id, this.target.key, directory, this.api.bind(this), active); }
-  claude(id: string, directory: string) { return new ClaudeBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME); }
+  claude(id: string, directory: string, ask = true) { return new ClaudeBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, ask); }
   cursor(id: string, directory: string) { return new CursorBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, this.listChats, this.env.ORCH_ORCHESTRATOR_SESSION); }
   backend(id: string) { return this.workers.get(id) ?? this.v2(id); }
-  // Unset: V2 for tick and say. cursor/<model>: Cursor. Any other provider: V2.
-  // Anthropic models run only through Claude Code, which the orchestrator lacks.
+  // Unset: V2 for tick and say. cursor/<model>: Cursor. anthropic/<model>[#effort]: Claude Code.
+  // Any other provider: V2.
   orchestratorModel(): WorkerModel | undefined {
     const value = this.env.ORCH_ORCHESTRATOR_MODEL;
     if (value === undefined) return;
     const model = parseModel(value);
-    if (!model || model.providerID === 'anthropic' || (model.providerID === 'cursor' && (model.variant || model.id.includes('/')))) {
-      throw new Error('ORCH_ORCHESTRATOR_MODEL must be unset, cursor/<model>, or <provider>/<model>[#variant] with a non-anthropic provider.');
+    if (!model || (model.providerID === 'cursor' && (model.variant || model.id.includes('/')))) {
+      throw new Error('ORCH_ORCHESTRATOR_MODEL must be unset, cursor/<model>, anthropic/<model>[#effort], or <provider>/<model>[#variant].');
     }
     return model;
   }
   configureOrchestrator(directory: string) {
-    if (this.orchestratorModel()?.providerID !== 'cursor') return;
+    const provider = this.orchestratorModel()?.providerID;
+    if (provider !== 'cursor' && provider !== 'anthropic') return;
     const id = this.env.ORCH_ORCHESTRATOR_SESSION;
     if (!id) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
-    this.workers.set(id, this.cursor(id, directory));
+    // A Claude orchestrator stays unseeded here: only orchestrator-start creates its session.
+    this.workers.set(id, provider === 'cursor' ? this.cursor(id, directory) : this.claude(id, directory, false));
   }
   async discover(number: number, directory: string, active: Record<string, any> = {}) {
     const { key } = await this.identity();
@@ -382,7 +384,7 @@ export class Runner {
     const session = this.env.ORCH_ORCHESTRATOR_SESSION;
     if (!session) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
     const backend = this.backend(session);
-    const record = backend instanceof V2Backend ? await backend.get() : await (backend as CursorBackend).chat();
+    const record = backend instanceof V2Backend ? await backend.get() : backend instanceof ClaudeBackend ? await backend.exists() : await (backend as CursorBackend).chat();
     if (!record) {
       if (missingWindow(now)) await this.wakeArchitect(orchestratorWakeText({ kind: 'missing', session }), dryRun);
       throw new Error(`Orchestrator session ${session} does not exist; run orchestrator-start.`);
@@ -408,8 +410,9 @@ export class Runner {
     if (!sessionID) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
     const end = Math.floor(now / 60_000) * 60_000;
     const backend = this.backend(sessionID);
-    if (backend instanceof CursorBackend) {
-      const journal = await this.run('journalctl', ['--user', '-u', await backend.unit(), '--since', `@${(end - 5 * 60_000) / 1000}`, '--until', `@${end / 1000}`, '-o', 'json']);
+    if (backend instanceof CursorBackend || backend instanceof ClaudeBackend) {
+      const unit = backend instanceof CursorBackend ? await backend.unit() : backend.unit;
+      const journal = await this.run('journalctl', ['--user', '-u', unit, '--since', `@${(end - 5 * 60_000) / 1000}`, '--until', `@${end / 1000}`, '-o', 'json']);
       for (const line of journal.split('\n').filter(Boolean)) {
         const entry = JSON.parse(line);
         const time = Number(entry.__REALTIME_TIMESTAMP) / 1000;
@@ -690,7 +693,7 @@ export class Runner {
     if (!sessionID) throw new Error('Missing destination session; set ORCH_ORCHESTRATOR_SESSION or relaunch the worker with start.');
     if (!skills) {
       const backend = this.backend(sessionID);
-      if (sessionID === this.env.ORCH_ORCHESTRATOR_SESSION && backend instanceof CursorBackend) {
+      if (sessionID === this.env.ORCH_ORCHESTRATOR_SESSION && (backend instanceof CursorBackend || backend instanceof ClaudeBackend)) {
         if (await backend.hasMessage(id)) return;
         if (await backend.active()) throw new OrchestratorBusy(id);
       }
@@ -819,7 +822,7 @@ export class Runner {
     await this.identity();
     const id = this.env.ORCH_ORCHESTRATOR_SESSION;
     if (!id) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
-    if (this.orchestratorModel()?.providerID === 'cursor') {
+    if (this.orchestratorModel()?.providerID === 'cursor' || this.orchestratorModel()?.providerID === 'anthropic') {
       const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
       const operator = trees.find(t => t.branch === 'main');
       if (!operator) throw new Error('No operator checkout on main; restore it before sending.');
@@ -831,7 +834,7 @@ export class Runner {
     const { key } = await this.identity();
     if (number === 'orchestrator') {
       const backend = await this.orchestratorBackend();
-      if (backend instanceof CursorBackend) {
+      if (backend instanceof CursorBackend || backend instanceof ClaudeBackend) {
         for (let elapsed = 0; await backend.active(); elapsed += 2000) {
           if (elapsed >= 10 * 60_000) throw new Error('Timed out waiting 10 minutes for the orchestrator unit to stop.');
           await wait(2000);
@@ -849,7 +852,7 @@ export class Runner {
   }
   async orchestratorStart() {
     const model = this.orchestratorModel();
-    if (!model) throw new Error('orchestrator-start requires ORCH_ORCHESTRATOR_MODEL; set it in ~/.config/orch/orch.env to cursor/<model> or <provider>/<model>[#variant].');
+    if (!model) throw new Error('orchestrator-start requires ORCH_ORCHESTRATOR_MODEL; set it in ~/.config/orch/orch.env to cursor/<model>, anthropic/<model>[#effort] or <provider>/<model>[#variant].');
     const { key } = await this.identity();
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     const operator = trees.find(t => t.branch === 'main');
@@ -866,6 +869,12 @@ export class Runner {
       await this.run(this.orca(), ['--version'], this.cwd);
       await this.run('cursor-agent', ['--version'], this.cwd);
       await this.run('systemd-run', ['--version'], this.cwd);
+      await backend.create(model);
+    } else if (model.providerID === 'anthropic') {
+      const backend = this.backend(id) as ClaudeBackend;
+      if (await backend.exists()) throw new Error(`Orchestrator session ${id} already exists.`);
+      await this.run(this.orca(), ['--version'], this.cwd);
+      await this.run('claude', ['--version'], this.cwd);
       await backend.create(model);
     } else {
       v2 = this.v2(id, operator.path);

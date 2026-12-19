@@ -136,8 +136,10 @@ export class ClaudeBackend implements WorkerBackend {
   directory: string;
   run: Run;
   read: ReadTranscript;
-  constructor(name: string, key: string, directory: string, run: Run, read = readTranscript, home = homedir()) {
-    this.name = name; this.key = key; this.directory = directory; this.run = run; this.read = read;
+  // False for the orchestrator: nothing polls its `orch-ask:` lines.
+  ask: boolean;
+  constructor(name: string, key: string, directory: string, run: Run, read = readTranscript, home = homedir(), ask = true) {
+    this.name = name; this.key = key; this.directory = directory; this.run = run; this.read = read; this.ask = ask;
     this.uuid = claudeUUID(name); this.unit = `orch-claude-${this.uuid}`;
     this.path = join(home, '.claude/projects', directory.replace(/[^A-Za-z0-9]/g, '-'), `${this.uuid}.jsonl`);
   }
@@ -178,7 +180,7 @@ export class ClaudeBackend implements WorkerBackend {
     const saved = first && /^orch-worker-model: anthropic\/([^\s#]+)(?:#([^\s]+))?$/m.exec(entryText(first));
     const model = saved ? { providerID: 'anthropic', id: saved[1], variant: saved[2] } : this.model;
     if (!model) throw new Error(`Missing orch-worker-model in ${this.path}; inspect the worker transcript.`);
-    const instructions = t ? '' : `orch-worker-model: anthropic/${model.id}${model.variant ? `#${model.variant}` : ''}\nWhen you need an answer, end your turn with a line orch-ask: <question>.\n`;
+    const instructions = t ? '' : `orch-worker-model: anthropic/${model.id}${model.variant ? `#${model.variant}` : ''}\n${this.ask ? 'When you need an answer, end your turn with a line orch-ask: <question>.\n' : ''}`;
     await this.run('systemd-run', ['--user', '--unit', this.unit, '--collect', '--expand-environment=no', '--setenv=PATH', '--working-directory', this.directory,
       'claude', '-p', t ? '--resume' : '--session-id', this.uuid, '--model', model.id, ...(model.variant ? ['--effort', model.variant] : []),
       '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose', `orch-msg: ${id}\n${instructions}${text}`], this.directory);

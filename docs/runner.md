@@ -50,8 +50,9 @@ There is no runner state file.
     ([Architect wakes](#architect-wakes)). Unset: no switch.
   The Claude Code Opus roles (architect, Opus reviewer, lens, editor) use `opus`,
   which no variable owns.
-- `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID or
-  Cursor first-user `orch-worker:` identity in the operator checkout on `main`).
+- `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID,
+  Cursor first-user `orch-worker:` identity or Claude session name in the operator
+  checkout on `main`).
   Notices queue there; the runner never answers a form or permission request.
 - `ORCH_ORCHESTRATOR_MODEL` (operator value in the project's
   `~/.config/orch/<project>.env`; no orchestrator model literal lives in code).
@@ -59,10 +60,16 @@ There is no runner state file.
   - unset: V2 for `tick` and `say`; `orchestrator-start` fails and asks to set it;
   - `cursor/<model>`: Cursor Agent. Cursor uses its saved `orch-worker-model:` on
     later prompts; changing the variable does not change an existing chat's model;
-  - `anthropic/<model>[#variant]`: a configuration error everywhere (`tick`
-    fails too). Anthropic models run only through Claude Code, which the
-    orchestrator lacks;
-  - any other `<provider>/<model>[#variant]`: V2 for `tick`, `say` and
+  - `anthropic/<model>[#effort]`: Claude Code, as for Anthropic workers: a stable
+    Claude session named `ORCH_ORCHESTRATOR_SESSION` in the operator checkout on
+    `main`, each prompt a Claude Code run resuming it. Only `orchestrator-start`
+    seeds the model; `tick` and `say` never create the session, so a prompt to a
+    Claude orchestrator without a transcript fails (`Missing orch-worker-model`).
+    The transcript pins the model, as for Claude workers: changing the variable
+    does not change an existing session. To change the orchestrator model, set a
+    new `ORCH_ORCHESTRATOR_SESSION` and run `orchestrator-start`;
+  - any other `<provider>/<model>[#variant]` (a malformed value is a configuration
+    error everywhere, `tick` included): V2 for `tick`, `say` and
     `orchestrator-start`. It sets the model only when `orchestrator-start` creates
     the session; an existing session keeps its own model, except for the usage-limit
     switch to `ORCH_ORCHESTRATOR_FALLBACK_MODEL` ([Architect wakes](#architect-wakes));
@@ -175,7 +182,7 @@ transcript's `rate_limit` API error) and the command
 to run it. There is no model auto-detection or automatic relaunch.
 
 `orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL` (contract above) and a new
-`ORCH_ORCHESTRATOR_SESSION`; it works for V2 and Cursor. It always sends the start
+`ORCH_ORCHESTRATOR_SESSION`; it works for V2, Cursor and Claude Code. It always sends the start
 message `msg_<key>_orchestrator_start` (read the orchestrator instructions, wait
 for runner notices) and opens an Orca terminal titled `orch orchestrator` in the
 operator checkout on `main`. Its identity is not a worker (`ses_<key>_<N>[_k]`).
@@ -190,7 +197,13 @@ values override `orch.env` ([Commands](#commands)).
 - Cursor (`cursor/<model>`): refuses an existing chat, otherwise creates it; the
   pane runs `node scripts/runner/cli.ts orchestrator-chat`. Until the chat exists,
   notices fail with `No Cursor transcript` and retry. No history is migrated.
-- V2 (any other non-anthropic provider): creates the V2 session
+- Claude Code (`anthropic/<model>[#effort]`): refuses an existing session (a
+  transcript or an active unit), otherwise runs the start message as the session's
+  first Claude run. That prompt carries the `orch-worker-model:` pin line but not
+  the worker `orch-ask:` instruction: nothing polls orchestrator `orch-ask` lines,
+  which would stall silently; the orchestrator escalates through its prompt's
+  channels. The pane is the Claude journal view.
+- V2 (any other provider): creates the V2 session
   `ORCH_ORCHESTRATOR_SESSION` with that model in the operator checkout; the pane
   runs `opencode2 --session <id>`. It refuses an existing session, except a
   `not-started` one (see [Architect wakes](#architect-wakes)): then it skips
@@ -211,9 +224,10 @@ that is not a directory or is the orch root, and a target `AGENTS.md` with a lon
 reversed, or duplicate marker, before writing anything. It does not commit.
 
 `say orchestrator "<text>"` sends to `ORCH_ORCHESTRATOR_SESSION` through the
-configured backend (V2 queues the message unless the model selects Cursor). For Cursor,
-it waits for the same transient unit used by the runner to stop, polling every
-2 seconds for up to 10 minutes; a timeout exits 1 without sending.
+configured backend (V2 queues the message unless the model selects Cursor or
+Claude Code). For Cursor and Claude Code, it waits for the same transient unit used
+by the runner to stop, polling every 2 seconds for up to 10 minutes; a timeout
+exits 1 without sending.
 
 `orchestrator-chat` follows `journalctl --user -f -o cat -u orch-cursor-<chat id>`
 on stdout and sends each non-empty stdin line with `say orchestrator`. On startup
@@ -359,7 +373,7 @@ does not invent a cached stage.
 
 An Issue-specific failure prints `#N error: ...`, leaves other Issues unblocked,
 and makes the command exit nonzero after printing its total REST call count.
-An active Cursor orchestrator instead prints
+An active Cursor or Claude Code orchestrator instead prints
 `#N deferred: orchestrator busy <notice id>` and skips that path's after-delivery
 steps. A later idle tick retries; escalation keeps `orch:active`, and a deferred
 train-adoption notice keeps the train branch. One notice is one prompt with one
@@ -391,12 +405,17 @@ text limited to 200 characters). For 12:10 the window is [12:05, 12:10).
 Adjacent scheduled ticks do not report the same failure. This dedup uses neither
 a file nor a GitHub write: a failure is lost if its one matching tick does not
 run, cannot read it, or cannot deliver it, or if it falls outside that one page.
-For a Cursor orchestrator, the source is instead the user journal for
-`orch-cursor-<chat id>` (`journalctl --user -u <unit> --since @<window start>
+For a Cursor or Claude Code orchestrator, the source is instead the user journal for
+`orch-cursor-<chat id>` or `orch-claude-<session uuid>` (`journalctl --user -u <unit> --since @<window start>
 --until @<window end> -o json`). Entries containing `Failed with result` wake the
 architect with their journal timestamp as the failure ID, using the same
 half-open window. This survives `--collect` unloading the failed unit; it does
 not use `systemctl show`'s lost result. Wakes still go to the architect terminal.
+`claude -p` exits 1 on an API error, so the journal also covers API errors,
+crashes and signals, and one failed Claude run yields one wake; the transcript's
+API-error marker is not read for the orchestrator (it would wake the same run
+twice). The usage-limit fallback below stays V2-only: an Anthropic limit is an
+ordinary `orchestrator-failed`.
 
 A V2 failed idle whose error type is a usage limit (`provider.<...>limit...`,
 the worker classification) also moves the orchestrator. When
@@ -420,7 +439,7 @@ means the restore has not happened yet. `next:` names the architect's action.
 
 | Condition | Fact | Wakes when | Text |
 | --- | --- | --- | --- |
-| `missing` | no session/chat named `ORCH_ORCHESTRATOR_SESSION` (V2 `session.get` not found; Cursor `chat()` finds none; an ambiguous Cursor identity is a runner error, not `missing`) | the tick falls in minutes 0-4 of the hour, i.e. the :00 tick | `orch-notify #0 orchestrator-missing <session>; next: orchestrator-start` |
+| `missing` | no session/chat named `ORCH_ORCHESTRATOR_SESSION` (V2 `session.get` not found; Cursor `chat()` finds none; Claude Code has no transcript and no active unit; an ambiguous Cursor identity is a runner error, not `missing`) | the tick falls in minutes 0-4 of the hour, i.e. the :00 tick | `orch-notify #0 orchestrator-missing <session>; next: orchestrator-start` |
 | `not-started` (V2 only) | no `msg_<key>_orchestrator_start` message, and the first user message is not a `say orchestrator` message | the session's `time.created` age is in `[5 + 60k, 10 + 60k)` minutes, k >= 0 | `orch-notify #0 orchestrator-not-started <session>; next: orchestrator-start` |
 | `stale` (V2 only) | the session inbox holds a notice whose `time.created` is 15 minutes old or more, active session or not (a turn stuck retrying a usage limit counts) | the oldest inbox entry's age is in `[15 + 60k, 20 + 60k)` minutes | `orch-notify #0 orchestrator-stale <session> <oldest inbox entry id>; next: check the orch orchestrator pane` |
 
@@ -428,8 +447,9 @@ means the restore has not happened yet. `next:` names the architect's action.
 `orchestrator-failed`, `not-started` and `stale` reads, and fails with an error
 (a configuration fault). Its latency is up to one hour. `stale` keys on the oldest
 inbox entry, so several queued notices wake once per hour per stuck episode. A
-Cursor chat cannot exist without its first `orch-worker:` message, and Cursor
-`stale` is not detected. A failed orchestrator turn (including a usage limit that
+Cursor chat cannot exist without its first `orch-worker:` message, a Claude
+session is created only by `orchestrator-start`, and Cursor and Claude `stale` are
+not detected. A failed orchestrator turn (including a usage limit that
 ends it) is already `orchestrator-failed`.
 
 Both notices use `$ORCA_CLI_COMMAND terminal send --terminal

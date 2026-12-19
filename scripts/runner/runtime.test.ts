@@ -840,13 +840,13 @@ test('healthy V2 and Cursor orchestrators cause no health wake', async () => {
   for (let t = hour; t < 3 * hour; t += min5) assert.equal(await c.runner.tick(false, t), true);
   assert.deepEqual(orchestratorWakes(c), []);
 });
-test('V2 ORCH_ORCHESTRATOR_MODEL keeps tick and say on V2; anthropic is a configuration error', async () => {
+test('V2 ORCH_ORCHESTRATOR_MODEL keeps tick and say on V2; a malformed value is a configuration error', async () => {
   const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
   assert.equal(await f.runner.tick(false, epoch), true);
   assert.equal(await cli(['say', 'orchestrator', 'hello'], f.runner), 0);
   assert.ok(f.calls.some(c => c.args.includes('session.prompt') && c.args.join(' ').includes('hello')));
   assert.ok(!f.calls.some(c => ['cursor-agent', 'systemd-run', 'systemctl'].includes(c.file)));
-  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/opus#high';
+  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/';
   await assert.rejects(a.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
   const errors: string[] = [];
   assert.equal(await cli(['say', 'orchestrator', 'x'], a.runner, line => errors.push(line)), 1);
@@ -868,7 +868,7 @@ test('V2 orchestrator-start creates the session with the env model, sends the st
   await assert.rejects(f.runner.orchestratorStart(), /already exists/);
   assert.equal(f.calls.filter(c => c.args[1] === 'session.create').length, 1);
 });
-test('V2 orchestrator-start completes a not-started session without creating it, and rejects anthropic or an unset model', async () => {
+test('V2 orchestrator-start completes a not-started session without creating it, and rejects a malformed or unset model', async () => {
   const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
   f.messages.set('ses_orchestrator', new Set());
   await f.runner.orchestratorStart();
@@ -878,7 +878,7 @@ test('V2 orchestrator-start completes a not-started session without creating it,
   const started = fixture(0); started.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
   await assert.rejects(started.runner.orchestratorStart(), /already exists/);
   assert.ok(!started.calls.some(c => c.args[1] === 'session.prompt' || c.args[1] === 'session.create'));
-  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/opus';
+  const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/#high';
   await assert.rejects(a.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);
   const u = fixture(0);
   await assert.rejects(u.runner.orchestratorStart(), /requires ORCH_ORCHESTRATOR_MODEL/);
@@ -1413,7 +1413,7 @@ test('Cursor orchestrator selection routes history and prompts; V2 remains defau
   v.runner.configureOrchestrator(main);
   await v.runner.prompt('ses_orchestrator', 'v2', 'notice');
   assert.equal(await v.runner.hasMessage('ses_orchestrator', 'v2'), true);
-  for (const value of ['', 'anthropic/opus', 'anthropic/opus#high', 'cursor/', 'cursor/grok#medium', 'noslash']) {
+  for (const value of ['', 'anthropic/', 'anthropic', 'cursor/', 'cursor/grok#medium', 'noslash']) {
     const bad = fixture(0); bad.runner.env.ORCH_ORCHESTRATOR_MODEL = value;
     await assert.rejects(bad.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
     await assert.rejects(bad.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL/);
@@ -1559,6 +1559,164 @@ test('missing Cursor orchestrator transcript fails notices instead of silently u
   await assert.rejects(f.runner.prompt(c.name, 'notice', 'notice'), /No Cursor transcript/);
   assert.equal(c.deliveries().length, 0);
   assert.ok(!f.calls.some(c => c.file === 'opencode2'));
+});
+
+// ---- Claude Code orchestrator ----
+const claudeModel = 'anthropic/claude-sonnet-5-5#high';
+function claudeOrchestrator(f: ReturnType<typeof fixture>, exists = true) {
+  const name = 'ses_orch_orchestrator_claude';
+  f.runner.env.ORCH_ORCHESTRATOR_SESSION = name;
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = claudeModel;
+  f.runner.project = parseOrigin(orchOrigin);
+  const backend = f.runner.claude(name, main);
+  const unit = backend.unit;
+  const transcripts = new Map<string, Transcript>();
+  const user = (text: string) => ({ type: 'user', timestamp: new Date(epoch).toISOString(), message: { content: text } });
+  if (exists) transcripts.set(backend.path, { entries: [user(`orch-msg: msg_orch_orchestrator_start\norch-worker-model: ${claudeModel}\nwait`)], mtime: epoch, birthtime: epoch });
+  const state = { active: false, journal: [] as any[] };
+  const run = f.runner.run;
+  f.runner.readTranscript = async path => transcripts.get(path);
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'claude' && args[0] === '--version') { f.calls.push({ file, args, cwd, input }); return 'test'; }
+    if (['systemctl', 'systemd-run', 'journalctl'].includes(file)) {
+      f.calls.push({ file, args, cwd, input });
+      if (file === 'journalctl') return state.journal.map(e => JSON.stringify(e)).join('\n');
+      if (file === 'systemctl') {
+        if (args.at(-1) !== unit || !state.active) throw Object.assign(new Error('inactive'), { stdout: 'inactive\n', code: 3 });
+        return 'active\n';
+      }
+      assert.equal(args[args.indexOf('--unit') + 1], unit);
+      const transcript = transcripts.get(backend.path) ?? { entries: [], mtime: epoch, birthtime: epoch };
+      transcript.entries.push(user(args.at(-1)!));
+      transcripts.set(backend.path, transcript);
+      state.active = true;
+      return '';
+    }
+    return run(file, args, cwd, input);
+  };
+  const deliveries = () => f.calls.filter(c => c.file === 'systemd-run' && c.args.includes('--unit'));
+  return { name, unit, state, transcripts, deliveries, backend };
+}
+test('orchestratorModel accepts anthropic/<model>[#effort] and still rejects malformed values', () => {
+  const f = fixture(0);
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = claudeModel;
+  assert.deepEqual(f.runner.orchestratorModel(), { providerID: 'anthropic', id: 'claude-sonnet-5-5', variant: 'high' });
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/claude-opus-5-5';
+  assert.deepEqual(f.runner.orchestratorModel(), { providerID: 'anthropic', id: 'claude-opus-5-5' });
+  for (const value of ['anthropic', 'anthropic/', 'anthropic/#high', 'anthropic/a b', 'anthropic/m#']) {
+    f.runner.env.ORCH_ORCHESTRATOR_MODEL = value;
+    assert.throws(() => f.runner.orchestratorModel(), /ORCH_ORCHESTRATOR_MODEL/, value);
+  }
+});
+test('Claude orchestrator: say and a runner notice each resume the session with the configured model; busy defers and say waits', async () => {
+  const f = fixture(0), c = claudeOrchestrator(f);
+  assert.equal(await cli(['say', 'orchestrator', 'hello'], f.runner), 0);
+  assert.equal(c.deliveries().length, 1);
+  const args = c.deliveries()[0].args;
+  assert.equal(args[args.indexOf('claude') + 1], '-p');
+  assert.equal(args[args.indexOf('--resume') + 1], c.backend.uuid);
+  assert.equal(args[args.indexOf('--model') + 1], 'claude-sonnet-5-5');
+  assert.equal(args[args.indexOf('--effort') + 1], 'high');
+  assert.equal(args[args.indexOf('--working-directory') + 1], main);
+  assert.match(args.at(-1)!, /^orch-msg: msg_orch_0_say_\d+_[0-9a-f-]+\nhello$/);
+  // Active run: a runner notice is deferred without a second run.
+  f.issues.set(9, { number: 9, state: 'open', body: issueBody, labels: [{ name: 'orch:ready' }] });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(c.deliveries().length, 1);
+  assert.match(f.output.join('\n'), /#0 deferred: orchestrator busy msg_orch_0_queue_/);
+  // `say` waits for the active run to stop, then sends.
+  const waits: number[] = [];
+  await f.runner.say('orchestrator', 'after the run', epoch, async ms => { waits.push(ms); c.state.active = false; });
+  assert.deepEqual(waits, [2000]);
+  assert.equal(c.deliveries().length, 2);
+  assert.match(c.deliveries()[1].args.at(-1)!, /\nafter the run$/);
+  // Idle: the notice goes out as one run.
+  c.state.active = false;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(c.deliveries().length, 3);
+  assert.match(c.deliveries()[2].args.at(-1)!, /orch-notify #0 queue/);
+  assert.ok(!f.calls.some(x => x.file === 'opencode2' && ['session.prompt', 'session.create'].includes(x.args[1])));
+  // say gives up after ten minutes.
+  c.state.active = true;
+  await assert.rejects(f.runner.say('orchestrator', 'x', epoch, async () => {}), /Timed out waiting 10 minutes/);
+});
+test('Claude orchestrator-start creates the session with the model pin and no orch-ask line, opens the journal pane, and refuses an existing session', async () => {
+  const f = fixture(0), c = claudeOrchestrator(f, false);
+  f.runner.cwd = '/repo/pr-checkout';
+  await f.runner.orchestratorStart();
+  assert.equal(c.deliveries().length, 1);
+  const args = c.deliveries()[0].args;
+  assert.equal(args[args.indexOf('--session-id') + 1], c.backend.uuid);
+  assert.ok(!args.includes('--resume'));
+  assert.equal(args[args.indexOf('--model') + 1], 'claude-sonnet-5-5');
+  assert.equal(args[args.indexOf('--effort') + 1], 'high');
+  assert.equal(args[args.indexOf('--working-directory') + 1], main);
+  const text = args.at(-1)!;
+  assert.ok(text.startsWith(`orch-msg: msg_orch_orchestrator_start\norch-worker-model: ${claudeModel}\nYou are the orch orchestrator;`), text);
+  assert.ok(!text.includes('orch-ask:'));
+  const terminal = f.calls.find(x => x.file === '/orca-cli' && x.args[1] === 'create')!;
+  assert.ok(terminal.args.some(a => a.startsWith('journalctl --user -f ') && a.includes(` -u ${c.unit}`)));
+  assert.equal(terminal.args[terminal.args.indexOf('--title') + 1], 'orch orchestrator');
+  assert.ok(f.calls.some(x => x.file === 'claude' && x.args[0] === '--version'));
+  c.state.active = false;
+  await assert.rejects(f.runner.orchestratorStart(), /already exists/);
+  assert.equal(c.deliveries().length, 1);
+  // The transcript pins the model: later prompts ignore a changed variable.
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/claude-opus-5-5';
+  f.runner.configureOrchestrator(main);
+  await f.runner.prompt(c.name, 'later', 'notice');
+  const later = c.deliveries().at(-1)!.args;
+  assert.equal(later[later.indexOf('--model') + 1], 'claude-sonnet-5-5');
+  assert.equal(later[later.indexOf('--effort') + 1], 'high');
+  assert.ok(!later.at(-1)!.includes('orch-worker-model'));
+});
+test('Claude orchestrator without a transcript: a notice in tick starts no run instead of creating a session', async () => {
+  const f = fixture(0), c = claudeOrchestrator(f, false);
+  f.issues.set(9, { number: 9, state: 'open', body: issueBody, labels: [{ name: 'orch:ready' }] });
+  assert.equal(await f.runner.tick(false, epoch), false); // also fails on the missing orchestrator, so read the notice error below
+  assert.match(f.output.join('\n'), /Missing orch-worker-model/);
+  assert.equal(c.deliveries().length, 0);
+  assert.equal(c.transcripts.size, 0);
+  await assert.rejects(f.runner.say('orchestrator', 'x'), /Missing orch-worker-model/);
+  assert.equal(c.deliveries().length, 0);
+});
+test('Claude orchestrator failure: a journal `Failed with result` line in the 5-minute window wakes the architect once', async () => {
+  const f = fixture(0), c = claudeOrchestrator(f);
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect';
+  c.state.journal.push(
+    { __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), MESSAGE: "orch-claude: Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), MESSAGE: "Failed with result 'signal'." },
+    { __REALTIME_TIMESTAMP: String(epoch * 1000), MESSAGE: "Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 10_000) * 1000), MESSAGE: 'Finished successfully.' });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const sends = architectSends(f);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].args.at(-1), `orch-notify #0 orchestrator-failed ${(epoch - 60_000) * 1000} orch-claude: Failed with result 'exit-code'.`);
+  assert.deepEqual(f.calls.find(x => x.file === 'journalctl')!.args, ['--user', '-u', c.unit, '--since', '@1500', '--until', '@1800', '-o', 'json']);
+  // Only a line outside the window: no wake.
+  const g = fixture(0), d = claudeOrchestrator(g);
+  g.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect';
+  d.state.journal.push({ __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), MESSAGE: "Failed with result 'exit-code'." });
+  assert.equal(await g.runner.tick(false, epoch), true);
+  assert.deepEqual(architectSends(g), []);
+  assert.ok(!f.calls.some(x => x.file === 'opencode2' && x.args[1] === 'session.message.list'));
+});
+test('Claude orchestrator health: missing wakes on the :00 tick; an existing session runs no not-started or stale check', async () => {
+  const f = fixture(0), c = claudeOrchestrator(f, false); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  for (let t = hour; t < 2 * hour; t += min5) assert.equal(await f.runner.tick(false, t + 20_000), false);
+  assert.deepEqual(orchestratorWakes(f), [`orch-notify #0 orchestrator-missing ${c.name}; next: orchestrator-start`]);
+  assert.match(f.output.join('\n'), new RegExp(`#0 error: Orchestrator session ${c.name} does not exist`));
+  assert.equal(orchestratorReads(f).length, 0);
+  // An active unit without a transcript yet is not missing.
+  c.state.active = true;
+  assert.equal(await f.runner.tick(false, 3 * hour), true);
+  assert.deepEqual(orchestratorWakes(f).length, 1);
+  const g = fixture(0), d = claudeOrchestrator(g); g.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  g.messages.set('ses_orchestrator', new Set());
+  g.inboxes.set('ses_orchestrator', [{ id: 'old', time: { created: epoch - hour } }]);
+  for (let t = hour; t < 3 * hour; t += min5) assert.equal(await g.runner.tick(false, t), true);
+  assert.deepEqual(orchestratorWakes(g), []);
+  assert.ok(!g.calls.some(x => x.file === 'opencode2' && ['session.message.list', 'session.inbox.list', 'session.get'].includes(x.args[1]) && x.args.join(' ').includes(d.name)));
 });
 
 test('train: landed is not stale after main moved past the base; cleanup closes, adopts, deletes last', async () => {
