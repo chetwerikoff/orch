@@ -23,6 +23,20 @@ export function envModel(env: Record<string, string | undefined>, name: string):
   return model;
 }
 
+// The text form of a model, as the env files and notices name it.
+export const modelText = (model: WorkerModel) => `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ''}`;
+
+// Unset or empty: no orchestrator fallback, and a usage limit only wakes the architect. A set
+// value must be a V2 model: the runner switches the existing orchestrator session in place,
+// which Claude Code and Cursor cannot join.
+export function orchestratorFallbackModel(env: Record<string, string | undefined>): WorkerModel | undefined {
+  const name = 'ORCH_ORCHESTRATOR_FALLBACK_MODEL';
+  if (!env[name]?.trim()) return;
+  const model = envModel(env, name);
+  if (model.providerID === 'anthropic' || model.providerID === 'cursor') throw new Error(`${name} must be unset or <providerID>/<modelID>[#<variant>] with a V2 provider (not anthropic/ or cursor/); got "${env[name]?.trim()}".`);
+  return model;
+}
+
 export function mergeModels(env: Record<string, string | undefined>): WorkerModel[] {
   const name = 'ORCH_MERGE_MODELS';
   const models = requireEnv(env, name).split(',').map(value => {
@@ -41,4 +55,5 @@ export function tickModels(env: Record<string, string | undefined>) {
   envModel(env, 'ORCH_REVIEW_GPT_MODEL');
   envModel(env, 'ORCH_REVIEW_FALLBACK_MODEL');
   mergeModels(env);
+  orchestratorFallbackModel(env);
 }
