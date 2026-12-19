@@ -102,7 +102,7 @@ See [recipes and rationale](docs/coworker-delegation.md).
 | Editor | Claude Code, Opus medium (T3: high) | Fresh session; decides and applies reviewer findings. |
 | Worker | `ORCH_WORKER_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
 | Merge agent | Fresh agent on `main`, models `ORCH_MERGE_MODELS` in order | Merges, adopts locally, removes the worker worktree. |
-| Orchestrator | `ORCH_ORCHESTRATOR_MODEL`: `cursor/<model>` on Cursor Agent, any other non-Anthropic provider on OpenCode V2 (`opencode2`) | Queue, escalations, runner notices about stuck workers ([prompt](prompts/orchestrator.md)). |
+| Orchestrator | `ORCH_ORCHESTRATOR_MODEL`: `cursor/<model>` on Cursor Agent, `anthropic/<model>[#<effort>]` on Claude Code, any other provider on OpenCode V2 (`opencode2`) | Queue, escalations, runner notices about stuck workers ([prompt](prompts/orchestrator.md)). |
 | Runner | Script | Drives every deterministic post-worker transition. |
 
 OpenCode V2 reads the shared `~/.config/opencode/opencode.json`. The role model
