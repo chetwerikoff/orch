@@ -154,6 +154,17 @@ test('worker inability is an asks/stopped notice, never a runner escalation', ()
   f.escalated = true;
   assert.deepEqual(decide(f), { stage: 'ESCALATED', action: { kind: 'finish' } });
 });
+test('a prompt to a relaunched worker carries the worker attempt in its id; attempt 1 keeps today\'s id', () => {
+  const promptID = (worker?: string) => { const d = decide(facts({ ...reviewed, worker: worker ? { id: worker, active: true, created: 29 * 60_000 } : undefined })); return d.action.kind === 'prompt' ? d.action.id : d.action.kind; };
+  assert.equal(promptID('ses_orch_4'), 'msg_orch_4_smoke_abc');
+  assert.equal(promptID(undefined), 'msg_orch_4_smoke_abc');
+  assert.equal(promptID('ses_orch_4_3'), 'msg_orch_4_smoke_abc_3');
+  // Only the current attempt's own copy of the prompt counts as seen.
+  const f = facts({ ...reviewed, worker: { id: 'ses_orch_4_3', active: true, created: 29 * 60_000 }, seen: ['msg_orch_4_smoke_abc'] });
+  assert.equal(decide(f).action.kind, 'prompt');
+  f.seen.push('msg_orch_4_smoke_abc_3');
+  assert.equal(decide(f).action.kind, 'none');
+});
 test('all notices dedupe; requests precede stopped; no-progress repeats only next period', () => {
   const f = facts({ pr: undefined, worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 } });
   let d = decide(f); assert.equal(d.action.kind, 'notify');

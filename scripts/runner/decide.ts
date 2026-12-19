@@ -1,3 +1,5 @@
+import { workerPattern } from './project.ts';
+
 export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
 // `failure` is set when the session's last idle failed; `limit` marks a provider usage limit.
 export type Failure = { reason: string; limit: boolean };
@@ -25,6 +27,15 @@ export type Decision = { stage: Stage; action: Action };
 const period = 20 * 60_000;
 // `key` is the project key; every message ID carries it because V2 message IDs are global.
 export const messageID = (key: string, n: number, kind: string, suffix: string | number) => `msg_${key}_${n}_${kind}_${suffix}`;
+// The suffix of a per-attempt message ID: attempt 1 keeps the plain suffix and attempt k >= 2
+// appends `_k`, as the session names do. A V2 message ID is a global primary key, so an ID
+// already used in another session is rejected with HTTP 409.
+export const attemptSuffix = (suffix: string, k: number) => k === 1 ? suffix : `${suffix}_${k}`;
+// The ID of a prompt to the current worker for one head (`ci`, `smoke`, `base`, ...). A relaunched
+// worker is a new session that is prompted again for the same head, so the ID carries the worker
+// attempt; attempt 1 keeps today's ID.
+export const workerPromptID = (f: Pick<Facts, 'key' | 'number' | 'worker'>, kind: string, head: string) =>
+  messageID(f.key, f.number, kind, attemptSuffix(head, Number(workerPattern(f.key, f.number).exec(f.worker?.id ?? '')?.[1] ?? 1)));
 export const isSmokeStart = (key: string, n: number, id: string) => id.startsWith(messageID(key, n, 'smoke', '')) && !id.startsWith(messageID(key, n, 'smoke_fix', ''));
 export function notice(key: string, number: number, kind: string, suffix: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
   return { kind: 'notify', id: messageID(key, number, kind, suffix), text: `orch-notify #${number} ${kind} ${suffix}\n${facts.replace(/\s*\n\s*/g, ' ')}` };
@@ -82,7 +93,7 @@ export function decide(f: Facts): Decision {
   const none: Action = { kind: 'none' };
   const out = (stage: Stage, action: Action = none): Decision => ({ stage, action });
   const prompt = (stage: Stage, reason: string, text: string): Decision => {
-    const id = messageID(f.key, f.number, reason, f.pr!.head);
+    const id = workerPromptID(f, reason, f.pr!.head);
     return out(stage, f.seen.includes(id) ? none : { kind: 'prompt', id, text });
   };
   let d: Decision;
