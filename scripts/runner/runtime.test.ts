@@ -1538,9 +1538,9 @@ test('collected Cursor failure wakes architect once from journal timestamp windo
   const f = fixture(0), c = cursorOrchestrator(f);
   f.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect';
   c.state.journal.push(
-    { __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), MESSAGE: "orch-cursor: Failed with result 'exit-code'." },
-    { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), MESSAGE: "Failed with result 'signal'." },
-    { __REALTIME_TIMESTAMP: String(epoch * 1000), MESSAGE: "Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "orch-cursor: Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'signal'." },
+    { __REALTIME_TIMESTAMP: String(epoch * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'exit-code'." },
     { __REALTIME_TIMESTAMP: String((epoch - 10_000) * 1000), MESSAGE: 'Finished successfully.' });
   assert.equal(await f.runner.tick(false, epoch), true);
   assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[1] === 'send').length, 1);
@@ -1684,10 +1684,11 @@ test('Claude orchestrator failure: a journal `Failed with result` line in the 5-
   const f = fixture(0), c = claudeOrchestrator(f);
   f.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect';
   c.state.journal.push(
-    { __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), MESSAGE: "orch-claude: Failed with result 'exit-code'." },
-    { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), MESSAGE: "Failed with result 'signal'." },
-    { __REALTIME_TIMESTAMP: String(epoch * 1000), MESSAGE: "Failed with result 'exit-code'." },
-    { __REALTIME_TIMESTAMP: String((epoch - 10_000) * 1000), MESSAGE: 'Finished successfully.' });
+    { __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "orch-claude: Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'signal'." },
+    { __REALTIME_TIMESTAMP: String(epoch * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String((epoch - 10_000) * 1000), MESSAGE: 'Finished successfully.' },
+    { __REALTIME_TIMESTAMP: String((epoch - 20_000) * 1000), SYSLOG_IDENTIFIER: 'claude', MESSAGE: '{"type":"user","content":"Failed with result \'exit-code\'"}' });
   assert.equal(await f.runner.tick(false, epoch), true);
   const sends = architectSends(f);
   assert.equal(sends.length, 1);
@@ -1696,7 +1697,7 @@ test('Claude orchestrator failure: a journal `Failed with result` line in the 5-
   // Only a line outside the window: no wake.
   const g = fixture(0), d = claudeOrchestrator(g);
   g.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect';
-  d.state.journal.push({ __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), MESSAGE: "Failed with result 'exit-code'." });
+  d.state.journal.push({ __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'exit-code'." });
   assert.equal(await g.runner.tick(false, epoch), true);
   assert.deepEqual(architectSends(g), []);
   assert.ok(!f.calls.some(x => x.file === 'opencode2' && x.args[1] === 'session.message.list'));
@@ -2188,7 +2189,7 @@ test('no orchestrator switch or wake when the fallback is unset, the session is 
   }
   // A Cursor orchestrator keeps the journal path: no V2 switch or wake, the plain notice.
   const c = fixture(0), cursor = cursorOrchestrator(c); c.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect'; c.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-5.4#high';
-  cursor.state.journal.push({ __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), MESSAGE: 'Failed with result ' + "'exit-code'." });
+  cursor.state.journal.push({ __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), SYSLOG_IDENTIFIER: 'systemd', MESSAGE: 'Failed with result ' + "'exit-code'." });
   assert.equal(await c.runner.tick(false, epoch), true);
   assert.deepEqual(v2Calls(c, 'session.switchModel'), []);
   assert.deepEqual(v2Calls(c, 'session.prompt'), []);
