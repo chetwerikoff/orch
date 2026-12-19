@@ -15,8 +15,7 @@ rules do not settle go to the architect (duty 4).
 
 1. **Queue.** Admit ready Issues (label `orch:ready`, set by the architect when
    the tier's spec review is done and no operator question is open; no
-   `orch:active` yet; every `depends on #N` in its body merged) under the slot
-   limit: at most 2 workers at once. Two ready Issues changing the same files: the
+   `orch:active` yet; every `depends on #N` in its body merged); there is no worker limit. Two ready Issues changing the same files: the
    narrower one first. Start each
    with `node scripts/runner/cli.ts start <N>` once the runner exists.
 2. **Runner notices** (`orch-notify #<N> <kind> <key>`, queued into this session):
@@ -33,7 +32,7 @@ rules do not settle go to the architect (duty 4).
      transient GitHub or Orca error clears on the next tick; an operator checkout off
      `main` is switched back only when its tree is clean, never discarding work.
      Escalate to the architect only a runner code defect or an unknown cause.
-   - `queue`: admit ready Issues up to the slot limit (duty 1).
+   - `queue`: admit every ready Issue (duty 1).
    - `review-outage`: inspect the cause and escalate when it will not clear by itself; one notice per key means no second reminder, while the runner keeps retrying reviews.
    - `stopped`: read the worker's last messages. Unfinished work: tell it what to
      do next. Done but no PR out of draft: tell it to finish the handoff. A

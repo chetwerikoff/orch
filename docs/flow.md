@@ -80,7 +80,7 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
   an existing train holding it is deleted as stale). **Cutoff:** the gate applies
   only while no merge session exists for the head; a started session is not
   recalled (the operator stops it), and a stopped one escalates as usual. A HELD
-  Issue keeps `orch:active` and its worker slot until it merges or is escalated.
+  Issue keeps `orch:active` until it merges or is escalated.
 - **Reviewer outage** is retried on the next run and does not consume a round. A GPT
   reviewer usage limit is not an outage: the runner reruns the review in the same
   tick on `ORCH_REVIEW_FALLBACK_MODEL` ([runner.md](runner.md)).
@@ -206,7 +206,7 @@ dry-run output, REST cost): [runner.md](runner.md#merge-trains).
 
 ## Orchestrator
 
-Picks Issues from the queue under the slot limit, starts their workers, and
+Picks every ready Issue from the queue (no worker limit), starts their workers, and
 handles escalations and runner notices about workers (see Worker supervision).
 It does not watch normal transitions.
 
