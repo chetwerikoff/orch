@@ -5,7 +5,7 @@ import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
 import type { Facts, Session, Action, Decision } from './decide.ts';
 import { parseComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
@@ -227,7 +227,7 @@ export class Runner {
     // GitHub has not finished calculating mergeability/required checks yet.
     if (f.ci === 'success' && p.mergeable === null) f.ci = 'pending';
     for (const s of statuses) if (!(s.context in f.statuses)) f.statuses[s.context] = s.state;
-    const ids = ['ci', 'cidone', 'smoke_fix', 'smoke', 'base', ...f.reviews.map(r => `review_${r.round}`)].map(k => messageID(f.key, f.number, k, p.head.sha));
+    const ids = ['ci', 'cidone', 'smoke_fix', 'smoke', 'base', ...f.reviews.map(r => `review_${r.round}`)].map(k => workerPromptID(f, k, p.head.sha));
     await this.remember(f, f.worker?.id, ids);
     for (const id of f.workerIDs ?? []) if (await this.smokeStarted(id, f.number)) { f.smokeStarted = true; break; }
     return { pr: p, comments, checks, statuses };

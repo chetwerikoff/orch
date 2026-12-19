@@ -2096,6 +2096,20 @@ test('each merge attempt for one head is prompted with its own message id, on V2
   const claude = c.calls.find(x => x.file === 'systemd-run')!;
   assert.ok(claude.args.at(-1)!.startsWith(`orch-msg: msg_orch_1_merge_${h}_2\norch-worker-model: anthropic/claude-haiku-5-5\n`), claude.args.at(-1));
 });
+test('a relaunched worker is re-prompted for the same head under its own attempt id', async () => {
+  const f = fixture(); globalMessageIDs(f);
+  f.prs.get(1)!.draft = true; delete f.live.ses_orch_1; f.sessions[1].time.idle = epoch;
+  f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'completed', conclusion: 'failure' }]);
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(f.inboxes.get('ses_orch_1')!.map(m => m.id), [`msg_orch_1_cidone_${sha}`]);
+  // Attempt 2 finished its start prompt and sits idle: the same prompt goes out once more, under its own id.
+  f.sessions.push({ id: 'ses_orch_1_2', location: { directory: `${worker}1` }, time: { created: epoch, idle: epoch } });
+  f.inboxes.set('ses_orch_1_2', [{ id: 'msg_orch_1_start_2', text: 'start' }]);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(f.inboxes.get('ses_orch_1_2')!.map(m => m.id), ['msg_orch_1_start_2', `msg_orch_1_cidone_${sha}_2`]);
+  await f.runner.tick(false, epoch);
+  assert.equal(f.inboxes.get('ses_orch_1_2')!.length, 2);
+});
 test('merge session failed on a limit moves to the next model; non-limit failure and exhaustion escalate', async () => {
   const f = fixture(); const h = readyPR(f, 1), h7 = h.slice(0, 7);
   const create = (id: string) => f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').map(c => JSON.parse(c.args[c.args.indexOf('--data') + 1])).find(b => b.id === id);
