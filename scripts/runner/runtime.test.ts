@@ -1540,7 +1540,7 @@ test('collected Cursor failure wakes architect once from journal timestamp windo
   c.state.journal.push(
     { __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "orch-cursor: Failed with result 'exit-code'." },
     { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'signal'." },
-    { __REALTIME_TIMESTAMP: String(epoch * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'exit-code'." },
+    { __REALTIME_TIMESTAMP: String(epoch * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "orch-cursor: Failed with result 'exit-code'." },
     { __REALTIME_TIMESTAMP: String((epoch - 10_000) * 1000), MESSAGE: 'Finished successfully.' });
   assert.equal(await f.runner.tick(false, epoch), true);
   assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[1] === 'send').length, 1);
@@ -1548,7 +1548,7 @@ test('collected Cursor failure wakes architect once from journal timestamp windo
   const sends = f.calls.filter(c => c.file === '/orca-cli' && c.args[1] === 'send');
   assert.equal(sends.length, 2); // the upper-boundary failure belongs only to the next tick
   assert.ok(sends[0].args.includes(`orch-notify #0 orchestrator-failed ${(epoch - 60_000) * 1000} orch-cursor: Failed with result 'exit-code'.`));
-  assert.ok(sends[1].args.includes(`orch-notify #0 orchestrator-failed ${epoch * 1000} Failed with result 'exit-code'.`));
+  assert.ok(sends[1].args.includes(`orch-notify #0 orchestrator-failed ${epoch * 1000} orch-cursor: Failed with result 'exit-code'.`));
   assert.deepEqual(f.calls.find(c => c.file === 'journalctl')!.args, ['--user', '-u', c.unit, '--since', '@1500', '--until', '@1800', '-o', 'json']);
   assert.ok(!f.calls.some(c => c.file === 'systemctl' || (c.file === 'opencode2' && c.args[1] === 'session.message.list')));
 });
@@ -1688,7 +1688,8 @@ test('Claude orchestrator failure: a journal `Failed with result` line in the 5-
     { __REALTIME_TIMESTAMP: String((epoch - 6 * 60_000) * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'signal'." },
     { __REALTIME_TIMESTAMP: String(epoch * 1000), SYSLOG_IDENTIFIER: "systemd", MESSAGE: "Failed with result 'exit-code'." },
     { __REALTIME_TIMESTAMP: String((epoch - 10_000) * 1000), MESSAGE: 'Finished successfully.' },
-    { __REALTIME_TIMESTAMP: String((epoch - 20_000) * 1000), SYSLOG_IDENTIFIER: 'claude', MESSAGE: '{"type":"user","content":"Failed with result \'exit-code\'"}' });
+    { __REALTIME_TIMESTAMP: String((epoch - 20_000) * 1000), SYSLOG_IDENTIFIER: 'claude', MESSAGE: '{"type":"user","content":"Failed with result \'exit-code\'"}' },
+    { __REALTIME_TIMESTAMP: String((epoch - 30_000) * 1000), SYSLOG_IDENTIFIER: 'systemd', MESSAGE: 'Started [systemd-run] /home/u/.local/bin/claude -p --resume x "the phrase Failed with result \'exit-code\'. appears"' });
   assert.equal(await f.runner.tick(false, epoch), true);
   const sends = architectSends(f);
   assert.equal(sends.length, 1);
@@ -2189,12 +2190,12 @@ test('no orchestrator switch or wake when the fallback is unset, the session is 
   }
   // A Cursor orchestrator keeps the journal path: no V2 switch or wake, the plain notice.
   const c = fixture(0), cursor = cursorOrchestrator(c); c.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect'; c.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-5.4#high';
-  cursor.state.journal.push({ __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), SYSLOG_IDENTIFIER: 'systemd', MESSAGE: 'Failed with result ' + "'exit-code'." });
+  cursor.state.journal.push({ __REALTIME_TIMESTAMP: String((epoch - 60_000) * 1000), SYSLOG_IDENTIFIER: 'systemd', MESSAGE: 'orch-cursor: Failed with result ' + "'exit-code'." });
   assert.equal(await c.runner.tick(false, epoch), true);
   assert.deepEqual(v2Calls(c, 'session.switchModel'), []);
   assert.deepEqual(v2Calls(c, 'session.prompt'), []);
   assert.equal(cursor.deliveries().length, 0);
-  assert.deepEqual(architectSends(c).map(x => x.args.at(-1)), [`orch-notify #0 orchestrator-failed ${(epoch - 60_000) * 1000} Failed with result 'exit-code'.`]);
+  assert.deepEqual(architectSends(c).map(x => x.args.at(-1)), [`orch-notify #0 orchestrator-failed ${(epoch - 60_000) * 1000} orch-cursor: Failed with result 'exit-code'.`]);
 });
 test('a dry run prints the orchestrator fallback switch once and sends nothing', async () => {
   const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-5.4#high';

@@ -20,6 +20,8 @@ import { CursorBackend, listChats } from './cursor.ts';
 import type { ListChats } from './cursor.ts';
 
 export type Run = (file: string, args: string[], cwd?: string, input?: string) => Promise<string>;
+// systemd's own unit-failure record, e.g. `orch-claude.service: Failed with result 'exit-code'.`; its `Started …` record can quote the phrase in a prompt.
+const UNIT_FAILED = /^\S+: Failed with result '[^']+'\.?$/;
 export const runCommand: Run = (file, args, cwd, input) => new Promise((resolve, reject) => {
   const child = execFile(file, args, { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
     if (error) reject(Object.assign(error, { stdout, stderr }));
@@ -417,7 +419,7 @@ export class Runner {
         const entry = JSON.parse(line);
         const time = Number(entry.__REALTIME_TIMESTAMP) / 1000;
         // Only systemd's own unit record counts; the service's stdout (stream-json) shares this journal.
-        if (entry.SYSLOG_IDENTIFIER !== 'systemd' || !entry.MESSAGE?.includes('Failed with result') || !Number.isFinite(time) || time < end - 5 * 60_000 || time >= end) continue;
+        if (entry.SYSLOG_IDENTIFIER !== 'systemd' || !UNIT_FAILED.test(entry.MESSAGE ?? '') || !Number.isFinite(time) || time < end - 5 * 60_000 || time >= end) continue;
         try { await this.wakeArchitect(`orch-notify #0 orchestrator-failed ${entry.__REALTIME_TIMESTAMP} ${entry.MESSAGE.slice(0, 200)}`, dryRun); }
         catch (error) { fail(error); }
       }
