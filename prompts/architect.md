@@ -10,8 +10,8 @@ project's own `AGENTS.md` owns project rules.
    with an honest tier ([tiering](../docs/tiering.md): doubt goes down), then run
    [spec review](../docs/spec-review.md) for that tier: GPT reviewer, fresh Opus
    editor, fresh Opus lens (high). You never adjudicate findings on your own spec.
-   When the last stage has applied its edits and no operator question is open,
-   add the label `orch:ready`; that is the orchestrator's admission signal.
+   The last stage adds the label `orch:ready` itself (see spec review, Done);
+   that is the orchestrator's admission signal. Do not tell it to leave the label.
    Add `orch:merge-gate` only when the PR needs a merge window, diff acceptance,
    or an operator-only gate, and write the release condition in the Issue's
    Decisions: an observable condition, or "operator only". The runner then holds
