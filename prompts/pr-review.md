@@ -78,4 +78,5 @@ Evidence includes exact-head file:line references and the concrete trigger and
 harm. Keep recommendations proportional and outcome-focused. State the reviewed
 PR/head and any actual coverage limitation. If coverage is complete and there are
 no material findings, make `NO_FINDINGS` the last line of the review, after any
-summary.
+summary. When the caller asks for a terminator line such as
+`orch-review-complete`, it comes after `NO_FINDINGS` and is the very last line.
