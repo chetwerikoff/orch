@@ -54,7 +54,7 @@ test('queue notice is pure, sorted, filtered, slot-limited and deduped by ready 
   assert.equal(n.id, 'msg_orch_0_queue_3-5_a1');
   assert.equal(n.text, 'orch-notify #0 queue 3-5_a1\n#3 Task 3; #5 Task 5');
   assert.deepEqual(queueNotice('orch', ready, 1, [n.id]), { kind: 'none' });
-  assert.deepEqual(queueNotice('orch', ready, 2, []), { kind: 'none' });
+  for (const active of [2, 5]) assert.equal(queueNotice('orch', ready, active, []).kind, 'notify');
   assert.deepEqual(queueNotice('orch', [], 0, []), { kind: 'none' });
   assert.deepEqual(queueNotice('orch', ready, 0, [n.id]), { ...n, id: 'msg_orch_0_queue_3-5_a0', text: n.text.replace('a1', 'a0') });
   assert.deepEqual(queueNotice('orch', [issue(3)], 1, [n.id]), { ...n, id: 'msg_orch_0_queue_3_a1', text: 'orch-notify #0 queue 3_a1\n#3 Task 3' });

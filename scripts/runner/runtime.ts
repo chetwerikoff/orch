@@ -295,15 +295,13 @@ export class Runner {
     if (scheduled) {
       try {
         const activeCount = issues.filter(i => i.state === 'open').length;
-        if (activeCount < 2) {
-          const ready = await this.pages(`${this.repos}/issues?state=open&labels=orch%3Aready`);
-          const candidate = queueNotice(key, ready, activeCount, []);
-          const seen = candidate.kind === 'notify' && await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, candidate.id) ? [candidate.id] : [];
-          const action = queueNotice(key, ready, activeCount, seen);
-          if (action.kind === 'notify') {
-            this.print(`#0 ${JSON.stringify(action)}${dryRun ? ' (dry-run)' : ''}`);
-            if (!dryRun) await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, action.id, action.text);
-          }
+        const ready = await this.pages(`${this.repos}/issues?state=open&labels=orch%3Aready`);
+        const candidate = queueNotice(key, ready, activeCount, []);
+        const seen = candidate.kind === 'notify' && await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, candidate.id) ? [candidate.id] : [];
+        const action = queueNotice(key, ready, activeCount, seen);
+        if (action.kind === 'notify') {
+          this.print(`#0 ${JSON.stringify(action)}${dryRun ? ' (dry-run)' : ''}`);
+          if (!dryRun) await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, action.id, action.text);
         }
       } catch (error) { failIssue(0, error); }
     }
