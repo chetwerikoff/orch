@@ -12,9 +12,9 @@ import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, t
 import type { Project } from './project.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
-import { mergeModels, parseModel, requireEnv, tickModels } from './models.ts';
+import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel } from './models.ts';
 import type { WorkerModel } from './models.ts';
-import { V2Backend, ClaudeBackend, readTranscript, lastFailure } from './backends.ts';
+import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
 import { CursorBackend, listChats } from './cursor.ts';
 import type { ListChats } from './cursor.ts';
@@ -387,7 +387,7 @@ export class Runner {
       if (missingWindow(now)) await this.wakeArchitect(orchestratorWakeText({ kind: 'missing', session }), dryRun);
       throw new Error(`Orchestrator session ${session} does not exist; run orchestrator-start.`);
     }
-    await this.wakeOrchestratorFailures(now, dryRun, fail);
+    await this.wakeOrchestratorFailures(now, dryRun, fail, backend instanceof V2Backend ? record : undefined);
     if (!(backend instanceof V2Backend)) return;
     const wake = async (check: () => Promise<Parameters<typeof orchestratorWakeText>[0] | undefined>) => {
       try {
@@ -402,7 +402,8 @@ export class Runner {
       return oldest && inAgeWindow(now - oldest.time.created, 15) ? { kind: 'stale', session, entry: oldest.id } : undefined;
     });
   }
-  async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void) {
+  // `record` is the V2 session read by wakeOrchestrator; its model decides a fallback switch.
+  async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void, record?: { model?: WorkerModel }) {
     const sessionID = this.env.ORCH_ORCHESTRATOR_SESSION;
     if (!sessionID) throw new Error('Missing ORCH_ORCHESTRATOR_SESSION; restore the orchestrator session.');
     const end = Math.floor(now / 60_000) * 60_000;
@@ -419,12 +420,37 @@ export class Runner {
       return;
     }
     const messages = await this.api('session.message.list', { sessionID, type: 'idle', order: 'desc', limit: '100' });
+    // Several limit failures share one window and one switch: once the session is on the
+    // fallback, the later ones get the plain notice.
+    let current = record?.model;
     for (const message of messages.data) {
       if (message.type !== 'idle' || message.outcome !== 'failed' || message.time.created < end - 5 * 60_000 || message.time.created >= end) continue;
       const error = message.error == null ? '' : ` ${String(typeof message.error === 'string' ? message.error : message.error.message ?? JSON.stringify(message.error)).slice(0, 200)}`;
-      try { await this.wakeArchitect(`orch-notify #0 orchestrator-failed ${message.id}${error}`, dryRun); }
+      let switched = '';
+      const failure = idleFailure(message);
+      if (failure?.limit) {
+        try {
+          const fallback = await this.orchestratorFallbackSwitch(backend as V2Backend, current, failure.reason, dryRun);
+          if (fallback) {
+            current = fallback;
+            switched = `; switched to ${modelText(fallback)}`;
+            if (!dryRun) await this.say('orchestrator', `The runner switched this session to ${modelText(fallback)} after your last turn failed on a provider usage limit (${failure.reason}); redo the pending runner notices.`, now);
+          }
+        } catch (error) { fail(error); }
+      }
+      try { await this.wakeArchitect(`orch-notify #0 orchestrator-failed ${message.id}${error}${switched}`, dryRun); }
       catch (error) { fail(error); }
     }
+  }
+  // After a usage limit on the V2 orchestrator: ORCH_ORCHESTRATOR_FALLBACK_MODEL when it is set
+  // and is not already the session's model (a variant alone is the same model), otherwise
+  // undefined and the plain orchestrator-failed notice stands. A dry run only prints the switch.
+  async orchestratorFallbackSwitch(backend: V2Backend, current: WorkerModel | undefined, reason: string, dryRun: boolean): Promise<WorkerModel | undefined> {
+    const fallback = orchestratorFallbackModel(this.env);
+    if (!fallback || (current?.providerID === fallback.providerID && current.id === fallback.id)) return;
+    this.print(`#0 orchestrator usage limit ${reason}; ${dryRun ? 'would switch' : 'switching'} ${backend.name} to ${modelText(fallback)}${dryRun ? ' (dry-run)' : ''}`);
+    if (!dryRun) await backend.switchModel(fallback);
+    return fallback;
   }
   // Classify, land, clean, and build trains on a scheduled tick. Members of a current
   // non-red train or a landed train get no merge/base action this tick.

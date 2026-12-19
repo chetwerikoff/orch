@@ -30,7 +30,8 @@ There is no runner state file.
   the variables, never their values; there are no model defaults in code. An unset
   or empty variable fails the command that needs it with an error naming the
   variable, before any side effect: `tick` (including `--dry-run`) checks the
-  four tick variables at its start; `start` checks `ORCH_WORKER_MODEL` only when
+  tick variables at its start, plus a set `ORCH_ORCHESTRATOR_FALLBACK_MODEL`;
+  `start` checks `ORCH_WORKER_MODEL` only when
   `--model` is absent. Values are `<providerID>/<modelID>[#<variant>]`.
   **Every `anthropic/` model runs through Claude Code on the subscription**
   (`claude -p --model <model> --effort <variant>`), never through OpenCode, which
@@ -44,6 +45,9 @@ There is no runner state file.
     OpenCode-only, so `tick` rejects an `anthropic/` first entry.
   - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
   - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit.
+  - `ORCH_ORCHESTRATOR_FALLBACK_MODEL`: optional; a V2 model (not `anthropic/` or
+    `cursor/`) the runner switches the orchestrator session to after a usage limit
+    ([Architect wakes](#architect-wakes)). Unset: no switch.
   The Claude Code Opus roles (architect, Opus reviewer, lens, editor) use `opus`,
   which no variable owns.
 - `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID or
@@ -60,7 +64,8 @@ There is no runner state file.
     orchestrator lacks;
   - any other `<provider>/<model>[#variant]`: V2 for `tick`, `say` and
     `orchestrator-start`. It sets the model only when `orchestrator-start` creates
-    the session; an existing session keeps its own model;
+    the session; an existing session keeps its own model, except for the usage-limit
+    switch to `ORCH_ORCHESTRATOR_FALLBACK_MODEL` ([Architect wakes](#architect-wakes));
   - `orchestrator-chat` stays Cursor-only.
 - `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle for the
   project, in `~/.config/orch/<project>.env` (loaded by the runner template). The
@@ -389,6 +394,21 @@ For a Cursor orchestrator, the source is instead the user journal for
 architect with their journal timestamp as the failure ID, using the same
 half-open window. This survives `--collect` unloading the failed unit; it does
 not use `systemctl show`'s lost result. Wakes still go to the architect terminal.
+
+A V2 failed idle whose error type is a usage limit (`provider.<...>limit...`,
+the worker classification) also moves the orchestrator. When
+`ORCH_ORCHESTRATOR_FALLBACK_MODEL` is set and names another model than the
+session's current one (provider and model ID; a variant alone is the same
+model), the runner runs `session.switchModel` to the fallback with its variant,
+then `say orchestrator` with one line naming the limit and asking it to redo the
+pending runner notices, and appends `; switched to <fallback>` to that
+`orchestrator-failed` notice. Already on the fallback, or with the variable
+unset, a limit is an ordinary `orchestrator-failed`. The switch happens on the
+one tick whose window holds the failed idle, and several limit failures in one
+window switch and wake once (the later ones keep the plain notice). A failed
+switch or wake is a `#0` error, and the notice names the fallback only once the
+session is on it. The journal line is `#0 orchestrator usage limit <reason>;
+switching <session> to <fallback>`. Nothing switches back automatically.
 
 Orchestrator health wakes (scheduled ticks only, configured backend only) are
 checked on the same scan; `missing` runs before the failure scan. All are stateless time windows over facts the
