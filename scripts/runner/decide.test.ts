@@ -24,6 +24,21 @@ test('handled BLOCKED stays started but leaves remaining smoke failures to decid
   f.escalated = true;
   assert.equal(decide(f).stage, 'ESCALATED');
 });
+test('review findings handled without a new head move on to smoke once the worker is idle', () => {
+  const found = { reviews: [{ ...clean, result: 'FINDINGS' as const, text: 'F1' }], statuses: { 'orch-review/gpt': 'failure' } };
+  const fresh = decide(facts(found));
+  assert.equal(fresh.stage, 'FIXING');
+  assert.equal(fresh.action.kind, 'prompt');
+  if (fresh.action.kind !== 'prompt') return;
+  const seen = [fresh.action.id];
+  const active = facts({ ...found, seen });
+  assert.deepEqual(decide(active), { stage: 'FIXING', action: { kind: 'none' } });
+  active.worker!.active = false;
+  const d = decide(active);
+  assert.equal(d.stage, 'SMOKE');
+  assert.equal(d.action.kind, 'prompt');
+  if (d.action.kind === 'prompt') assert.equal(d.action.id, 'msg_orch_4_smoke_abc');
+});
 test('queue notice is pure, sorted, filtered, slot-limited and deduped by ready set and active count', () => {
   const issue = (number: number, labels = ['orch:ready'], state = 'open') => ({ number, title: `Task ${number}`, state, labels: labels.map(name => ({ name })) });
   const ready = [issue(5), issue(3), issue(8, ['orch:ready', 'orch:active']), issue(9, ['orch:ready', 'orch:escalated']), issue(10, ['orch:ready'], 'closed'), issue(11, []), { ...issue(12), pull_request: {} }];
@@ -142,8 +157,8 @@ test('not-applicable smoke goes straight to READY but preserves CI, review and b
   assert.equal(decide(facts({ smokeNotApplicable: true, reviews: [{ ...clean, result: 'FINDINGS' }], statuses: { 'orch-review/gpt': 'failure' } })).stage, 'FIXING');
 });
 test('worker inability is an asks/stopped notice, never a runner escalation', () => {
-  const f = facts({ reviews: [{ ...clean, result: 'FINDINGS' }], statuses: { 'orch-review/gpt': 'failure' },
-    worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 }, seen: [messageID('orch', 4, 'review_1', 'abc')] });
+  const f = facts({ ci: 'failure',
+    worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 }, seen: [messageID('orch', 4, 'ci', 'abc')] });
   let d = decide(f);
   assert.equal(d.stage, 'FIXING'); assert.equal(d.action.kind, 'notify');
   if (d.action.kind === 'notify') assert.match(d.action.text, /stopped 100/);
@@ -216,7 +231,6 @@ test('a later same-PR PASS clears a historical smoke blocker, including after a 
 });
 test('idle workers receive unsent CI, findings and smoke work before stopped supervision', () => {
   const cases = [facts({ ci: 'failure' }),
-    facts({ reviews: [{ ...clean, result: 'FINDINGS' }], statuses: { 'orch-review/gpt': 'failure' } }),
     facts({ ...reviewed, smokes: [{ head: 'abc', result: 'FAIL', text: 'failed' }] }), facts(reviewed)];
   for (const f of cases) {
     f.worker = { id: 'ses_orch_4', active: false, created: 0, idle: 100 };
