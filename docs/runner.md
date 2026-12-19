@@ -556,18 +556,17 @@ Notice IDs are checked in both the orchestrator's messages and inbox.
 The latest worker suffix wins; old worker sessions are not supervised or restarted.
 
 Before processing refreshed Issues on scheduled ticks, the runner counts open
-Issues from the existing `orch:active` list. Only below the slot limit of 2
-([orchestrator duty 1](../prompts/orchestrator.md#duties)) does it list open
-`orch:ready` Issues. Ready candidates exclude `orch:active` and `orch:escalated`.
-A merged Issue is closed by its PR, freeing its slot on that same tick. An
-escalation frees its slot when `orch:active` is removed; the next scheduled read
-notices the queue. An individual Issue failure cannot block queue notification.
-The ordinary first-page cost adds one REST call below the slot limit, none
-otherwise; there is no queue read on non-scheduled ticks.
+Issues from the existing `orch:active` list, then lists open `orch:ready`
+Issues ([orchestrator duty 1](../prompts/orchestrator.md#duties)). Ready
+candidates exclude `orch:active` and `orch:escalated`.
+The notice key carries the ready numbers and the active count, so a change in
+either re-notifies. An individual Issue failure cannot block queue notification.
+The ordinary first-page cost adds one REST call; there is no queue read on
+non-scheduled ticks.
 
-For three Issues with a PR, the ordinary first-page read cost is 17 per scheduled
+For three Issues with a PR, the ordinary first-page read cost is 18 per scheduled
 tick (one Issue list, then PR discovery/detail, comments, checks, and statuses
-per Issue, plus one escalated-Issue scan), or 102 in 30 minutes. Escalated Issues
+per Issue, plus one escalated-Issue scan), or 108 in 30 minutes. Escalated Issues
 add event and comment reads; any BLOCKED smoke report in
 the PR history adds an Issue-comment read, even after a later FAIL. Pagination and new idle/question reasons
 also add calls. Measure a live dry-run series using the printed counts; `gh api rate_limit`

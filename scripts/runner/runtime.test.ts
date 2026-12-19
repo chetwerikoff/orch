@@ -538,7 +538,7 @@ test('three-Issue 30-minute dry-run schedule adds six escalation scans to its 96
   const f = fixture(3);
   for (let minute = 0; minute < 30; minute++) await f.runner.tick(true, epoch + minute * 60_000);
   const total = f.output.filter(s => s.startsWith('GitHub REST calls:')).reduce((n, s) => n + Number(s.split(': ')[1]), 0);
-  assert.equal(total, 102);
+  assert.equal(total, 108);
 });
 test('missing destination session and unexpected API failures do not become false dedupe misses', async () => {
   const f = fixture();
@@ -570,7 +570,7 @@ test('reviewer outage retries without comments or consumed rounds', async () => 
   assert.equal(f.comments.get(101), undefined); assert.equal(f.statuses.size, 0);
   assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 2);
 });
-test('queue runs before broken Issues, dedupes in inbox/messages, and only reads ready on scheduled free slots', async () => {
+test('queue runs before broken Issues, dedupes in inbox/messages, and reads ready on scheduled ticks only', async () => {
   const f = fixture(); f.issues.get(1).body = 'malformed';
   f.issues.set(7, { number: 7, title: 'Ready task', state: 'open', labels: [{ name: 'orch:ready' }] });
   assert.equal(await f.runner.tick(false, epoch), false);
@@ -587,7 +587,7 @@ test('queue runs before broken Issues, dedupes in inbox/messages, and only reads
   assert.equal(f.calls.filter(c => c.file === 'gh').length, 0);
   for (const count of [2, 3]) {
     const full = fixture(count); await full.runner.tick(true, epoch);
-    assert.ok(!full.calls.some(c => c.file === 'gh' && c.args.some(a => a.includes('labels=orch%3Aready'))));
+    assert.ok(full.calls.some(c => c.file === 'gh' && c.args.some(a => a.includes('labels=orch%3Aready'))));
   }
 });
 test('closed active Issue frees a queue slot on the same scheduled tick', async () => {
