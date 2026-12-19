@@ -416,7 +416,8 @@ export class Runner {
       for (const line of journal.split('\n').filter(Boolean)) {
         const entry = JSON.parse(line);
         const time = Number(entry.__REALTIME_TIMESTAMP) / 1000;
-        if (!entry.MESSAGE?.includes('Failed with result') || !Number.isFinite(time) || time < end - 5 * 60_000 || time >= end) continue;
+        // Only systemd's own unit record counts; the service's stdout (stream-json) shares this journal.
+        if (entry.SYSLOG_IDENTIFIER !== 'systemd' || !entry.MESSAGE?.includes('Failed with result') || !Number.isFinite(time) || time < end - 5 * 60_000 || time >= end) continue;
         try { await this.wakeArchitect(`orch-notify #0 orchestrator-failed ${entry.__REALTIME_TIMESTAMP} ${entry.MESSAGE.slice(0, 200)}`, dryRun); }
         catch (error) { fail(error); }
       }
