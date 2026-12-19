@@ -128,8 +128,8 @@ export function decide(f: Facts): Decision {
       const done = f.reviews.filter(r => r.round === next && r.head === p.head);
       const missing = reviewers.filter(name => !done.some(r => r.reviewer === name));
       d = out('REVIEW', { kind: 'review', round: next, reviewers: missing });
-    } else if (!smokeStarted && current && findings && !(f.seen.includes(workerPromptID(f, `review_${round}`, p.head)) && !f.worker?.active)) {
-      // Prompted and the worker went idle without a new head: findings are handled; fall through to smoke.
+    } else if (!smokeStarted && current && findings && !(f.seen.includes(workerPromptID(f, `review_${round}`, p.head)) && !f.worker?.active && !f.worker?.failure)) {
+      // Prompted and the worker went cleanly idle without a new head: findings are handled; fall through to smoke.
       d = prompt('FIXING', `review_${round}`, `Apply round ${round} orch-review findings on PR #${p.number} (head ${p.head}); push fixes, or decline findings with a one-line PR comment.`);
     } else if (!pass && latestFailure?.result === 'BLOCKED') {
       d = out('ESCALATED', { kind: 'escalate', reason: `Smoke blocked: ${latestFailure.text}`, ...(latestFailure.id === undefined ? {} : { smokeReport: latestFailure.id }) });

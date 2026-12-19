@@ -38,6 +38,12 @@ test('review findings handled without a new head move on to smoke once the worke
   assert.equal(d.stage, 'SMOKE');
   assert.equal(d.action.kind, 'prompt');
   if (d.action.kind === 'prompt') assert.equal(d.action.id, 'msg_orch_4_smoke_abc');
+  // A worker that failed mid-fix is not "handled": it keeps the stopped notice and relaunch path.
+  active.worker = { id: 'ses_orch_4', active: false, created: 0, idle: 100, failure: { reason: 'limit', limit: true } };
+  const failed = decide(active);
+  assert.equal(failed.stage, 'FIXING');
+  assert.equal(failed.action.kind, 'notify');
+  if (failed.action.kind === 'notify') assert.match(failed.action.text, /stopped 100/);
 });
 test('queue notice is pure, sorted, filtered, slot-limited and deduped by ready set and active count', () => {
   const issue = (number: number, labels = ['orch:ready'], state = 'open') => ({ number, title: `Task ${number}`, state, labels: labels.map(name => ({ name })) });
