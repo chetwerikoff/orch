@@ -474,6 +474,19 @@ test('start parses default and explicit models, including optional variants', as
     assert.throws(() => parseStartArgs(args, modelEnv), /Usage:/);
   }
 });
+test('OpenCode pane command passes OPENCODE_DB explicitly only when set', async () => {
+  const f = fixture(0);
+  await f.runner.identity();
+  const command = async () => {
+    const before = f.calls.length;
+    await f.runner.terminal(main, 'ses_orchestrator');
+    const call = f.calls.slice(before).find(c => c.file === '/orca-cli' && c.args[0] === 'terminal' && c.args[1] === 'create')!;
+    return call.args[call.args.indexOf('--command') + 1];
+  };
+  assert.equal(await command(), 'opencode2 --session ses_orchestrator');
+  f.runner.env.OPENCODE_DB = "/home/che/opencode db/orch's.db";
+  assert.equal(await command(), `env OPENCODE_DB='/home/che/opencode db/orch'\\''s.db' opencode2 --session ses_orchestrator`);
+});
 test('V2 start and relaunch re-apply the configured model variant after opening the terminal', async () => {
   const f = fixture();
   f.sessions.splice(1); f.trees.splice(1);
