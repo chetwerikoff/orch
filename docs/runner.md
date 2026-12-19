@@ -18,6 +18,7 @@ There is no runner state file.
   Worker branches are `orch/<N>`.
 - `ORCA_CLI_COMMAND`: the exact executable for the selected Orca installation.
   Never set it to bare `orca` (on Linux that may be the screen reader).
+- `OPENCODE_DB`: the orch-owned V2 DB path, passed to panes explicitly.
 - **Role models** live only in the per-project env file,
   `~/.config/orch/<project>.env` (for orch, `~/.config/orch/orch.env`); the runner
   template loads it with `EnvironmentFile=-%h/.config/orch/%i.env`. The `cli.ts`

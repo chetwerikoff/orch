@@ -729,10 +729,12 @@ export class Runner {
     const identity = response.result.worktree.identity?.key;
     if (!identity) throw new Error('Orca worktree has no current native identity.');
     const backend = this.backend(id);
+    const db = this.env.OPENCODE_DB;
     const command = id === this.env.ORCH_ORCHESTRATOR_SESSION && backend instanceof CursorBackend ? `node ${shellWord(orchCli())} orchestrator-chat`
       : backend instanceof CursorBackend ? `journalctl --user -f -u ${await backend.unit()}`
       : backend instanceof ClaudeBackend ? `journalctl --user -f -n all -o json --all -u ${backend.unit} | jq -nrR --unbuffered -f '${fileURLToPath(new URL('./claude-log.jq', import.meta.url))}'`
-      : `opencode2 --session ${id}`;
+      : db === undefined ? `opencode2 --session ${id}`
+      : `env OPENCODE_DB=${shellWord(db)} opencode2 --session ${id}`;
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'create', '--worktree', `identity:${identity}`, '--command', command, ...(title ? ['--title', title] : []), '--json'], this.cwd));
     if (!result.ok) throw new Error(`Orca terminal creation failed: ${JSON.stringify(result.error)}`);
   }
