@@ -404,10 +404,11 @@ then `say orchestrator` with one line naming the limit and asking it to redo the
 pending runner notices, and appends `; switched to <fallback>` to that
 `orchestrator-failed` notice. Already on the fallback, or with the variable
 unset, a limit is an ordinary `orchestrator-failed`. The switch happens on the
-one tick whose window holds the failed idle; a failed switch or wake is a `#0`
-error, and the notice names the fallback only once the session is on it. The
-journal line is `#0 orchestrator usage limit <reason>; switching <session> to
-<fallback>`. Nothing switches back automatically.
+one tick whose window holds the failed idle, and several limit failures in one
+window switch and wake once (the later ones keep the plain notice). A failed
+switch or wake is a `#0` error, and the notice names the fallback only once the
+session is on it. The journal line is `#0 orchestrator usage limit <reason>;
+switching <session> to <fallback>`. Nothing switches back automatically.
 
 Orchestrator health wakes (scheduled ticks only, configured backend only) are
 checked on the same scan; `missing` runs before the failure scan. All are stateless time windows over facts the

@@ -1989,6 +1989,18 @@ test('an orchestrator usage limit switches the session to ORCH_ORCHESTRATOR_FALL
   await g.runner.tick(false, epoch);
   assert.equal(v2Calls(g, 'session.switchModel').length, 1);
 });
+test('several usage-limit failures in one window switch and wake the orchestrator once', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact'; f.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-5.4#high';
+  f.idleMessages.push({ ...orchestratorLimit(), id: 'orch_limit_2' }, orchestratorLimit());
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(v2Calls(f, 'session.switchModel').length, 1);
+  assert.equal(v2Calls(f, 'session.prompt').length, 1);
+  // The first limit failure in scan order switches; the later one keeps today's plain notice.
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), [
+    'orch-notify #0 orchestrator-failed orch_limit_2 weekly limit reached; switched to zai-coding-plan/glm-5.4#high',
+    'orch-notify #0 orchestrator-failed orch_limit weekly limit reached',
+  ]);
+});
 test('no orchestrator switch or wake when the fallback is unset, the session is on it, or the failure is not a limit', async () => {
   const current = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'default' };
   const cases: [string, string | undefined, any, string][] = [
@@ -2016,12 +2028,14 @@ test('no orchestrator switch or wake when the fallback is unset, the session is 
   assert.equal(cursor.deliveries().length, 0);
   assert.deepEqual(architectSends(c).map(x => x.args.at(-1)), [`orch-notify #0 orchestrator-failed ${(epoch - 60_000) * 1000} Failed with result 'exit-code'.`]);
 });
-test('a dry run prints the orchestrator fallback switch and sends nothing', async () => {
+test('a dry run prints the orchestrator fallback switch once and sends nothing', async () => {
   const f = fixture(0); f.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-5.4#high';
-  f.idleMessages.push(orchestratorLimit());
+  f.idleMessages.push({ ...orchestratorLimit(), id: 'orch_limit_2' }, orchestratorLimit());
   assert.equal(await f.runner.tick(true, epoch), true);
   assert.match(f.output.join('\n'), /#0 orchestrator usage limit provider\.chatgpt-limit; would switch ses_orchestrator to zai-coding-plan\/glm-5\.4#high \(dry-run\)/);
-  assert.match(f.output.join('\n'), /orch-notify #0 orchestrator-failed orch_limit weekly limit reached; switched to zai-coding-plan\/glm-5\.4#high \(dry-run\)/);
+  assert.match(f.output.join('\n'), /orch-notify #0 orchestrator-failed orch_limit_2 weekly limit reached; switched to zai-coding-plan\/glm-5\.4#high \(dry-run\)/);
+  assert.match(f.output.join('\n'), /orch-notify #0 orchestrator-failed orch_limit weekly limit reached \(dry-run\)/);
+  assert.equal(f.output.filter(l => l.includes('would switch')).length, 1);
   assert.deepEqual(v2Calls(f, 'session.switchModel'), []);
   assert.deepEqual(v2Calls(f, 'session.prompt'), []);
   assert.equal(architectSends(f).length, 0);

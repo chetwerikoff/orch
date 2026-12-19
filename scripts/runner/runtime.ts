@@ -420,6 +420,9 @@ export class Runner {
       return;
     }
     const messages = await this.api('session.message.list', { sessionID, type: 'idle', order: 'desc', limit: '100' });
+    // Several limit failures share one window and one switch: once the session is on the
+    // fallback, the later ones get the plain notice.
+    let current = record?.model;
     for (const message of messages.data) {
       if (message.type !== 'idle' || message.outcome !== 'failed' || message.time.created < end - 5 * 60_000 || message.time.created >= end) continue;
       const error = message.error == null ? '' : ` ${String(typeof message.error === 'string' ? message.error : message.error.message ?? JSON.stringify(message.error)).slice(0, 200)}`;
@@ -427,8 +430,9 @@ export class Runner {
       const failure = idleFailure(message);
       if (failure?.limit) {
         try {
-          const fallback = await this.orchestratorFallbackSwitch(backend as V2Backend, record?.model, failure.reason, dryRun);
+          const fallback = await this.orchestratorFallbackSwitch(backend as V2Backend, current, failure.reason, dryRun);
           if (fallback) {
+            current = fallback;
             switched = `; switched to ${modelText(fallback)}`;
             if (!dryRun) await this.say('orchestrator', `The runner switched this session to ${modelText(fallback)} after your last turn failed on a provider usage limit (${failure.reason}); redo the pending runner notices.`, now);
           }
