@@ -169,7 +169,11 @@ export class ClaudeBackend implements WorkerBackend {
   async pendingRequests() {
     if (await this.active()) return [];
     const last = apiEntries((await this.read(this.path))?.entries)?.at(-1);
-    const line = last?.type === 'assistant' ? entryText(last).split('\n').find(l => l.startsWith('orch-ask: ')) : undefined;
+    const line = last?.type === 'assistant' ? entryText(last).split('\n').find(l => {
+      if (!l.startsWith('orch-ask:')) return false;
+      const text = l.slice('orch-ask:'.length).trim().toLowerCase().replace(/^[\s.!,;:]+|[\s.!,;:]+$/g, '');
+      return !['', 'none', 'n/a', 'no', 'nothing', '-'].includes(text);
+    }) : undefined;
     return line ? [{ id: last.uuid, session: this.name, text: line }] : [];
   }
   async prompt(id: string, text: string) {
@@ -180,7 +184,7 @@ export class ClaudeBackend implements WorkerBackend {
     const saved = first && /^orch-worker-model: anthropic\/([^\s#]+)(?:#([^\s]+))?$/m.exec(entryText(first));
     const model = saved ? { providerID: 'anthropic', id: saved[1], variant: saved[2] } : this.model;
     if (!model) throw new Error(`Missing orch-worker-model in ${this.path}; inspect the worker transcript.`);
-    const instructions = t ? '' : `orch-worker-model: anthropic/${model.id}${model.variant ? `#${model.variant}` : ''}\n${this.ask ? 'When you need an answer, end your turn with a line orch-ask: <question>.\n' : ''}`;
+    const instructions = t ? '' : `orch-worker-model: anthropic/${model.id}${model.variant ? `#${model.variant}` : ''}\n${this.ask ? 'When you need an answer, end your turn with a line orch-ask: <question>. Write this line only when you need an answer; otherwise omit it.\n' : ''}`;
     await this.run('systemd-run', ['--user', '--unit', this.unit, '--collect', '--expand-environment=no', '--setenv=PATH', '--working-directory', this.directory,
       'claude', '-p', t ? '--resume' : '--session-id', this.uuid, '--model', model.id, ...(model.variant ? ['--effort', model.variant] : []),
       '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose', `orch-msg: ${id}\n${instructions}${text}`], this.directory);
