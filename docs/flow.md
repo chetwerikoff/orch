@@ -89,7 +89,10 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
   runner never tries to resolve an unusual case itself. A BLOCKED smoke report
   escalates once, recorded by `smoke-report: <PR comment id>` in the Issue's
   authorized `orch-escalation` comment; `runner start <N>` resumes and reruns
-  smoke. The runner wakes the architect for escalations older than one hour
+  smoke. An authorized `orch-architect-decision` or `orch-merge-release` comment newer
+  than the `orch:escalated` label resumes the Issue on the next scheduled tick: the
+  runner restores `orch:active`, drops `orch:escalated`, and answers a pending worker
+  request with the decision ([runner.md](runner.md#architect-wakes)). The runner wakes the architect for escalations older than one hour
   and failed orchestrator turns; [runner.md](runner.md#architect-wakes) owns delivery.
 - **Worker supervision** is the orchestrator's judgment, not the runner's. The
   runner only notices facts and notifies the orchestrator: the worker owes work
