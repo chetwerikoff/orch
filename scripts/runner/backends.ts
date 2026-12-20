@@ -17,8 +17,8 @@ export interface WorkerBackend {
   smokeStarted(number: number): Promise<boolean>;
 }
 type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[]) => Promise<any>;
-// A V2 usage limit is a failed idle whose error type is `provider.<...>limit...`.
-export const v2UsageLimit = (type: unknown) => typeof type === 'string' && type.startsWith('provider.') && type.includes('limit');
+// A V2 usage limit is a failed idle whose error type is `provider.<...>limit...` or `provider.quota`.
+export const v2UsageLimit = (type: unknown) => typeof type === 'string' && type.startsWith('provider.') && (type.includes('limit') || type === 'provider.quota');
 // The failure of one idle message: undefined unless it is a failed idle.
 export function idleFailure(m: any): Failure | undefined {
   if (m?.type !== 'idle' || m.outcome !== 'failed') return;

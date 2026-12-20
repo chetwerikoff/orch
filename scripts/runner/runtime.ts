@@ -902,6 +902,19 @@ export class Runner {
     const issue = await this.gh(`${this.repos}/issues/${number}`);
     tierOf(issue.body);
     if (issue.state !== 'open' || issue.pull_request) throw new Error('start requires an open Issue.');
+    // A READY PR needs the runner's merge, not a worker: re-add the label and stop.
+    const open = (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
+    if (open && !open.draft) {
+      const sha = open.head.sha;
+      const checks = await this.pages(`${this.repos}/commits/${sha}/check-runs`, 'check_runs');
+      const statuses = await this.pages(`${this.repos}/commits/${sha}/statuses`);
+      if (ciFacts(checks, statuses).ci === 'success') {
+        if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');
+        await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
+        this.print(`#${number} READY: the runner starts the merge on the next tick`);
+        return;
+      }
+    }
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     let tree = trees.find(t => t.branch === `orch/${number}`);
     if (!tree) {

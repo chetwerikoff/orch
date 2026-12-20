@@ -438,7 +438,7 @@ test('merge prompt states the READY contract with review and smoke settled', asy
   assert.doesNotMatch(prompt, /Reread live readiness/);
 });
 test('start reuses exact branch, advances worker suffix, and resumes escalation', async () => {
-  const f = fixture(); f.issues.get(1).labels = [{ name: 'orch:escalated' }];
+  const f = fixture(); f.prs.get(1).draft = true; f.issues.get(1).labels = [{ name: 'orch:escalated' }];
   await f.runner.start(1, v2Model); await f.runner.start(1, v2Model);
   assert.ok(f.sessions.some(s => s.id === 'ses_orch_1_2')); assert.ok(f.sessions.some(s => s.id === 'ses_orch_1_3'));
   assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[1] === 'create' && c.args[0] === 'worktree').length, 0);
@@ -447,7 +447,7 @@ test('start reuses exact branch, advances worker suffix, and resumes escalation'
 });
 test('start new branch and start after worktree-only crash both use base worker ID', async () => {
   for (const exists of [true, false]) {
-    const f = fixture(); f.sessions.splice(1); if (!exists) f.trees.splice(1);
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); if (!exists) f.trees.splice(1);
     await f.runner.start(1, v2Model);
     assert.ok(f.sessions.some(s => s.id === 'ses_orch_1'));
     assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create').length, exists ? 0 : 1);
@@ -463,7 +463,7 @@ test('start parses default and explicit models, including optional variants', as
   for (const { args, model } of cases) {
     const parsed = parseStartArgs(args, modelEnv); assert.deepEqual(parsed, { number: 1, model });
     if (model.providerID === 'anthropic') continue; // Claude start is covered in backends.test.ts
-    const f = fixture(); f.sessions.splice(1); f.trees.splice(1);
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
     await f.runner.start(parsed.number, parsed.model);
     await f.runner.start(parsed.number, parsed.model);
     for (const id of ['ses_orch_1', 'ses_orch_1_2']) assert.deepEqual(f.sessions.find(s => s.id === id).model, model);
@@ -488,7 +488,7 @@ test('OpenCode pane command passes OPENCODE_DB explicitly only when set', async 
   assert.equal(await command(), `env OPENCODE_DB='/home/che/opencode db/orch'\\''s.db' opencode2 --session ses_orchestrator`);
 });
 test('V2 start and relaunch re-apply the configured model variant after opening the terminal', async () => {
-  const f = fixture();
+  const f = fixture(); f.prs.get(1).draft = true;
   f.sessions.splice(1); f.trees.splice(1);
   const first = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'max' };
   const relaunch = { providerID: 'zai-coding-plan', id: 'glm-5.4', variant: 'high' };
@@ -505,7 +505,7 @@ test('V2 start and relaunch re-apply the configured model variant after opening 
   assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel').length, 2);
 });
 test('V2 start waits for the TUI variant reset before re-applying the model', async () => {
-  const f = fixture();
+  const f = fixture(); f.prs.get(1).draft = true;
   f.sessions.splice(1); f.trees.splice(1);
   f.delayTerminalReset(2);
   const model = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'max' };
@@ -1018,7 +1018,7 @@ test('smoke history follows V2 message cursors and preserves the user-type filte
   assert.equal(calls.length, 3);
 });
 test('start emits installed-V2 session and queued-prompt request shapes', async () => {
-  const f = fixture(); await f.runner.start(1, v2Model);
+  const f = fixture(); f.prs.get(1).draft = true; await f.runner.start(1, v2Model);
   const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
   assert.deepEqual(JSON.parse(create.args[create.args.indexOf('--data') + 1]), {
     id: 'ses_orch_1_2', location: { directory: `${worker}1` },
@@ -2345,18 +2345,43 @@ test('a non-limit GPT reviewer failure keeps the outage behaviour and runs no fa
   assert.match(f.inboxes.get('ses_orchestrator')![0].text, /review-outage/);
 });
 test('the CLI loads ~/.config/orch/orch.env; a missing file is an error naming it, and existing values win', () => {
-  const loaded: string[] = [];
-  loadOrchEnv('/home/test', path => { loaded.push(path); });
-  assert.deepEqual(loaded, ['/home/test/.config/orch/orch.env']);
-  assert.throws(() => loadOrchEnv('/home/test', () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); }), /\/home\/test\/\.config\/orch\/orch\.env/);
+  assert.throws(() => loadOrchEnv('/home/test', () => { throw new Error('unreachable'); }), /\/home\/test\/\.config\/orch\/orch\.env/);
   const dir = mkdtempSync(join(tmpdir(), 'orch-env-'));
   try {
     mkdirSync(join(dir, '.config/orch'), { recursive: true });
-    writeFileSync(join(dir, '.config/orch/orch.env'), 'ORCH_TEST_A=file\nORCH_TEST_B=file\n');
+    const file = join(dir, '.config/orch/orch.env');
+    const loaded: string[] = [];
+    writeFileSync(file, 'ORCH_TEST_A=file\nORCH_TEST_B=file\n');
+    loadOrchEnv(dir, path => { loaded.push(path); });
+    assert.deepEqual(loaded, [file]);
     process.env.ORCH_TEST_A = '';
     loadOrchEnv(dir);
     assert.equal(process.env.ORCH_TEST_A, ''); assert.equal(process.env.ORCH_TEST_B, 'file');
   } finally { delete process.env.ORCH_TEST_A; delete process.env.ORCH_TEST_B; rmSync(dir, { recursive: true }); }
+});
+test('loadOrchEnv refuses an unquoted # value naming the key, and loads the quoted value whole', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-env-'));
+  try {
+    mkdirSync(join(dir, '.config/orch'), { recursive: true });
+    const file = join(dir, '.config/orch/orch.env');
+    writeFileSync(file, 'ORCH_MERGE_MODELS=a/b#high,c/d\n');
+    assert.throws(() => loadOrchEnv(dir), /ORCH_MERGE_MODELS: unquoted '#'/);
+    writeFileSync(file, '# a comment\nORCH_TEST_C=plain # trailing\n');
+    assert.throws(() => loadOrchEnv(dir), /ORCH_TEST_C/);
+    writeFileSync(file, 'ORCH_MERGE_MODELS="a/b#high,c/d"\n');
+    delete process.env.ORCH_MERGE_MODELS;
+    loadOrchEnv(dir);
+    assert.equal(process.env.ORCH_MERGE_MODELS, 'a/b#high,c/d');
+  } finally { delete process.env.ORCH_MERGE_MODELS; rmSync(dir, { recursive: true }); }
+});
+test('start on an Issue whose PR is READY re-adds orch:active and starts no session', async () => {
+  const f = fixture(); f.issues.get(1).labels = [{ name: 'orch:escalated' }];
+  const before = f.sessions.length;
+  await f.runner.start(1, v2Model);
+  assert.equal(f.sessions.length, before);
+  assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:active' }]);
+  assert.match(f.output.join('\n'), /READY: the runner starts the merge on the next tick/);
+  assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 0);
 });
 
 // A second project: every GitHub path, name and message ID follows the origin.
@@ -2396,7 +2421,7 @@ test('widget origin: merge and train sessions and message IDs carry the key; esc
   assert.ok(ghPaths(t).every(p => p.startsWith('repos/acme/Widget/')));
 });
 test('widget origin: start names the worker and start message by key and reads acme paths', async () => {
-  const f = fixture(1, widgetOrigin);
+  const f = fixture(1, widgetOrigin); f.prs.get(1).draft = true;
   await f.runner.start(1, v2Model);
   const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
   assert.equal(JSON.parse(create.args[create.args.indexOf('--data') + 1]).id, 'ses_widget_1_2');

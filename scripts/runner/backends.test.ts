@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ClaudeBackend, V2Backend, claudeUUID } from './backends.ts';
+import { ClaudeBackend, V2Backend, claudeUUID, v2UsageLimit } from './backends.ts';
 import type { Transcript } from './backends.ts';
 import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
@@ -269,4 +269,11 @@ test('a Claude transcript ending in the rate_limit API error before metadata ent
   // The error is only the marker while it is the last assistant/user entry.
   assert.equal(await facts([user('start'), error, user('retry'), { type: 'cost-state' }]), 'ses_orch_1 idle since 12345');
   assert.equal(await facts([user('start'), { ...error, error: 'authentication_failed' }]), 'ses_orch_1 idle since 12345; failed authentication_failed');
+});
+
+test('v2UsageLimit counts provider.quota and provider.go-limit, not other provider errors', () => {
+  assert.equal(v2UsageLimit('provider.quota'), true);
+  assert.equal(v2UsageLimit('provider.go-limit'), true);
+  assert.equal(v2UsageLimit('provider.timeout'), false);
+  assert.equal(v2UsageLimit(undefined), false);
 });
