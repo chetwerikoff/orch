@@ -371,6 +371,7 @@ export class Runner {
     const labeledAt = Date.parse(event.created_at);
     const marker = `orch-architect-wake ${event.id}`;
     const comments = await this.pages(`${this.repos}/issues/${number}/comments`);
+    if (await this.resumeEscalated(number, labeledAt, comments, dryRun)) return;
     // The orchestrator's own escalation (an authorized orch-escalation comment since the previous
     // unlabel, posted just before or within the hour after the label) wakes at once; otherwise the
     // orchestrator gets an hour to settle it.
@@ -381,6 +382,28 @@ export class Runner {
     const age = (now - labeledAt) / (60 * 60_000);
     await this.wakeArchitect(`orch-notify #${number} ${asked ? 'escalated' : 'escalated-stale'} ${event.id} ${age.toFixed(2)}h`, dryRun);
     if (!dryRun) await this.writeGitHub(`${this.repos}/issues/${number}/comments`, 'POST', { body: marker });
+  }
+  // An authorized architect decision or merge release newer than the latest `orch:escalated` label
+  // resumes the Issue: the label flips and a pending worker ask is answered with the decision.
+  async resumeEscalated(number: number, labeledAt: number, comments: any[], dryRun: boolean): Promise<boolean> {
+    const { owner, key } = await this.identity();
+    const pr = (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
+    const prComments = pr ? await this.pages(`${this.repos}/issues/${pr.number}/comments`) : [];
+    const decision = [...comments, ...prComments].filter(c => authorizedComment(c) && Date.parse(c.created_at) > labeledAt
+      && /^orch-(architect-decision|merge-release)\r?(\n|$)/.test(c.body)).sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)).at(-1);
+    if (!decision) return false;
+    this.print(`#${number} escalation resolved by comment ${decision.id}${dryRun ? ' (dry-run)' : ''}`);
+    if (dryRun) return true;
+    const tree = parseWorktrees(await this.git(['worktree', 'list', '--porcelain'])).find(t => t.branch === `orch/${number}`);
+    const [worker] = tree ? await this.discover(number, tree.path) : [];
+    if (worker && (await this.backend(worker).pendingRequests()).length) {
+      const text = `Architect decision on your question (comment ${decision.id}):\n${decision.body.split(/\r?\n/).slice(1).join('\n')}\nResume.`;
+      await this.prompt(worker, messageID(key, number, 'decision', decision.id), text);
+    }
+    // Add before removing: an interruption between the two leaves the Issue escalated, so the next tick retries.
+    await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
+    await this.removeLabel(number, 'orch:escalated');
+    return true;
   }
   // Health of the configured orchestrator: `missing` is evaluated first and, while it
   // holds, no other orchestrator read runs.
@@ -895,6 +918,18 @@ export class Runner {
     await this.terminal(operator.path, id, 'orch orchestrator');
     if (v2) await v2.switchModelAfterAttach(model);
   }
+  // The stage a scheduled tick would decide for this Issue from live facts.
+  async startStage(number: number, issue: any) {
+    const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
+    const operator = trees.find(t => t.branch === 'main');
+    if (!operator) throw new Error('No operator checkout on main; restore it before starting.');
+    this.configureOrchestrator(operator.path);
+    const active = (await this.api('session.active')).data;
+    const operatorSessions = (await this.sessions(operator.path)).map(s => ({ ...s, active: Boolean(active[s.id]) }));
+    const f = await this.localFacts(number, trees.find(t => t.branch === `orch/${number}`), Date.now(), active, operatorSessions);
+    await this.githubFacts(f, issue, operatorSessions, operator.path);
+    return { stage: decide(f).stage, asks: f.requests.length > 0 };
+  }
   async start(number: number, model: WorkerModel) {
     const { owner, key } = await this.identity();
     await this.run(this.orca(), ['--version'], this.cwd);
@@ -906,18 +941,18 @@ export class Runner {
     const issue = await this.gh(`${this.repos}/issues/${number}`);
     tierOf(issue.body);
     if (issue.state !== 'open' || issue.pull_request) throw new Error('start requires an open Issue.');
-    // A READY PR needs the runner's merge, not a worker: re-add the label and stop.
+    // A READY PR needs the runner's merge, not a worker: re-add the label and stop. READY is the
+    // decision a tick would take from the same facts, with the escalation about to be cleared.
     const open = (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
     if (open && !open.draft) {
-      const sha = open.head.sha;
-      const checks = await this.pages(`${this.repos}/commits/${sha}/check-runs`, 'check_runs');
-      const statuses = await this.pages(`${this.repos}/commits/${sha}/statuses`);
-      if (ciFacts(checks, statuses).ci === 'success') {
+      const { stage, asks } = await this.startStage(number, { ...issue, labels: issue.labels.filter((l: any) => l.name !== 'orch:escalated') });
+      if (stage === 'READY' && !asks) {
         if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');
         await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
         this.print(`#${number} READY: the runner starts the merge on the next tick`);
         return;
       }
+      this.print(`#${number} ${stage}${asks ? ' with a pending worker ask' : ''}: not READY, starting a worker`);
     }
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     let tree = trees.find(t => t.branch === `orch/${number}`);

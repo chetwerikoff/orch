@@ -174,9 +174,12 @@ Each explicit repeat creates
 the next worker session (`ses_<key>_<N>`, then `ses_<key>_<N>_2`, etc.), so it also
 recovers an interrupted start or resumes an escalated worker. It is not an
 automatic restart command: the orchestrator decides whether to call it.
-When the Issue's PR is open, non-draft, with green CI (the runner would decide
-READY), `start` instead re-adds `orch:active`, prints
-`READY: the runner starts the merge on the next tick`, and starts no worker.
+When the Issue's PR is open and non-draft and `decide` on the same facts as a tick
+(with `orch:escalated` treated as cleared) returns READY with no pending worker request,
+`start` instead re-adds `orch:active`, prints
+`READY: the runner starts the merge on the next tick`, and starts no worker. For any other
+stage it prints the stage (`#<N> <STAGE>[ with a pending worker ask]: not READY, starting a worker`)
+and starts a worker as before.
 Without `--model`, the model is `ORCH_WORKER_MODEL`. An explicit `--model` applies to
 both the first start and relaunch; without `#variant`, no variant is sent. For V2,
 after opening the pane, `start` (first start and relaunch) and `orchestrator-start`
@@ -405,6 +408,16 @@ Both share one dedup marker. After Orca accepts the send, the runner posts
 `orch-architect-wake <event id>` on the Issue, so one event wakes once. Only
 `OWNER`, `MEMBER`, or `COLLABORATOR` comments count as an `orch-escalation` or dedup that
 event; relabeling creates a new event. No state file is used. The scan still runs during a V2 outage.
+
+**Resume.** Before either wake, the same scan checks for an authorized (`OWNER`, `MEMBER`,
+`COLLABORATOR`) Issue or PR comment whose first line is `orch-architect-decision` or
+`orch-merge-release`, newer than the latest `labeled orch:escalated` event. The latest such
+comment resumes the Issue with no orchestrator action: if the Issue's latest worker has a
+pending request, the runner queues it `orch-msg` `msg_<key>_<N>_decision_<comment id>` with
+`Architect decision on your question (comment <id>):`, the comment body after its first line,
+and `Resume.`; then it removes `orch:escalated` and adds `orch:active`. Nothing else is
+posted and the decision's content is not parsed. A retry after a partial failure is
+deduplicated by the message ID.
 
 Each scheduled tick also reads one page of the orchestrator's idle messages
 (`session.message.list`, `type=idle`, `order=desc`, `limit=100`). Every failed

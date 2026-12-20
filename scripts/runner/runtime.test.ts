@@ -2402,13 +2402,79 @@ test('loadOrchEnv refuses an unquoted # value naming the key, and loads the quot
   } finally { delete process.env.ORCH_MERGE_MODELS; rmSync(dir, { recursive: true }); }
 });
 test('start on an Issue whose PR is READY re-adds orch:active and starts no session', async () => {
-  const f = fixture(); f.issues.get(1).labels = [{ name: 'orch:escalated' }];
+  const f = fixture(); f.issues.get(1).labels = [{ name: 'orch:escalated' }]; readyPR(f, 1);
   const before = f.sessions.length;
   await f.runner.start(1, v2Model);
   assert.equal(f.sessions.length, before);
   assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:active' }]);
   assert.match(f.output.join('\n'), /READY: the runner starts the merge on the next tick/);
   assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 0);
+});
+
+test('start on a green-CI PR with a pending worker ask reports the decide stage, not READY', async () => {
+  const f = fixture(); f.issues.get(1).labels = [{ name: 'orch:escalated' }]; readyPR(f, 1);
+  f.forms.set('ses_orch_1', [{ id: 'form_1', title: 'which option?', fields: [] }]);
+  await f.runner.start(1, v2Model);
+  const out = f.output.join('\n');
+  assert.match(out, /#1 READY with a pending worker ask: not READY/);
+  assert.doesNotMatch(out, /READY: the runner starts the merge/);
+});
+const at = (minutesAgo: number) => new Date(epoch - minutesAgo * 60_000).toISOString();
+function resolvable(f: ReturnType<typeof fixture>, comment: { body: string; id: number }, minutesAgo: number, on = 1) {
+  f.issues.get(1).labels = [{ name: 'orch:escalated' }];
+  f.events.set(1, [{ id: 10, event: 'labeled', label: { name: 'orch:escalated' }, created_at: at(10) }]);
+  f.comments.set(on, [...(f.comments.get(on) ?? []), { ...trustedComment(comment.body), id: comment.id, created_at: at(minutesAgo) }]);
+}
+test('architect decision on an escalated Issue with a pending worker ask resumes it and answers the worker once (#1192)', async () => {
+  const f = fixture(); readyPR(f, 1);
+  f.forms.set('ses_orch_1', [{ id: 'form_1', title: 'which option?', fields: [] }]);
+  resolvable(f, { body: 'orch-architect-decision\nUse option B.\nKeep tests.', id: 7884179251 }, 5);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:active' }]);
+  assert.equal(f.comments.get(1)!.length, 1);
+  const prompts = f.inboxes.get('ses_orch_1')!.filter(m => m.id === 'msg_orch_1_decision_7884179251');
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].text, 'Architect decision on your question (comment 7884179251):\nUse option B.\nKeep tests.\nResume.');
+  f.messages.set('ses_orch_1', new Set(['msg_orch_1_decision_7884179251']));
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(f.inboxes.get('ses_orch_1')!.filter(m => m.id.includes('_decision_')).length, 1);
+});
+test('a failed label update after a decision keeps the Issue escalated so the next tick retries', async () => {
+  const f = fixture(); readyPR(f, 1);
+  resolvable(f, { body: 'orch-architect-decision\nGo.', id: 31 }, 5);
+  const run = f.runner.run; let fail = true;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (fail && file === 'gh' && args.includes('DELETE') && args.some(a => a.endsWith('/labels/orch%3Aescalated'))) { fail = false; throw new Error('label DELETE failed'); }
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:active' }]);
+});
+test('merge release on an escalated HELD Issue flips the labels and sends the worker nothing (#1191)', async () => {
+  const f = fixture(); const head = readyPR(f, 1); gate(f, 1);
+  resolvable(f, { body: `orch-merge-release\nhead-sha: ${head}`, id: 555 }, 5, 101);
+  f.issues.get(1).labels.push({ name: 'orch:merge-gate' });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(f.issues.get(1).labels.map((l: any) => l.name).sort(), ['orch:active', 'orch:merge-gate']);
+  assert.equal((f.inboxes.get('ses_orch_1') ?? []).filter(m => m.id.includes('_decision_')).length, 0);
+});
+test('a decision older than the latest escalation label changes nothing', async () => {
+  const f = fixture(); readyPR(f, 1);
+  f.forms.set('ses_orch_1', [{ id: 'form_1', title: 'which option?', fields: [] }]);
+  resolvable(f, { body: 'orch-architect-decision\nUse option B.', id: 9 }, 20);
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:escalated' }]);
+  assert.equal((f.inboxes.get('ses_orch_1') ?? []).filter(m => m.id.includes('_decision_')).length, 0);
+});
+test('an unauthorized decision comment changes nothing', async () => {
+  const f = fixture(); readyPR(f, 1);
+  resolvable(f, { body: 'orch-architect-decision\nUse option B.', id: 9 }, 5);
+  f.comments.get(1)![0].author_association = 'NONE';
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:escalated' }]);
 });
 
 // A second project: every GitHub path, name and message ID follows the origin.
