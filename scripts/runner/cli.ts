@@ -4,12 +4,22 @@ import { orchestratorChat } from './chat.ts';
 import { bootstrap } from './bootstrap.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 
 // The project env file owns the role models. Values already in the environment win.
 export function loadOrchEnv(home = homedir(), load: (path: string) => void = process.loadEnvFile) {
   const path = join(home, '.config/orch/orch.env');
-  try { load(path); }
-  catch (cause: any) { throw new Error(`Cannot load ${path}: ${cause.code === 'ENOENT' ? 'file is missing' : cause.message}; create it with the ORCH_* model variables (docs/runner.md).`); }
+  try {
+    // loadEnvFile treats an unquoted `#` as a comment start and silently truncates the value.
+    for (const line of readFileSync(path, 'utf8').split('\n')) {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^"'`\s].*)$/.exec(line);
+      if (m && m[2].includes('#')) throw new Error(`orch.env ${m[1]}: unquoted '#' truncates the value; write ${m[1]}="…"`);
+    }
+    load(path);
+  } catch (cause: any) {
+    if (cause.message.startsWith('orch.env ')) throw cause;
+    throw new Error(`Cannot load ${path}: ${cause.code === 'ENOENT' ? 'file is missing' : cause.message}; create it with the ORCH_* model variables (docs/runner.md).`);
+  }
 }
 
 export async function cli(argv: string[], runner = new Runner(process.cwd(), process.env), error = console.error) {

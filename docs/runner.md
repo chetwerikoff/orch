@@ -32,7 +32,11 @@ There is no runner state file.
   variable, before any side effect: `tick` (including `--dry-run`) checks the
   tick variables at its start, plus a set `ORCH_ORCHESTRATOR_FALLBACK_MODEL`;
   `start` checks `ORCH_WORKER_MODEL` only when
-  `--model` is absent. Values are `<providerID>/<modelID>[#<variant>]`.
+  `--model` is absent. Values are `<providerID>/<modelID>[#<variant>]`; in an env
+  file a value with `#<variant>` must be double-quoted
+  (`ORCH_WORKER_MODEL="provider/model#high"`), because an unquoted `#` starts a
+  comment and truncates the value. `loadOrchEnv` refuses such an `orch.env`, naming
+  the key.
   **Every `anthropic/` model runs through Claude Code on the subscription**
   (`claude -p --model <model> --effort <variant>`), never through OpenCode, which
   has no Anthropic key; every other provider runs through OpenCode V2. This holds
@@ -170,6 +174,9 @@ Each explicit repeat creates
 the next worker session (`ses_<key>_<N>`, then `ses_<key>_<N>_2`, etc.), so it also
 recovers an interrupted start or resumes an escalated worker. It is not an
 automatic restart command: the orchestrator decides whether to call it.
+When the Issue's PR is open, non-draft, with green CI (the runner would decide
+READY), `start` instead re-adds `orch:active`, prints
+`READY: the runner starts the merge on the next tick`, and starts no worker.
 Without `--model`, the model is `ORCH_WORKER_MODEL`. An explicit `--model` applies to
 both the first start and relaunch; without `#variant`, no variant is sent. For V2,
 after opening the pane, `start` (first start and relaunch) and `orchestrator-start`
