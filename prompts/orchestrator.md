@@ -60,7 +60,7 @@ rules do not settle go to the architect (duty 4).
    settle from the Issue and code, a disputed review finding, unclear CI, scope, a smoke
    dispute, overlapping PRs. Never escalate routine the runner or you handle (usage
    limits, relaunches, retries, reviewer outages that clear by themselves). To escalate: remove
-   `orch:active`, add `orch:escalated`, post `orch-escalation` with the stage, what
+   `orch:active`, add `orch:escalated`, then (after the label) post `orch-escalation` with the stage, what
    you tried, and your proposed decision. The architect answers in an
    `orch-architect-decision` comment; on your next wake apply it and resume with
    `runner start <N>`.
