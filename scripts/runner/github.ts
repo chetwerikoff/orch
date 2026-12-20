@@ -7,9 +7,10 @@ export function escalatedSmokeReports(comments: Comment[]): number[] {
     .flatMap(c => [...c.body.matchAll(/^smoke-report: (\d+)\r?$/gm)].map(m => Number(m[1])));
 }
 // A release is valid only for the exact head it names; the caller compares it with the PR head.
+// Only the first two lines carry the release; notes may follow.
 export function mergeReleases(comments: Comment[]): string[] {
   return comments.filter(authorizedComment).flatMap(c => {
-    const m = /^orch-merge-release\r?\nhead-sha: ([a-f0-9]{40})\r?$/.exec(c.body.trimEnd());
+    const m = /^orch-merge-release\r?\nhead-sha: ([a-f0-9]{40})(?:\r?\n|$)/.exec(c.body.trimEnd());
     return m ? [m[1]] : [];
   });
 }

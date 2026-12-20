@@ -75,7 +75,8 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
   head-sha: <full 40-hex sha>
   ```
 
-  It is valid only for the current PR head; a new head needs a new release. A
+  Only the first two lines count; notes or reasons may follow. It is valid only
+  for the current PR head; a new head needs a new release. A
   HELD PR gets no merge agent and joins no train (it is not a train candidate;
   an existing train holding it is deleted as stale). **Cutoff:** the gate applies
   only while no merge session exists for the head; a started session is not

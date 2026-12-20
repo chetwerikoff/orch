@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Runner, parseWorktrees, runCommand } from './runtime.ts';
 import { claudeUUID } from './backends.ts';
 import type { Run } from './runtime.ts';
-import { parseComments, ciState, ciFacts, reviewerResult, tierOf, smokeNotApplicable } from './github.ts';
+import { parseComments, mergeReleases, ciState, ciFacts, reviewerResult, tierOf, smokeNotApplicable } from './github.ts';
 import { decide, trainCandidate } from './decide.ts';
 import { trainBranchName } from './train.ts';
 import { facts } from './decide.test.ts';
@@ -2024,6 +2024,16 @@ test('review r1: a member already contained in main is dropped, not merged as a 
   assert.deepEqual(two.pushes, []);
 });
 const release = (head: string) => `orch-merge-release\nhead-sha: ${head}`;
+test('mergeReleases: first two lines carry the release; trailing notes allowed; bad shapes ignored', () => {
+  const sha = 'a'.repeat(40);
+  const rel = (body: string) => mergeReleases([trustedComment(body)]);
+  assert.deepEqual(rel(`orch-merge-release\nhead-sha: ${sha}\n\nReason: gate met`), [sha]);
+  assert.deepEqual(rel(`orch-merge-release\nhead-sha: ${sha}`), [sha]);
+  assert.deepEqual(rel(`orch-merge-release\r\nhead-sha: ${sha}\r\nnote`), [sha]);
+  assert.deepEqual(rel(`orch-merge-release\nhead-sha: ${'a'.repeat(7)}\nnote`), []);
+  assert.deepEqual(rel(`orch-merge-release\nhead-sha: ${sha}f`), []);
+  assert.deepEqual(rel(`note\norch-merge-release\nhead-sha: ${sha}`), []);
+});
 const gate = (f: ReturnType<typeof fixture>, n: number) => f.issues.get(n)!.labels.push({ name: 'orch:merge-gate' });
 const mergeSessions = (f: ReturnType<typeof fixture>) => f.sessions.filter(s => s.id.includes('_merge_'));
 test('merge gate: without the label READY merges as today', async () => {
