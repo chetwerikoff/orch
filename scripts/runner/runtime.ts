@@ -400,8 +400,9 @@ export class Runner {
       const text = `Architect decision on your question (comment ${decision.id}):\n${decision.body.split(/\r?\n/).slice(1).join('\n')}\nResume.`;
       await this.prompt(worker, messageID(key, number, 'decision', decision.id), text);
     }
-    await this.removeLabel(number, 'orch:escalated');
+    // Add before removing: an interruption between the two leaves the Issue escalated, so the next tick retries.
     await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
+    await this.removeLabel(number, 'orch:escalated');
     return true;
   }
   // Health of the configured orchestrator: `missing` is evaluated first and, while it

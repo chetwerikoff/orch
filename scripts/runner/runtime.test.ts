@@ -2439,6 +2439,19 @@ test('architect decision on an escalated Issue with a pending worker ask resumes
   assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
   assert.equal(f.inboxes.get('ses_orch_1')!.filter(m => m.id.includes('_decision_')).length, 1);
 });
+test('a failed label update after a decision keeps the Issue escalated so the next tick retries', async () => {
+  const f = fixture(); readyPR(f, 1);
+  resolvable(f, { body: 'orch-architect-decision\nGo.', id: 31 }, 5);
+  const run = f.runner.run; let fail = true;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (fail && file === 'gh' && args.includes('DELETE') && args.some(a => a.endsWith('/labels/orch%3Aescalated'))) { fail = false; throw new Error('label DELETE failed'); }
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.deepEqual(f.issues.get(1).labels, [{ name: 'orch:active' }]);
+});
 test('merge release on an escalated HELD Issue flips the labels and sends the worker nothing (#1191)', async () => {
   const f = fixture(); const head = readyPR(f, 1); gate(f, 1);
   resolvable(f, { body: `orch-merge-release\nhead-sha: ${head}`, id: 555 }, 5, 101);
