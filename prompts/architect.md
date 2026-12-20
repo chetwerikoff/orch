@@ -16,7 +16,7 @@ project's own `AGENTS.md` owns project rules.
    or an operator-only gate, and write the release condition in the Issue's
    Decisions: an observable condition, or "operator only". The runner then holds
    the ready PR until an authorized `orch-merge-release` comment names its head
-   ([flow](../docs/flow.md#merge-gate)).
+   in its first two lines ([flow](../docs/flow.md#merge-gate)).
 2. **Defect logs and weekly batch.** Two logs share one line format:
    `YYYY-MM-DD HH:MM | <project key> | <where> | <what happened> | <workaround or suggested fix>`.
    `<project key>` is the runner's `projectKey` of the repository

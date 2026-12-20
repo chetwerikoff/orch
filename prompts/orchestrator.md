@@ -22,8 +22,8 @@ rules do not settle go to the architect (duty 4).
    - `escalated`: handle as an escalation (duty 4).
    - `held`: the Issue's PR carries `orch:merge-gate` and waits for a release at
      that head. Read the release condition in the Issue's Decisions. Only when it
-     is observable and met, post the release comment on the PR yourself (two
-     lines: `orch-merge-release`, then `head-sha: <full 40-hex head>`). Otherwise
+     is observable and met, post the release comment on the PR yourself (first
+     two lines: `orch-merge-release`, then `head-sha: <full 40-hex head>`; notes may follow). Otherwise
      escalate (duty 4); the architect or operator posts the release, and you
      resume with `runner start <N>`. Never release for an unstated or unmet
      condition, or for "operator only".
