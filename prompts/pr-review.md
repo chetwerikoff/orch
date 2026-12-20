@@ -47,6 +47,9 @@ fix cost/change risk, unnecessary complexity, and repeated review effort.
 - For every finding identify the concrete trigger/input/state/path, observable
   harm and blast radius, and cheapest sufficient reaction. A concern with no
   concrete trigger is not a finding.
+- When the diff adds or changes a flag or argument that a post-merge or
+  operator-gate command in the Issue body needs, and that command was not updated
+  to the exact line to run, report a `spec` finding.
 - Security defects and scope violations are always surfaced. Cost may shape the
   remedy but cannot suppress the defect.
 - P0/P1 require a concrete case for fixing before merge. P2 is normally

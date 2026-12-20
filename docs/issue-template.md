@@ -44,6 +44,10 @@ Out: <what must not change, if not obvious>
   A dry run writes nothing, so the live timer keeps running. Behaviour a dry run
   cannot reach is covered by fake-backed tests, not by throwaway Issues, stopped
   timers, or landings on `main`.
+- **Post-merge and operator-gate steps** (backfills, migrations, release
+  conditions) are exact copy-pasteable command lines with every flag. A PR that
+  adds or changes a flag such a step needs updates that command in the Issue
+  body in the same PR; PR review checks it.
 - A check that no stale term remains is an acceptance criterion with the exact
   `rg` command and the expected empty result, not a smoke line.
 - Tier rules: [tiering](tiering.md).
