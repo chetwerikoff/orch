@@ -702,9 +702,10 @@ test('orch-escalation newer than the label wakes on the next tick, once, with th
   assert.equal(await f.runner.tick(false, epoch + 65 * 60_000), true);
   assert.equal(architectSends(f).length, 1);
 });
-test('orch-escalation older than the label, or from an unauthorized author, does not wake early', async () => {
+test('orch-escalation before the previous unlabel, or from an unauthorized author, does not wake early', async () => {
   const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
   staleIssue(f, 1, 10); escalationComment(f, 1, 20);
+  f.events.get(1)!.unshift({ id: 5, event: 'unlabeled', label: { name: 'orch:escalated' }, created_at: new Date(epoch - 15 * 60_000).toISOString() });
   staleIssue(f, 2, 10); escalationComment(f, 2, 5); f.comments.get(2)![0].author_association = 'NONE';
   assert.equal(await f.runner.tick(false, epoch), true);
   assert.equal(architectSends(f).length, 0);
@@ -712,6 +713,32 @@ test('orch-escalation older than the label, or from an unauthorized author, does
   // The hour rule still applies afterwards.
   assert.equal(await f.runner.tick(false, epoch + 55 * 60_000), true);
   assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #1 escalated-stale 10 1.08h', 'orch-notify #2 escalated-stale 20 1.08h']);
+});
+test('orch-escalation posted just before the label wakes immediately for the latest label event (#1191)', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  const at = (minutesAgo: number, seconds = 0) => new Date(epoch - minutesAgo * 60_000 + seconds * 1000).toISOString();
+  f.issues.set(1, { number: 1, state: 'open', labels: [{ name: 'orch:escalated' }] });
+  const label = { name: 'orch:escalated' };
+  f.events.set(1, [
+    { id: 10, event: 'labeled', label, created_at: at(150, 3) },
+    { id: 11, event: 'unlabeled', label, created_at: at(120) },
+    { id: 12, event: 'labeled', label, created_at: at(5, 2) },
+  ]);
+  escalationComment(f, 1, 150); f.comments.get(1)![0].created_at = at(150);
+  f.comments.get(1)!.push({ ...trustedComment('orch-architect-wake 10'), created_at: at(149) });
+  escalationComment(f, 1, 5); f.comments.get(1)!.at(-1)!.created_at = at(5);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #1 escalated 12 0.08h']);
+  assert.equal(f.comments.get(1)!.at(-1)!.body, 'orch-architect-wake 12');
+});
+test('no orch-escalation since the previous unlabel waits an hour, then wakes as escalated-stale', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  staleIssue(f, 1, 10); escalationComment(f, 1, 90);
+  f.events.get(1)!.unshift({ id: 5, event: 'unlabeled', label: { name: 'orch:escalated' }, created_at: new Date(epoch - 60 * 60_000).toISOString() });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(architectSends(f).length, 0);
+  assert.equal(await f.runner.tick(false, epoch + 55 * 60_000), true);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #1 escalated-stale 10 1.08h']);
 });
 test('dry-run prints the early escalated wake without sends or comments', async () => {
   const f = fixture(0); staleIssue(f, 1, 10); escalationComment(f, 1, 5);

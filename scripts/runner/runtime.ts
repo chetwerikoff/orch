@@ -366,12 +366,16 @@ export class Runner {
     const events = await this.pages(`${this.repos}/issues/${number}/events`);
     const event = events.filter(e => e.event === 'labeled' && e.label?.name === 'orch:escalated').at(-1);
     if (!event) return;
+    const since = events.slice(0, events.indexOf(event)).filter(e => e.event === 'unlabeled' && e.label?.name === 'orch:escalated').at(-1);
+    const sinceAt = since ? Date.parse(since.created_at) : -Infinity;
     const labeledAt = Date.parse(event.created_at);
     const marker = `orch-architect-wake ${event.id}`;
     const comments = await this.pages(`${this.repos}/issues/${number}/comments`);
-    // The orchestrator's own escalation (a later authorized orch-escalation comment) wakes at once;
-    // otherwise the orchestrator gets an hour to settle it.
-    const asked = comments.some(c => authorizedComment(c) && /^orch-escalation\r?\n/.test(c.body) && Date.parse(c.created_at) > labeledAt);
+    // The orchestrator's own escalation (an authorized orch-escalation comment since the previous
+    // unlabel, posted just before or within the hour after the label) wakes at once; otherwise the
+    // orchestrator gets an hour to settle it.
+    const asked = comments.some(c => authorizedComment(c) && /^orch-escalation\r?\n/.test(c.body)
+      && Date.parse(c.created_at) > sinceAt && Date.parse(c.created_at) <= labeledAt + 60 * 60_000);
     if (!asked && now - labeledAt <= 60 * 60_000) return;
     if (comments.some(c => authorizedComment(c) && c.body.trim() === marker)) return;
     const age = (now - labeledAt) / (60 * 60_000);
