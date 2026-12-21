@@ -31,6 +31,7 @@ There is no runner state file.
   or empty variable fails the command that needs it with an error naming the
   variable, before any side effect: `tick` (including `--dry-run`) checks the
   tick variables at its start, plus a set `ORCH_ORCHESTRATOR_FALLBACK_MODEL`;
+  `ORCH_REVIEW_THIRD_MODEL` is read only when a T3 spec review runs;
   `start` checks `ORCH_WORKER_MODEL` only when
   `--model` is absent. Values are `<providerID>/<modelID>[#<variant>]`; in an env
   file a value with `#<variant>` must be double-quoted
@@ -49,6 +50,9 @@ There is no runner state file.
     OpenCode-only, so `tick` rejects an `anthropic/` first entry.
   - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
   - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit.
+  - `ORCH_REVIEW_THIRD_MODEL`: the third T3 spec reviewer; read only when a T3
+    spec review runs (the retired private T3 script used
+    `opencode-go/deepseek-v4.1-flash#high`).
   - `ORCH_ORCHESTRATOR_FALLBACK_MODEL`: optional; a V2 model (not `anthropic/` or
     `cursor/`) the runner switches the orchestrator session to after a usage limit
     ([Architect wakes](#architect-wakes)). Unset: no switch.
