@@ -345,6 +345,20 @@ test('Issue smoke plan drives READY without smoke prompting; executable plans st
     }
   }
 });
+test('closed Issue still labelled orch:active only loses the label, even when its worktree is gone', async () => {
+  const f = fixture();
+  f.issues.get(1).state = 'closed';
+  const inner = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (cwd === `${worker}1`) throw new Error(`Command failed: git ${args.join(' ')} (missing worktree)`);
+    return inner(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.ok(!f.output.join('\n').includes('error'));
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+  assert.equal(f.calls.filter(c => c.file === 'gh' && c.args.includes('DELETE')).length, 1);
+  assert.equal(f.calls.filter(c => c.cwd === `${worker}1`).length, 0);
+});
 test('dry-run tick makes reads only and reports one stage per active Issue', async () => {
   const f = fixture(); await f.runner.tick(true, epoch);
   assert.match(f.output.join('\n'), /#1 REVIEW/);
