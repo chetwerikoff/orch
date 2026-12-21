@@ -16,7 +16,8 @@ rules do not settle go to the architect (duty 4).
 1. **Queue.** Admit ready Issues (label `orch:ready`, set by the last spec-review stage
    when no operator question is open, possibly before its dependencies merge; no
    `orch:active` yet; every `depends on #N` in its body merged); there is no worker limit. Two ready Issues changing the same files: the
-   narrower one first. Start each
+   narrower one first. Active means open with `orch:active`; a leftover worktree or
+   branch of a closed Issue is not active work and never holds the queue. Start each
    with `node scripts/runner/cli.ts start <N>` once the runner exists.
 2. **Runner notices** (`orch-notify #<N> <kind> <key>`, queued into this session):
    - `escalated`: handle as an escalation (duty 4).
