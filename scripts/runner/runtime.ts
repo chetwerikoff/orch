@@ -280,13 +280,23 @@ export class Runner {
     }
     const active = scheduled || localTrees.length ? (await this.api('session.active')).data : {};
     const operatorSessions = scheduled || localTrees.length ? (await this.sessions(operator.path)).map(s => ({ ...s, active: Boolean(active[s.id]) })) : [];
+    const issues = scheduled ? (await this.pages(`${this.repos}/issues?state=all&labels=orch%3Aactive`)).filter(i => !i.pull_request) : [];
+    // A closed Issue still labelled orch:active only needs the label gone: no local or PR facts are read for it.
+    const closed = new Set<number>();
+    for (const issue of issues.filter(i => i.state === 'closed')) {
+      closed.add(issue.number);
+      issues.splice(issues.indexOf(issue), 1);
+      this.print(`#${issue.number} closed: remove orch:active${dryRun ? ' (dry-run)' : ''}`);
+      try { if (!dryRun) await this.removeLabel(issue.number, 'orch:active'); }
+      catch (error) { failIssue(issue.number, error); }
+    }
     const locals = new Map<number, Facts>();
     for (const tree of localTrees) {
       const number = Number(tree.branch!.split('/')[1]);
+      if (closed.has(number)) continue;
       try { locals.set(number, await this.localFacts(number, tree, now, active, operatorSessions)); }
       catch (error) { failIssue(number, error); }
     }
-    const issues = scheduled ? (await this.pages(`${this.repos}/issues?state=all&labels=orch%3Aactive`)).filter(i => !i.pull_request) : [];
     const urgent = !scheduled ? [...locals.values()].filter(f => shouldReadGitHub(f)) : [];
     // Train branch names are the only train state; read them before any Issue refresh.
     const refs = scheduled || urgent.length
