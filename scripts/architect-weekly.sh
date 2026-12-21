@@ -46,7 +46,7 @@ if [ "$orca_cmd" = "orca" ] || [[ "$orca_cmd" == */usr/bin/orca ]]; then
   exit 1
 fi
 
-resolver="$(dirname "${BASH_SOURCE[0]}")/runner/architect-terminal.ts"
+resolver="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runner/architect-terminal.ts"
 resolve_status=0
 terminal="$(cd "${HOME}/Projects/${instance}" && ORCH_ARCHITECT_TERMINAL="$terminal" ORCA_CLI_COMMAND="$orca_cmd" node "$resolver" 2>&1)" || resolve_status=$?
 if [ "$resolve_status" -ne 0 ]; then

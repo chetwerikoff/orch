@@ -1,5 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolveArchitectTerminal } from './architect-terminal.ts';
 import type { Run } from './runtime.ts';
 
@@ -34,4 +39,19 @@ test('title: with no match errors naming the title', async () => {
 test('title: with two matches errors naming the title', async () => {
   const run = listing(terminal('term_a', project, title), terminal('term_b', project, title));
   await assert.rejects(resolve(`title:${title}`, run), new RegExp(`title:${title}.*2 terminals`));
+});
+
+test('architect-weekly.sh finds the resolver when invoked by a relative path for another project', () => {
+  const home = mkdtempSync(join(tmpdir(), 'weekly-'));
+  try {
+    mkdirSync(join(home, 'Projects/X'), { recursive: true });
+    mkdirSync(join(home, '.config/orch'), { recursive: true });
+    const orca = join(home, 'orca');
+    writeFileSync(orca, '#!/usr/bin/env bash\necho "SEND $*"\n', { mode: 0o755 });
+    writeFileSync(join(home, '.config/orch/X.env'), `ORCH_ARCHITECT_TERMINAL=term_plain\nORCA_CLI_COMMAND=${orca}\n`);
+    const checkout = fileURLToPath(new URL('../..', import.meta.url));
+    const result = spawnSync('bash', ['scripts/architect-weekly.sh', 'X'], { cwd: checkout, env: { ...process.env, HOME: home }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /SEND terminal send --terminal term_plain /);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

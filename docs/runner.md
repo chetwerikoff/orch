@@ -85,10 +85,16 @@ There is no runner state file.
   is the one resolver: it lists `"$ORCA_CLI_COMMAND" terminal list --json`, picks
   the single terminal whose `worktreePath` is the project checkout (the runner's
   working directory) and whose `title` equals the pane title, and errors naming the
-  title when zero or several match. `wakeArchitect`, `scripts/architect-weekly.sh`
-  and the runner-failed hook resolve the value through it; run
-  `node scripts/runner/architect-terminal.ts` from the project checkout with the
-  two variables set to print the handle.
+  title when zero or several match. `wakeArchitect` and `scripts/architect-weekly.sh`
+  resolve the value through it; run `node scripts/runner/architect-terminal.ts`
+  from the project checkout with the two variables set to print the handle. The
+  machine-local runner-failed hook (`~/.local/state/orch/bin/runner-failed.sh`,
+  untracked) is operator-owned and uses the resolver only once edited: in its
+  `architect()` function send to
+  `"$(cd "$HOME/Projects/$I" && node <orch checkout>/scripts/runner/architect-terminal.ts)"`
+  instead of `"$ORCH_ARCHITECT_TERMINAL"`. Until then a `title:` value does not
+  reach the architect from that hook; verify with a failing tick or by running the
+  command above under the hook's environment.
 - GitHub labels `orch:ready`, `orch:active`, `orch:escalated`, and `orch:merge-gate` must exist. Create
   each once with `gh label create <label>` if needed.
   The GitHub credential needs Issues/PR/comment/status writes, and `workflow`
