@@ -925,6 +925,15 @@ test('V2 orchestrator-start completes a not-started session without creating it,
   await assert.rejects(u.runner.orchestratorStart(), /requires ORCH_ORCHESTRATOR_MODEL/);
   assert.equal(a.calls.length + u.calls.length, 0);
 });
+test('wakeArchitect resolves a title: terminal against the live terminal list before sending', async () => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'title:Architect pane';
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => file === '/orca-cli' && args[0] === 'terminal' && args[1] === 'list'
+    ? JSON.stringify({ ok: true, result: { terminals: [{ handle: 'term_fresh', worktreePath: main, title: 'Architect pane' }] } })
+    : run(file, args, cwd, input);
+  await f.runner.wakeArchitect('hello', false);
+  assert.deepEqual(architectSends(f)[0].args, ['terminal', 'send', '--terminal', 'term_fresh', '--enter', '--json', '--text', 'hello']);
+});
 test('stale escalation wakes before a V2 outage, and a fresh relabel restarts the clock', async () => {
   const f = fixture(0); staleIssue(f, 1, 61); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
   const run = f.runner.run;

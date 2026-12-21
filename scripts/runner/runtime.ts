@@ -16,6 +16,7 @@ import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestrato
 import type { WorkerModel } from './models.ts';
 import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
+import { resolveArchitectTerminal } from './architect-terminal.ts';
 import { CursorBackend, listChats } from './cursor.ts';
 import type { ListChats } from './cursor.ts';
 
@@ -367,8 +368,9 @@ export class Runner {
   async wakeArchitect(text: string, dryRun: boolean) {
     this.print(`${text}${dryRun ? ' (dry-run)' : ''}`);
     if (dryRun) return;
-    const terminal = this.env.ORCH_ARCHITECT_TERMINAL;
-    if (!terminal) throw new Error('Missing ORCH_ARCHITECT_TERMINAL; architect must refresh ~/.config/orch/architect.env.');
+    const configured = this.env.ORCH_ARCHITECT_TERMINAL;
+    if (!configured) throw new Error('Missing ORCH_ARCHITECT_TERMINAL; architect must refresh ~/.config/orch/architect.env.');
+    const terminal = await resolveArchitectTerminal(configured, this.cwd, this.orca(), this.run);
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'send', '--terminal', terminal, '--enter', '--json', '--text', text], this.cwd));
     if (result.ok !== true) throw new Error('Architect terminal send was not accepted; architect must refresh ORCH_ARCHITECT_TERMINAL.');
   }

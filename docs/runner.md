@@ -78,9 +78,17 @@ There is no runner state file.
     the session; an existing session keeps its own model, except for the usage-limit
     switch to `ORCH_ORCHESTRATOR_FALLBACK_MODEL` ([Architect wakes](#architect-wakes));
   - `orchestrator-chat` stays Cursor-only.
-- `ORCH_ARCHITECT_TERMINAL`: the architect's current Orca terminal handle for the
-  project, in `~/.config/orch/<project>.env` (loaded by the runner template). The
-  architect refreshes that file after a reboot; it is operator configuration.
+- `ORCH_ARCHITECT_TERMINAL`: the architect's Orca terminal for the project, in
+  `~/.config/orch/<project>.env` (loaded by the runner template): a `term_*`
+  handle, used as is, or `title:<exact pane title>`. Orca gives every pane a new
+  handle after a reboot, so the `title:` form survives it. `scripts/runner/architect-terminal.ts`
+  is the one resolver: it lists `"$ORCA_CLI_COMMAND" terminal list --json`, picks
+  the single terminal whose `worktreePath` is the project checkout (the runner's
+  working directory) and whose `title` equals the pane title, and errors naming the
+  title when zero or several match. `wakeArchitect`, `scripts/architect-weekly.sh`
+  and the runner-failed hook resolve the value through it; run
+  `node scripts/runner/architect-terminal.ts` from the project checkout with the
+  two variables set to print the handle.
 - GitHub labels `orch:ready`, `orch:active`, `orch:escalated`, and `orch:merge-gate` must exist. Create
   each once with `gh label create <label>` if needed.
   The GitHub credential needs Issues/PR/comment/status writes, and `workflow`
@@ -475,7 +483,7 @@ not detected. A failed orchestrator turn (including a usage limit that
 ends it) is already `orchestrator-failed`.
 
 Both notices use `$ORCA_CLI_COMMAND terminal send --terminal
-"$ORCH_ARCHITECT_TERMINAL" --enter --json --text "<text>"`. JSON `"ok": true`
+<resolved ORCH_ARCHITECT_TERMINAL> --enter --json --text "<text>"`. JSON `"ok": true`
 means Orca accepted the input, **not** that the architect started a turn: the wake
 is best-effort. An unset terminal or failed send uses the per-Issue failure path
 (`#0` for orchestrator failures); other work continues and the tick exits 1.
@@ -644,8 +652,10 @@ WantedBy=timers.target
 `scripts/architect-weekly.sh <instance>` creates `~/.local/state/orch/` if
 missing, sources `~/.config/orch/<instance>.env` only if it exists (no fallback
 to another instance's env file), and checks `ORCH_ARCHITECT_TERMINAL` and
-`ORCA_CLI_COMMAND`. When either is unset, or the `"$ORCA_CLI_COMMAND" terminal
-send --terminal "$ORCH_ARCHITECT_TERMINAL" --enter --json` send fails, it appends
+`ORCA_CLI_COMMAND`. It resolves a `title:` terminal in `~/Projects/<instance>`
+([Requirements](#requirements)). When either is unset, the terminal does not
+resolve, or the `"$ORCA_CLI_COMMAND" terminal
+send --terminal <resolved handle> --enter --json` send fails, it appends
 one pipeline-log line (`<where>` = `architect-weekly`, project key = instance
 lowercased with non-alphanumerics as `_`) and exits non-zero without retrying.
 Otherwise it wakes the architect once with a batch prompt naming
