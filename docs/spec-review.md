@@ -73,10 +73,53 @@ code context, and handing it to another agent wastes it. When fixing an
 infeasible condition needs a choice the code does not settle, the lens asks the
 operator instead of guessing.
 
+## Driver
+
+The runner drives these stages from live GitHub facts; there is no separate spec
+chain script.
+
+- **Candidates.** On each scheduled tick the runner lists open Issues and takes
+  those with a valid `complexity-tier` fence and none of `orch:ready`,
+  `orch:active`, `orch:escalated` (PRs are dropped). A T1 candidate gets
+  `orch:ready`. Every other candidate is at its tier's first missing stage of
+  the current round: round 1 runs the tier's stages in order, and round k ≥ 2 is
+  lens-only. `tick --dry-run` prints each candidate's stage and proposed action
+  without running it.
+- **State.** The runner records each stage as an authorized Issue comment whose
+  first line is its marker:
+  - `orch-spec-review` with `reviewer: gpt|opus|third`, `round: <k>`, `model:
+    <used>`, and the reviewer's findings; a GPT usage limit posts `result:
+    skipped (gpt limit)` instead. T2 runs GPT; T3 runs GPT, Opus, and the
+    `ORCH_REVIEW_THIRD_MODEL` reviewer in parallel. A round whose GPT marker is
+    skipped goes straight to the lens.
+  - `orch-spec-editor` with `round: <k>` and the editor's final message, which
+    ends with `Operator questions: none` or its list.
+  - `orch-spec-lens` with `round: <k>`, `result: ready|questions`, and the lens's
+    final message, which ends with `LENS-RESULT ready|questions`.
+  Editor and lens run as fresh detached Claude Code Opus units in the operator
+  checkout on `main` (editor medium, high for T3; lens high). They edit the Issue
+  body themselves but post no comments or labels; the runner posts their final
+  message and owns labels. A stopped unit with no parseable result is prompted
+  once more in the same session, then escalated with `stage: SPEC` and `reason:
+  <stage> produced no result`.
+- **Outcomes.** A lens `ready` adds `orch:ready`. A lens `questions` adds
+  `orch:escalated` and posts `orch-escalation` with `stage: SPEC`, `round: <k>`,
+  and the lens's questions, which wakes the architect. An interruption before
+  the label is rederived on the next tick from the marker. An interruption after
+  the label but before its comment is recovered on the next scheduled tick from
+  the marker or the exhausted unit before any resume or wake. A newer authorized
+  `orch-architect-decision` removes `orch:escalated` without adding
+  `orch:active`; the Issue becomes a candidate again and starts lens round k+1.
+- **Outages.** A reviewer output must say `NO_FINDINGS` or carry structured
+  findings; any other outcome or failed run posts no marker and sends a
+  `review-outage` notice to the orchestrator, and the next scheduled tick retries
+  the missing reviewer. The GPT usage limit is the separate skipped marker above.
+
 ## Done
 
 The spec is ready for a worker when the last stage of its tier has applied its
-edits and no operator question is open. That last stage (T1: the author) then adds
-`orch:ready` itself, even while a `depends on #N` is still open: the label means the
-spec is done, and the orchestrator admits it once its dependencies merge. With an open
-operator question it names the question in its Issue comment and leaves the label off.
+edits and no operator question is open. The runner adds `orch:ready` from the
+lens result (T1: from the published Issue), even while a `depends on #N` is still
+open: the label means the spec is done, and the orchestrator admits it once its
+dependencies merge. With an open operator question the lens asks it and the
+runner escalates instead of adding `orch:ready`.

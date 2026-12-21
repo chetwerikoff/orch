@@ -13,8 +13,8 @@ rules do not settle go to the architect (duty 4).
 
 ## Duties
 
-1. **Queue.** Admit ready Issues (label `orch:ready`, set by the last spec-review stage
-   when no operator question is open, possibly before its dependencies merge; no
+1. **Queue.** Admit ready Issues (label `orch:ready`, set by the runner when spec review
+   completes with no operator question, possibly before its dependencies merge; no
    `orch:active` yet; every `depends on #N` in its body merged); there is no worker limit. Two ready Issues changing the same files: the
    narrower one first. Active means open with `orch:active`; a leftover worktree or
    branch of a closed Issue is not active work and never holds the queue. Start each

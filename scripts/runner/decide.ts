@@ -1,12 +1,17 @@
 import { workerPattern } from './project.ts';
 
-export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
+export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'SPEC' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
 // `failure` is set when the session's last idle failed; `limit` marks a provider usage limit.
 export type Failure = { reason: string; limit: boolean };
 export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
 export type Request = { id: string; session: string; text: string };
 export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string };
 export type Smoke = { id?: number; head: string; result: 'PASS' | 'FAIL' | 'BLOCKED'; text: string };
+export type SpecReview = { reviewer: 'gpt' | 'opus' | 'third'; round: number; model?: string; skipped?: boolean; text: string };
+export type SpecEditor = { round: number; text: string };
+export type SpecLens = { round: number; result: 'ready' | 'questions'; text: string };
+export type SpecUnit = { id: string; stage: 'editor' | 'lens'; round: number; exists: boolean; active: boolean; final?: string; attempt2: boolean };
+export type SpecState = { reviews: SpecReview[]; editors: SpecEditor[]; lenses: SpecLens[]; round: number; unit?: SpecUnit };
 export type Facts = {
   number: number; now: number; key: string; flow: string; tier: 'T1' | 'T2' | 'T3';
   worker?: Session; workerIDs?: string[]; workerFallback?: string; merge?: Session; mergeNext?: boolean; requests: Request[];
@@ -14,12 +19,18 @@ export type Facts = {
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
   statuses: Record<string, string>; escalated?: boolean; mergeGate?: boolean; mergeReleases?: string[]; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
+  spec?: SpecState;
 };
 export type Action =
   | { kind: 'none' }
   | { kind: 'notify'; id: string; text: string }
   | { kind: 'prompt'; id: string; text: string }
   | { kind: 'review'; round: number; reviewers: string[] }
+  | { kind: 'spec-review'; round: number; reviewers: string[] }
+  | { kind: 'spec-prompt'; stage: 'editor' | 'lens'; round: number; attempt: 1 | 2 }
+  | { kind: 'spec-record'; stage: 'editor' | 'lens'; round: number; text: string; result?: 'ready' | 'questions' }
+  | { kind: 'spec-ready' }
+  | { kind: 'spec-escalate'; round: number; questions?: string; reason?: string }
   | { kind: 'merge' }
   | { kind: 'finish' }
   | { kind: 'escalate'; reason: string; smokeReport?: number };
@@ -36,6 +47,10 @@ export const attemptSuffix = (suffix: string, k: number) => k === 1 ? suffix : `
 // attempt; attempt 1 keeps today's ID.
 export const workerPromptID = (f: Pick<Facts, 'key' | 'number' | 'worker'>, kind: string, head: string) =>
   messageID(f.key, f.number, kind, attemptSuffix(head, Number(workerPattern(f.key, f.number).exec(f.worker?.id ?? '')?.[1] ?? 1)));
+// Spec editor and lens prompts use the same attempt suffix: attempt 1 starts the unit,
+// attempt 2 resumes the same session after an unparseable stop.
+export const specPromptID = (key: string, n: number, stage: 'editor' | 'lens', round: number, attempt = 1) =>
+  messageID(key, n, 'spec', attemptSuffix(`${stage}_${round}`, attempt));
 export const isSmokeStart = (key: string, n: number, id: string) => id.startsWith(messageID(key, n, 'smoke', '')) && !id.startsWith(messageID(key, n, 'smoke_fix', ''));
 export function notice(key: string, number: number, kind: string, suffix: string | number, facts: string): Extract<Action, { kind: 'notify' }> {
   return { kind: 'notify', id: messageID(key, number, kind, suffix), text: `orch-notify #${number} ${kind} ${suffix}\n${facts.replace(/\s*\n\s*/g, ' ')}` };
@@ -89,7 +104,77 @@ export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
   return noticeCandidates(f).some(n => n.kind === 'asks' && !f.seen.includes(n.id));
 }
 
+export type SpecPlan =
+  | { kind: 'ready' }
+  | { kind: 'escalate'; round: number; text: string }
+  | { kind: 'review'; round: number; reviewers: string[] }
+  | { kind: 'unit'; stage: 'editor' | 'lens'; round: number };
+// The first missing stage of the current round, in tier order. Round >= 2 and a gpt-limit
+// round are lens-only.
+export function specPlan(tier: Facts['tier'], spec: Pick<SpecState, 'reviews' | 'editors' | 'lenses' | 'round'>): SpecPlan {
+  if (tier === 'T1') return { kind: 'ready' };
+  const round = Math.max(1, spec.round);
+  const lens = spec.lenses.find(l => l.round === round);
+  const skipped = spec.reviews.some(r => r.round === round && r.reviewer === 'gpt' && r.skipped);
+  if (round >= 2 || skipped) {
+    if (lens) return lens.result === 'ready' ? { kind: 'ready' } : { kind: 'escalate', round, text: lens.text };
+    return { kind: 'unit', stage: 'lens', round };
+  }
+  const reviewers = tier === 'T3' ? ['gpt', 'opus', 'third'] : ['gpt'];
+  const missing = reviewers.filter(name => !spec.reviews.some(r => r.round === round && r.reviewer === name));
+  if (missing.length) return { kind: 'review', round, reviewers: missing };
+  if (!spec.editors.some(e => e.round === round)) return { kind: 'unit', stage: 'editor', round };
+  if (lens) return lens.result === 'ready' ? { kind: 'ready' } : { kind: 'escalate', round, text: lens.text };
+  return { kind: 'unit', stage: 'lens', round };
+}
+// Editor messages end with the Operator questions line or their list.
+export function parseSpecEditorMessage(text: string | undefined): string | undefined {
+  if (!text) return;
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const lines = trimmed.split(/\r?\n/);
+  let at = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (/^Operator questions:/.test(lines[i])) { at = i; break; }
+  if (at < 0) return;
+  const rest = lines.slice(at);
+  const inline = rest[0].slice('Operator questions:'.length).trim();
+  if (inline) return rest.slice(1).every(l => !l.trim()) ? trimmed : undefined;
+  const list = rest.slice(1).filter(l => l.trim());
+  return list.length && list.every(l => /^(?:[-*]|\d+\.)\s+/.test(l.trim())) ? trimmed : undefined;
+}
+// The lens result is its final line LENS-RESULT ready|questions.
+export function parseSpecLensMessage(text: string | undefined): { result: 'ready' | 'questions'; text: string } | undefined {
+  if (!text) return;
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const lines = trimmed.split(/\r?\n/);
+  const match = /^LENS-RESULT (ready|questions)$/.exec(lines.at(-1)!.trim());
+  if (!match) return;
+  return { result: match[1] as 'ready' | 'questions', text: trimmed };
+}
+function decideSpec(f: Facts): Decision {
+  const spec = f.spec!;
+  const none: Action = { kind: 'none' };
+  if (spec.unit?.active) return { stage: 'SPEC', action: none };
+  const plan = specPlan(f.tier, spec);
+  if (plan.kind === 'ready') return { stage: 'SPEC', action: { kind: 'spec-ready' } };
+  if (plan.kind === 'escalate') return { stage: 'SPEC', action: { kind: 'spec-escalate', round: plan.round, questions: plan.text } };
+  if (plan.kind === 'review') return { stage: 'SPEC', action: { kind: 'spec-review', round: plan.round, reviewers: plan.reviewers } };
+  const unit = spec.unit && spec.unit.stage === plan.stage && spec.unit.round === plan.round ? spec.unit : undefined;
+  if (!unit?.exists) return { stage: 'SPEC', action: { kind: 'spec-prompt', stage: plan.stage, round: plan.round, attempt: 1 } };
+  if (plan.stage === 'editor') {
+    const text = parseSpecEditorMessage(unit.final);
+    if (text !== undefined) return { stage: 'SPEC', action: { kind: 'spec-record', stage: 'editor', round: plan.round, text } };
+  } else {
+    const parsed = parseSpecLensMessage(unit.final);
+    if (parsed) return { stage: 'SPEC', action: { kind: 'spec-record', stage: 'lens', round: plan.round, text: parsed.text, result: parsed.result } };
+  }
+  if (!unit.attempt2) return { stage: 'SPEC', action: { kind: 'spec-prompt', stage: plan.stage, round: plan.round, attempt: 2 } };
+  return { stage: 'SPEC', action: { kind: 'spec-escalate', round: plan.round, reason: `${plan.stage} produced no result` } };
+}
+
 export function decide(f: Facts): Decision {
+  if (f.spec) return decideSpec(f);
   const none: Action = { kind: 'none' };
   const out = (stage: Stage, action: Action = none): Decision => ({ stage, action });
   const prompt = (stage: Stage, reason: string, text: string): Decision => {

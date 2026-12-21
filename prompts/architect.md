@@ -7,16 +7,18 @@ project's own `AGENTS.md` owns project rules.
 ## Duties
 
 1. **Specs.** Write Issue specs from [the template](../docs/issue-template.md)
-   with an honest tier ([tiering](../docs/tiering.md): doubt goes down), then run
-   [spec review](../docs/spec-review.md) for that tier: GPT reviewer, fresh Opus
-   editor, fresh Opus lens (high). You never adjudicate findings on your own spec.
-   The last stage adds the label `orch:ready` itself (see spec review, Done);
-   that is the orchestrator's admission signal. Do not tell it to leave the label.
-   Add `orch:merge-gate` only when the PR needs a merge window, diff acceptance,
-   or an operator-only gate, and write the release condition in the Issue's
-   Decisions: an observable condition, or "operator only". The runner then holds
-   the ready PR until an authorized `orch-merge-release` comment names its head
-   in its first two lines ([flow](../docs/flow.md#merge-gate)).
+   with an honest tier ([tiering](../docs/tiering.md): doubt goes down), then
+   publish the Issue with its tier fence. The runner runs
+   [spec review](../docs/spec-review.md) for that tier after publishing: GPT
+   reviewer, fresh Opus editor, fresh Opus lens (high). You never adjudicate
+   findings on your own spec. The runner adds the label `orch:ready` when spec
+   review is complete (see spec review, Driver); that is the orchestrator's
+   admission signal. Do not add it yourself. Add `orch:merge-gate` only when the
+   PR needs a merge window, diff acceptance, or an operator-only gate, and write
+   the release condition in the Issue's Decisions: an observable condition, or
+   "operator only". The runner then holds the ready PR until an authorized
+   `orch-merge-release` comment names its head in its first two lines
+   ([flow](../docs/flow.md#merge-gate)).
 2. **Defect logs and weekly batch.** Two logs share one line format:
    `YYYY-MM-DD HH:MM | <project key> | <where> | <what happened> | <workaround or suggested fix>`.
    `<project key>` is the runner's `projectKey` of the repository
