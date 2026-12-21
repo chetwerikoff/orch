@@ -105,12 +105,15 @@ chain script.
 - **Outcomes.** A lens `ready` adds `orch:ready`. A lens `questions` adds
   `orch:escalated` and posts `orch-escalation` with `stage: SPEC`, `round: <k>`,
   and the lens's questions, which wakes the architect. An interruption before
-  the label is rederived on the next tick from the marker. A newer authorized
+  the label is rederived on the next tick from the marker. An interruption after
+  the label but before its comment is recovered on the next scheduled tick from
+  the marker or the exhausted unit before any resume or wake. A newer authorized
   `orch-architect-decision` removes `orch:escalated` without adding
   `orch:active`; the Issue becomes a candidate again and starts lens round k+1.
-- **Outages.** A failed reviewer other than the GPT usage limit posts no marker
-  and sends a `review-outage` notice to the orchestrator; the next scheduled tick
-  retries the missing reviewer.
+- **Outages.** A reviewer output must say `NO_FINDINGS` or carry structured
+  findings; any other outcome or failed run posts no marker and sends a
+  `review-outage` notice to the orchestrator, and the next scheduled tick retries
+  the missing reviewer. The GPT usage limit is the separate skipped marker above.
 
 ## Done
 

@@ -2726,3 +2726,105 @@ test('spec review reads ORCH_REVIEW_THIRD_MODEL only for a T3 review', async () 
   assert.match(t3.output.join('\n'), /#1 error: Missing ORCH_REVIEW_THIRD_MODEL/);
   assert.equal(t3.comments.get(1), undefined);
 });
+
+test('interrupted SPEC escalation between label and comment is recovered from the lens marker', async () => {
+  const f = fixture(0);
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  f.comments.set(1, [
+    specComment('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt\nNO_FINDINGS', 1, 30),
+    specComment('orch-spec-editor\nround: 1\ntable\nOperator questions: none', 2, 29),
+    specComment('orch-spec-lens\nround: 1\nresult: questions\nwhich option?\nLENS-RESULT questions', 3, 28),
+  ]);
+  const baseRun = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'gh' && args.includes('POST') && args.some(a => a.startsWith('body=orch-escalation'))) throw new Error('comment write failed');
+    return baseRun(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(f.comments.get(1)!.filter(c => c.body.startsWith('orch-escalation')).length, 0);
+  f.events.set(1, [{ id: 10, event: 'labeled', label: { name: 'orch:escalated' }, created_at: new Date(epoch).toISOString() }]);
+  f.runner.run = baseRun;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  const recovered = f.comments.get(1)!.filter(c => c.body.startsWith('orch-escalation'));
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].body, 'orch-escalation\nstage: SPEC\nround: 1\nwhich option?\nLENS-RESULT questions');
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(architectSends(f).length, 1);
+});
+test('decision on an interrupted SPEC escalation resumes without orch:active and starts lens round 2', async () => {
+  const f = fixture(0);
+  f.runner.readTranscript = async () => undefined;
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  f.comments.set(1, [
+    specComment('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt\nNO_FINDINGS', 1, 30),
+    specComment('orch-spec-editor\nround: 1\ntable\nOperator questions: none', 2, 29),
+    specComment('orch-spec-lens\nround: 1\nresult: questions\nwhich option?\nLENS-RESULT questions', 3, 28),
+  ]);
+  const baseRun = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'gh' && args.includes('POST') && args.some(a => a.startsWith('body=orch-escalation'))) throw new Error('comment write failed');
+    return baseRun(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  f.events.set(1, [{ id: 10, event: 'labeled', label: { name: 'orch:escalated' }, created_at: new Date(epoch).toISOString() }]);
+  f.comments.get(1)!.push(specComment('orch-architect-decision\nUse option B.', 5, -1));
+  f.runner.run = baseRun;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.ok(f.comments.get(1)!.some(c => c.body.startsWith('orch-escalation\nstage: SPEC\nround: 1')));
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+  const launched = f.calls.filter(c => c.file === 'systemd-run' && c.args.includes('claude'));
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0].args[launched[0].args.indexOf('--session-id') + 1], claudeUUID('ses_orch_1_spec_lens_2'));
+});
+test('interrupted no-result SPEC escalation is recovered from the exhausted lens unit', async () => {
+  const f = fixture(0);
+  f.runner.env.HOME = '/home/test';
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  const transcripts = new Map<string, Transcript>();
+  f.runner.readTranscript = async path => transcripts.get(path);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  f.comments.set(1, [
+    specComment('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt\nNO_FINDINGS', 1, 30),
+    specComment('orch-spec-editor\nround: 1\ntable\nOperator questions: none', 2, 29),
+  ]);
+  const lensName = 'ses_orch_1_spec_lens_1';
+  const uuid = claudeUUID(lensName);
+  const path = `/home/test/.claude/projects/-repo-main/${uuid}.jsonl`;
+  const user = (id: string, u: string) => ({ type: 'user', uuid: u, timestamp: '2026-12-21T00:00:00Z', message: { content: `orch-msg: ${id}\nwork` } });
+  const assistant = (u: string) => ({ type: 'assistant', uuid: u, message: { content: [{ type: 'text', text: 'no marker' }] } });
+  transcripts.set(path, { entries: [
+    user('msg_orch_1_spec_lens_1', 'u1'), assistant('a1'),
+    user('msg_orch_1_spec_lens_1_2', 'u2'), assistant('a2'),
+  ], mtime: epoch });
+  const baseRun = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'gh' && args.includes('POST') && args.some(a => a.startsWith('body=orch-escalation'))) throw new Error('comment write failed');
+    return baseRun(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  f.events.set(1, [{ id: 10, event: 'labeled', label: { name: 'orch:escalated' }, created_at: new Date(epoch).toISOString() }]);
+  f.runner.run = baseRun;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  const recovered = f.comments.get(1)!.filter(c => c.body.startsWith('orch-escalation'));
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].body, 'orch-escalation\nstage: SPEC\nround: 1\nreason: lens produced no result');
+});
+test('spec reviewer unusable output is an outage and retries without posting a marker', async () => {
+  const f = fixture(0);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  let calls = 0;
+  f.setOpencodeRun(() => ++calls === 1 ? 'Unable to complete this review' : 'NO_FINDINGS');
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(f.comments.get(1), undefined);
+  const notice = f.inboxes.get('ses_orchestrator')![0];
+  assert.equal(notice.id, 'msg_orch_1_review-outage_spec_gpt_1');
+  assert.match(notice.text, /gpt: unusable output/);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(f.comments.get(1)!.length, 1);
+  assert.equal(f.comments.get(1)![0].body, 'orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt-6.1-sol#medium\nNO_FINDINGS');
+  assert.equal(f.calls.filter(c => c.file === 'claude').length, 0);
+});

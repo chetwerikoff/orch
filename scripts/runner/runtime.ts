@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
 import type { Facts, Session, Action, Decision, SpecState } from './decide.ts';
-import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, isSpecEscalation } from './github.ts';
+import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
@@ -237,7 +237,7 @@ export class Runner {
     for (const id of f.workerIDs ?? []) if (await this.smokeStarted(id, f.number)) { f.smokeStarted = true; break; }
     return { pr: p, comments, checks, statuses };
   }
-  async specFacts(issue: any, now: number, operator: string): Promise<Facts> {
+  async specFacts(issue: any, now: number, operator: string, comments?: any[]): Promise<Facts> {
     const { key } = await this.identity();
     const tier = tierOf(issue.body);
     const f: Facts = { number: issue.number, now, key, flow: orchPath('docs/flow.md'), tier, requests: [], seen: [], ci: 'pending', reviews: [], smokes: [], statuses: {} };
@@ -245,8 +245,8 @@ export class Runner {
       f.spec = { reviews: [], editors: [], lenses: [], round: 1 };
       return f;
     }
-    const comments = await this.pages(`${this.repos}/issues/${issue.number}/comments`);
-    const spec = parseSpecComments(comments);
+    const issueComments = comments ?? await this.pages(`${this.repos}/issues/${issue.number}/comments`);
+    const spec = parseSpecComments(issueComments);
     const plan = specPlan(tier, spec);
     if (plan.kind === 'unit') {
       const id = specSession(key, f.number, plan.stage, plan.round);
@@ -298,7 +298,7 @@ export class Runner {
     if (scheduled) {
       const escalated = await this.pages(`${this.repos}/issues?state=open&labels=orch%3Aescalated`);
       for (const issue of escalated.filter(i => !i.pull_request)) {
-        try { await this.wakeEscalated(issue.number, now, dryRun); }
+        try { await this.wakeEscalated(issue.number, now, dryRun, issue, operator.path); }
         catch (error) { failIssue(issue.number, error); }
       }
       try { await this.wakeOrchestrator(now, dryRun, error => failIssue(0, error)); }
@@ -421,7 +421,24 @@ export class Runner {
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'send', '--terminal', terminal, '--enter', '--json', '--text', text], this.cwd));
     if (result.ok !== true) throw new Error('Architect terminal send was not accepted; architect must refresh ORCH_ARCHITECT_TERMINAL.');
   }
-  async wakeEscalated(number: number, now: number, dryRun: boolean) {
+  specEscalationBody(a: Extract<Action, { kind: 'spec-escalate' }>) {
+    return a.questions !== undefined
+      ? `orch-escalation\nstage: SPEC\nround: ${a.round}\n${a.questions}`
+      : `orch-escalation\nstage: SPEC\nround: ${a.round}\nreason: ${a.reason}`;
+  }
+  // Derive the SPEC escalation record from live facts when an interrupted run added the
+  // label but not its comment.
+  async expectedSpecEscalationBody(issue: any, comments: any[], now: number, operator: string): Promise<string | undefined> {
+    const tier = tierOfOptional(issue?.body ?? '');
+    if (!tier) return;
+    const plan = specPlan(tier, parseSpecComments(comments));
+    if (plan.kind === 'escalate') return this.specEscalationBody({ kind: 'spec-escalate', round: plan.round, questions: plan.text });
+    if (plan.kind !== 'unit') return;
+    const f = await this.specFacts(issue, now, operator, comments);
+    const d = decide(f);
+    return d.action.kind === 'spec-escalate' ? this.specEscalationBody(d.action) : undefined;
+  }
+  async wakeEscalated(number: number, now: number, dryRun: boolean, issue?: any, operator = this.cwd) {
     const events = await this.pages(`${this.repos}/issues/${number}/events`);
     const event = events.filter(e => e.event === 'labeled' && e.label?.name === 'orch:escalated').at(-1);
     if (!event) return;
@@ -430,7 +447,18 @@ export class Runner {
     const labeledAt = Date.parse(event.created_at);
     const marker = `orch-architect-wake ${event.id}`;
     const comments = await this.pages(`${this.repos}/issues/${number}/comments`);
-    if (await this.resumeEscalated(number, labeledAt, comments, dryRun)) return;
+    let specEscalation = false;
+    if (issue) {
+      const expected = await this.expectedSpecEscalationBody(issue, comments, now, operator);
+      if (expected) {
+        specEscalation = true;
+        if (!dryRun && !comments.some(c => authorizedComment(c) && c.body === expected)) {
+          const posted = await this.writeGitHub(`${this.repos}/issues/${number}/comments`, 'POST', { body: expected });
+          comments.push({ ...posted, ...(posted?.created_at ? {} : { created_at: new Date(now).toISOString() }) });
+        }
+      }
+    }
+    if (await this.resumeEscalated(number, labeledAt, comments, dryRun, specEscalation)) return;
     // The orchestrator's own escalation (an authorized orch-escalation comment since the previous
     // unlabel, posted just before or within the hour after the label) wakes at once; otherwise the
     // orchestrator gets an hour to settle it.
@@ -446,10 +474,10 @@ export class Runner {
   // resumes the Issue: the label flips and a pending worker ask is answered with the decision.
   // A SPEC escalation resumes without `orch:active`; the Issue is a spec candidate again and
   // starts lens round k+1.
-  async resumeEscalated(number: number, labeledAt: number, comments: any[], dryRun: boolean): Promise<boolean> {
+  async resumeEscalated(number: number, labeledAt: number, comments: any[], dryRun: boolean, specOverride = false): Promise<boolean> {
     const { owner, key } = await this.identity();
     const escalations = comments.filter(c => authorizedComment(c) && /^orch-escalation\r?\n/.test(c.body));
-    const spec = escalations.length > 0 && isSpecEscalation(escalations.at(-1).body);
+    const spec = specOverride || (escalations.length > 0 && isSpecEscalation(escalations.at(-1).body));
     const pr = spec ? undefined : (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
     const prComments = pr ? await this.pages(`${this.repos}/issues/${pr.number}/comments`) : [];
     const decision = [...comments, ...prComments].filter(c => authorizedComment(c) && Date.parse(c.created_at) > labeledAt
@@ -820,9 +848,7 @@ export class Runner {
       return;
     }
     if (a.kind === 'spec-escalate') {
-      const body = a.questions !== undefined
-        ? `orch-escalation\nstage: SPEC\nround: ${a.round}\n${a.questions}`
-        : `orch-escalation\nstage: SPEC\nround: ${a.round}\nreason: ${a.reason}`;
+      const body = this.specEscalationBody(a);
       await this.writeGitHub(`${this.repos}/issues/${f.number}/labels`, 'POST', { labels: ['orch:escalated'] });
       const comments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
       if (!comments.some(c => authorizedComment(c) && c.body === body)) await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body });
@@ -913,13 +939,13 @@ export class Runner {
     await Promise.all(a.reviewers.map(async reviewer => {
       const used = reviewer === 'gpt' ? gpt! : reviewer === 'opus' ? 'anthropic/opus#high' : third!;
       const run = await this.reviewRun(used, input, operator);
-      const output = run.output?.trim();
-      if (reviewer === 'gpt' && !output && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
+      const result = run.output === undefined ? undefined : specReviewerResult(run.output);
+      if (!result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
         await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: gpt\nround: ${a.round}\nresult: skipped (gpt limit)` });
         return;
       }
-      if (!output) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output', true); return; }
-      await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${used}\n${output}` });
+      if (!result) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output', true); return; }
+      await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${used}\n${result.text}` });
     }));
   }
   async review(f: Facts, a: Extract<Action, { kind: 'review' }>, issue: any, tree: Worktree, context?: unknown) {
