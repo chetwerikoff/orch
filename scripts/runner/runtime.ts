@@ -5,14 +5,14 @@ import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
-import type { Facts, Session, Action, Decision } from './decide.ts';
-import { parseComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, smokeNotApplicable, reviewerResult } from './github.ts';
-import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
+import type { Facts, Session, Action, Decision, SpecState } from './decide.ts';
+import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, isSpecEscalation } from './github.ts';
+import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
-import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel } from './models.ts';
+import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel, envModel } from './models.ts';
 import type { WorkerModel } from './models.ts';
 import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
@@ -237,6 +237,31 @@ export class Runner {
     for (const id of f.workerIDs ?? []) if (await this.smokeStarted(id, f.number)) { f.smokeStarted = true; break; }
     return { pr: p, comments, checks, statuses };
   }
+  async specFacts(issue: any, now: number, operator: string): Promise<Facts> {
+    const { key } = await this.identity();
+    const tier = tierOf(issue.body);
+    const f: Facts = { number: issue.number, now, key, flow: orchPath('docs/flow.md'), tier, requests: [], seen: [], ci: 'pending', reviews: [], smokes: [], statuses: {} };
+    if (tier === 'T1') {
+      f.spec = { reviews: [], editors: [], lenses: [], round: 1 };
+      return f;
+    }
+    const comments = await this.pages(`${this.repos}/issues/${issue.number}/comments`);
+    const spec = parseSpecComments(comments);
+    const plan = specPlan(tier, spec);
+    if (plan.kind === 'unit') {
+      const id = specSession(key, f.number, plan.stage, plan.round);
+      const backend = this.claude(id, operator, false);
+      this.workers.set(id, backend);
+      const exists = await backend.exists();
+      const active = exists ? await backend.active() : false;
+      const final = exists ? await backend.lastAssistantText() : undefined;
+      const attempt2 = exists && await backend.hasMessage(specPromptID(key, f.number, plan.stage, plan.round, 2));
+      const unit: NonNullable<SpecState['unit']> = { id, stage: plan.stage, round: plan.round, exists, active, attempt2 };
+      if (final !== undefined) unit.final = final;
+      f.spec = { ...spec, unit };
+    } else f.spec = spec;
+    return f;
+  }
   // Merge attempts for one head, oldest first: `..._merge_<sha7>`, then `..._<k>` (k >= 2),
   // each on the backend its model selected.
   async mergeAttempts(key: string, number: number, head: string, operator: string, operatorSessions: any[]) {
@@ -316,6 +341,21 @@ export class Runner {
         }
       } catch (error) { failIssue(0, error); }
     }
+    // Published but unadmitted Issues with a tier fence are the spec-review candidates.
+    // One extra open-Issue list per scheduled tick; PRs are dropped.
+    const candidateIssues: any[] = [];
+    if (scheduled) {
+      try {
+        const open = await this.pages(`${this.repos}/issues?state=open`);
+        for (const issue of open) {
+          if (issue.pull_request || issue.state !== 'open') continue;
+          const labels = (issue.labels ?? []).map((l: any) => l.name ?? l);
+          if (labels.some((name: string) => ['orch:ready', 'orch:active', 'orch:escalated'].includes(name))) continue;
+          if (!tierOfOptional(issue.body ?? '')) continue;
+          candidateIssues.push(issue);
+        }
+      } catch (error) { failIssue(0, error); }
+    }
     if (!scheduled) for (const f of urgent) {
       try {
         const issue = await this.gh(`${this.repos}/issues/${f.number}`);
@@ -331,6 +371,13 @@ export class Runner {
         const f = locals.get(issue.number) ?? await this.localFacts(issue.number, tree, now, active, operatorSessions);
         const context = await this.githubFacts(f, issue, operatorSessions, operator.path);
         collected.push({ f, d: decide(f), issue, tree, context });
+      } catch (error) { failIssue(issue.number, error); }
+    }
+    for (const issue of candidateIssues) {
+      if (failedIssues.has(issue.number)) continue;
+      try {
+        const f = await this.specFacts(issue, now, operator.path);
+        collected.push({ f, d: decide(f), issue });
       } catch (error) { failIssue(issue.number, error); }
     }
     const suppressed = new Set<number>();
@@ -361,7 +408,7 @@ export class Runner {
         if (!dryRun) await this.execute(f, d, issue, tree, operator.path, context);
       } catch (error) { failIssue(f.number, error); }
     }
-    if (!issues.length && !failedIssues.size) this.print('No GitHub refresh due or no active Issues.');
+    if (!issues.length && !candidateIssues.length && !failedIssues.size) this.print('No GitHub refresh due or no active Issues.');
     this.print(`GitHub REST calls: ${this.calls}`);
     return failedIssues.size === 0;
   }
@@ -397,15 +444,24 @@ export class Runner {
   }
   // An authorized architect decision or merge release newer than the latest `orch:escalated` label
   // resumes the Issue: the label flips and a pending worker ask is answered with the decision.
+  // A SPEC escalation resumes without `orch:active`; the Issue is a spec candidate again and
+  // starts lens round k+1.
   async resumeEscalated(number: number, labeledAt: number, comments: any[], dryRun: boolean): Promise<boolean> {
     const { owner, key } = await this.identity();
-    const pr = (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
+    const escalations = comments.filter(c => authorizedComment(c) && /^orch-escalation\r?\n/.test(c.body));
+    const spec = escalations.length > 0 && isSpecEscalation(escalations.at(-1).body);
+    const pr = spec ? undefined : (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
     const prComments = pr ? await this.pages(`${this.repos}/issues/${pr.number}/comments`) : [];
     const decision = [...comments, ...prComments].filter(c => authorizedComment(c) && Date.parse(c.created_at) > labeledAt
-      && /^orch-(architect-decision|merge-release)\r?(\n|$)/.test(c.body)).sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)).at(-1);
+      && (spec ? /^orch-architect-decision\r?(\n|$)/ : /^orch-(architect-decision|merge-release)\r?(\n|$)/).test(c.body))
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)).at(-1);
     if (!decision) return false;
     this.print(`#${number} escalation resolved by comment ${decision.id}${dryRun ? ' (dry-run)' : ''}`);
     if (dryRun) return true;
+    if (spec) {
+      await this.removeLabel(number, 'orch:escalated');
+      return true;
+    }
     const tree = parseWorktrees(await this.git(['worktree', 'list', '--porcelain'])).find(t => t.branch === `orch/${number}`);
     const [worker] = tree ? await this.discover(number, tree.path) : [];
     if (worker && (await this.backend(worker).pendingRequests()).length) {
@@ -750,6 +806,28 @@ export class Runner {
       return this.prompt(f.worker?.id, a.id, a.text);
     }
     if (a.kind === 'finish') return this.removeLabel(f.number, 'orch:active');
+    if (a.kind === 'spec-review') return this.specReview(f, a, issue, operator);
+    if (a.kind === 'spec-prompt') return this.specPrompt(f, a.stage, a.round, a.attempt, operator);
+    if (a.kind === 'spec-record') {
+      const body = a.stage === 'editor'
+        ? `orch-spec-editor\nround: ${a.round}\n${a.text}`
+        : `orch-spec-lens\nround: ${a.round}\nresult: ${a.result}\n${a.text}`;
+      await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body });
+      return;
+    }
+    if (a.kind === 'spec-ready') {
+      await this.writeGitHub(`${this.repos}/issues/${f.number}/labels`, 'POST', { labels: ['orch:ready'] });
+      return;
+    }
+    if (a.kind === 'spec-escalate') {
+      const body = a.questions !== undefined
+        ? `orch-escalation\nstage: SPEC\nround: ${a.round}\n${a.questions}`
+        : `orch-escalation\nstage: SPEC\nround: ${a.round}\nreason: ${a.reason}`;
+      await this.writeGitHub(`${this.repos}/issues/${f.number}/labels`, 'POST', { labels: ['orch:escalated'] });
+      const comments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
+      if (!comments.some(c => authorizedComment(c) && c.body === body)) await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body });
+      return;
+    }
     if (a.kind === 'escalate') {
       const n = notice(f.key, f.number, 'escalated', f.pr!.head, `${d.stage}: ${a.reason}`);
       await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
@@ -807,6 +885,43 @@ export class Runner {
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'create', '--worktree', `identity:${identity}`, '--command', command, ...(title ? ['--title', title] : []), '--json'], this.cwd));
     if (!result.ok) throw new Error(`Orca terminal creation failed: ${JSON.stringify(result.error)}`);
   }
+  specStagePrompt(f: Facts, stage: 'editor' | 'lens', round: number, attempt: 1 | 2) {
+    const section = stage === 'editor' ? 'Editor' : 'Lens';
+    const ending = stage === 'editor'
+      ? 'End your final message with the disposition table and a final line "Operator questions: none", or "Operator questions:" followed by the operator questions list.'
+      : 'End your final message with a separate last line "LENS-RESULT ready" or "LENS-RESULT questions".';
+    const apply = stage === 'editor' ? 'Apply accepted edits to the live Issue body yourself with gh' : 'Apply your own edits to the live Issue body yourself with gh';
+    const lead = attempt === 2 ? 'Your previous run produced no parseable result. Run again. ' : '';
+    return `${lead}You are the spec ${stage} for ${this.slug} Issue #${f.number}, round ${round}. Follow the ${section} section of ${orchPath('docs/spec-review.md')}; read the live Issue, its comments and this checkout; never connect to a database, never read .env, no usernames or private data; do not modify files in this checkout. ${apply}; do not post Issue comments or labels (the runner owns markers and labels). ${ending}`;
+  }
+  async specPrompt(f: Facts, stage: 'editor' | 'lens', round: number, attempt: 1 | 2, operator: string) {
+    const { key } = await this.identity();
+    const id = specSession(key, f.number, stage, round);
+    const backend = this.claude(id, operator, false);
+    this.workers.set(id, backend);
+    const model = parseModel(stage === 'editor'
+      ? `anthropic/opus#${f.tier === 'T3' ? 'high' : 'medium'}`
+      : 'anthropic/opus#high')!;
+    await backend.create(model);
+    await backend.prompt(specPromptID(key, f.number, stage, round, attempt), this.specStagePrompt(f, stage, round, attempt));
+  }
+  async specReview(f: Facts, a: Extract<Action, { kind: 'spec-review' }>, issue: any, operator: string) {
+    const prompt = await readFile(new URL('../../prompts/draft-review.md', import.meta.url), 'utf8');
+    const input = `${prompt}\n\nRepository: ${this.slug}; Issue #${f.number}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n\nRead-only: do not mutate any file or GitHub state. Report only findings as the prompt says, or NO_FINDINGS.\n`;
+    const gpt = a.reviewers.includes('gpt') ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : undefined;
+    const third = a.reviewers.includes('third') ? modelText(envModel(this.env, 'ORCH_REVIEW_THIRD_MODEL')) : undefined;
+    await Promise.all(a.reviewers.map(async reviewer => {
+      const used = reviewer === 'gpt' ? gpt! : reviewer === 'opus' ? 'anthropic/opus#high' : third!;
+      const run = await this.reviewRun(used, input, operator);
+      const output = run.output?.trim();
+      if (reviewer === 'gpt' && !output && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
+        await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: gpt\nround: ${a.round}\nresult: skipped (gpt limit)` });
+        return;
+      }
+      if (!output) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output', true); return; }
+      await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${used}\n${output}` });
+    }));
+  }
   async review(f: Facts, a: Extract<Action, { kind: 'review' }>, issue: any, tree: Worktree, context?: unknown) {
     const sha = f.pr!.head;
     if (await this.git(['rev-parse', 'HEAD'], tree.path) !== sha || await this.git(['status', '--porcelain'], tree.path)) throw new Error('Reviewer needs a clean worker checkout at the exact PR head.');
@@ -853,9 +968,10 @@ export class Runner {
     } catch (error: any) { return { error: error.message, session }; }
     finally { await unlink(file).catch(() => {}); await rmdir(scratch); }
   }
-  async reviewOutage(f: Facts, reviewer: string, round: number, error: string) {
+  async reviewOutage(f: Facts, reviewer: string, round: number, error: string, spec = false) {
     this.print(`Reviewer outage: ${reviewer}: ${error}`);
-    const n = notice(f.key, f.number, 'review-outage', `${reviewer}_${round}_${f.pr!.head.slice(0, 7)}`, `${reviewer}: ${error}`);
+    const suffix = spec ? `spec_${reviewer}_${round}` : `${reviewer}_${round}_${f.pr!.head.slice(0, 7)}`;
+    const n = notice(f.key, f.number, 'review-outage', suffix, `${reviewer}: ${error}`);
     await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
   }
   async orchestratorBackend() {

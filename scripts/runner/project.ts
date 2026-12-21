@@ -19,6 +19,7 @@ export const workerPattern = (key: string, number: number) => new RegExp(`^ses_$
 export const chatPattern = (key: string) => new RegExp(`^ses_${key}_\\d+(?:_\\d+)?$`);
 export const mergePrefix = (key: string, number: number) => `ses_${key}_${number}_merge_`;
 export const mergeSession = (key: string, number: number, head: string) => `${mergePrefix(key, number)}${head.slice(0, 7)}`;
+export const specSession = (key: string, number: number, stage: 'editor' | 'lens', round: number) => `ses_${key}_${number}_spec_${stage}_${round}`;
 export const trainSession = (key: string, sha: string) => `ses_${key}_train_${sha.slice(0, 7)}`;
 
 // orch-owned files are addressed from this module, never from the target checkout.

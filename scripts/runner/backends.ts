@@ -166,6 +166,10 @@ export class ClaudeBackend implements WorkerBackend {
       ? { reason: last.error, limit: last.error === 'rate_limit' } : undefined;
     return { id: this.name, active, created: first ? Date.parse(first.timestamp) : Date.now(), idle: t?.mtime, ...(failure ? { failure } : {}) };
   }
+  async lastAssistantText(): Promise<string | undefined> {
+    const last = apiEntries((await this.read(this.path))?.entries)?.at(-1);
+    return last?.type === 'assistant' ? entryText(last) : undefined;
+  }
   async pendingRequests() {
     if (await this.active()) return [];
     const last = apiEntries((await this.read(this.path))?.entries)?.at(-1);
