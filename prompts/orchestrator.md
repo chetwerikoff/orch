@@ -85,7 +85,17 @@ rules do not settle go to the architect (duty 4).
 
 ## Wake
 
-The runner queues notices into this session; nothing else wakes you. Send work
+The runner queues notices into this session; nothing else wakes you.
+
+Never wait inside a turn for a merge, review, CI, or a worker: no background
+command, no monitor, no `sleep` loop. On Claude and Cursor your process lives as
+long as such a command, and until it exits every notice and every `say
+orchestrator` is refused. Do what is possible now and end the turn; the next
+notice brings the next step. A step that must follow a merge: name it in the
+`say` to the worker that will do it, or in your last message, and check it at the
+next notice of any Issue.
+
+Send work
 with `opencode2 api POST /api/session/<id>/prompt --data
 '{"text":"...","delivery":"queue"}'`. For Claude and Cursor workers use
 `node scripts/runner/cli.ts say <N> "<text>"` (fails while the worker unit is
