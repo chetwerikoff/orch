@@ -822,4 +822,10 @@ test('an abandoned predecessor escalates a green PR and is named', () => {
   assert.equal(d.stage, 'ESCALATED');
   assert.equal(d.action.kind, 'escalate');
   assert.match(d.action.kind === 'escalate' ? d.action.reason : '', /Predecessor #1 was abandoned.*removes "depends on #1"/);
+  // A conflicting PR gets no CI run, so waiting for green would stall it unseen.
+  const pr = { number: 5, head: 'abc', draft: false, merged: false, behind: false, conflict: true };
+  assert.deepEqual(decide(facts({ unlanded, ci: 'pending', pr })), d);
+  assert.equal(decide(facts({ unlanded, ci: 'pending' })).stage, 'CI');
+  const red = decide(facts({ unlanded, ci: 'failure', pr }));
+  assert.equal(red.action.kind === 'prompt' && red.action.id, 'msg_orch_4_ci_abc');
 });

@@ -182,7 +182,8 @@ PR leaves draft; its review and merge wait for the predecessor to land.
   takes the normal path. This relies on PRs landing as merge commits, so
   `origin/main...<head>` then shows only this Issue's changes, without a rebase.
 - **Abandoned predecessor:** a non-draft PR with green CI escalates instead of
-  holding. The architect orders any rework, removes the `depends on #M` text from
+  holding; so does one that conflicts with `main` without red CI, because a
+  conflicting PR gets no CI run. The architect orders any rework, removes the `depends on #M` text from
   the Issue body, and resumes the Issue.
 - An Issue with two open predecessors is not admitted. A chain needs no extra
   rule: the same hold applies to each link.

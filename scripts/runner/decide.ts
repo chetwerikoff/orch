@@ -499,8 +499,8 @@ export function decide(f: Facts): Decision {
     // Merging main before the predecessor lands would put its code back into the review diff.
     if (f.ci !== 'success' && p.conflict && !blocker) d = base();
     else if (f.ci === 'failure') d = prompt('FIXING', 'ci', `Fix failing CI on PR #${p.number}, head ${p.head}; push the fix.${failures ? `\n${failures}` : ''}`);
+    else if (blocker?.abandoned && (f.ci === 'success' || p.conflict)) d = out('ESCALATED', { kind: 'escalate', reason: `Predecessor #${blocker.number} was abandoned: the Issue is closed and its PRs were closed unmerged. The architect orders any rework, removes "depends on #${blocker.number}" from the Issue body, then resumes the Issue.` });
     else if (f.ci !== 'success') d = out('CI');
-    else if (blocker?.abandoned) d = out('ESCALATED', { kind: 'escalate', reason: `Predecessor #${blocker.number} was abandoned: the Issue is closed and its PRs were closed unmerged. The architect orders any rework, removes "depends on #${blocker.number}" from the Issue body, then resumes the Issue.` });
     else if (blocker) d = out('HELD');
     else {
       const reviewers = f.tier === 'T3' ? ['gpt', 'opus'] : ['gpt'];
