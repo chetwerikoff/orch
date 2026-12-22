@@ -427,6 +427,26 @@ Both share one dedup marker. After Orca accepts the send, the runner posts
 `OWNER`, `MEMBER`, or `COLLABORATOR` comments count as an `orch-escalation` or dedup that
 event; relabeling creates a new event. No state file is used. The scan still runs during a V2 outage.
 
+**Blocking declined findings.** On a scheduled tick, an idle worker and an
+unsettled blocking decline (declined P0/P1 or unreadable severity, missing
+disposition after the one missing-lines prompt, or `fixed` without a new head
+while idle) wakes the architect through the same terminal path with one line:
+the PR, the basis comment id, each blocking finding as `<reviewer> <finding id>
+<severity>` with its reason, and the reply format (`declines: accepted`,
+`declines: fix`, or `declines: fix <reviewer> <finding id>, ...` in an
+`orch-architect-decision` comment). The basis is the newest authorized
+`orch-findings` comment of the round, or the newest review comment of the round
+when there is none. The wake runs beside the Issue's ordinary action, not as
+it: a failed send is reported as that Issue's tick error and the ordinary CI,
+smoke or fix action still runs; the next scheduled tick retries. After Orca
+accepts the send, the runner posts `orch-architect-wake <basis comment id>` on
+the PR, so one basis wakes once. A failed send posts no marker. This is not an
+escalation: no label changes, and the merge hold for a blocking decline sends
+no orchestrator `held` notice. The runner reads the Issue's comments for an
+architect decision only while a blocking decline is open. A status repair for
+a settled declined review (`reviewers: []`) writes only the success status and
+needs neither a clean worker checkout nor a diff.
+
 **Resume.** Before either wake, the same scan checks for an authorized (`OWNER`, `MEMBER`,
 `COLLABORATOR`) Issue or PR comment whose first line is `orch-architect-decision` or
 `orch-merge-release`, newer than the latest `labeled orch:escalated` event. The latest such

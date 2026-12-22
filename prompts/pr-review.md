@@ -76,17 +76,18 @@ someone else's behalf, or drive workflow transitions themselves.
 
 ## Findings
 
-For each material finding give the same fields as
-[the draft-review prompt](draft-review.md):
+For each material finding, use one `### F<n>` heading (`F1`, `F2`, ...), then one
+line per field:
 
-- `id`, `type` (`security`, `scope`, `spec`, `quality`, `test`, `ci`),
-  `severity` (`P0`, `P1`, `P2`), `title`, `evidence`;
-- `recommendation` (non-binding);
-- `persistent-machinery: yes|no`;
-- for `yes`: `cheapest-sufficient-alternative`.
+- **type:** `security`, `scope`, `spec`, `quality`, `test`, or `ci`
+- **severity:** `P0`, `P1`, or `P2`
+- **title:** concise finding title
+- **evidence:** exact-head file:line references and the concrete trigger and harm
+- **recommendation:** proportional, outcome-focused, non-binding
+- **persistent-machinery:** `yes` or `no`
+- for `yes`: **cheapest-sufficient-alternative:** the cheapest alternative
 
-Evidence includes exact-head file:line references and the concrete trigger and
-harm. Keep recommendations proportional and outcome-focused. State the reviewed
+Keep recommendations proportional and outcome-focused. State the reviewed
 PR/head and any actual coverage limitation. If coverage is complete and there are
 no material findings, make `NO_FINDINGS` the last line of the review, after any
 summary. When the caller asks for a terminator line such as

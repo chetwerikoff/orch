@@ -88,6 +88,24 @@ project's own `AGENTS.md` owns project rules.
    answers a pending worker question). Ask the operator only for what the system lacks
    (credentials, physical access, a reserved operation). Live operations (worker
    steps, relaunches, admission order) are the orchestrator's.
+   - **Declined findings.** When the runner wakes you for a blocking decline, read
+     the review, PR, code and spec and judge each blocking finding: was declining
+     it correct? Reply with one `orch-architect-decision` comment on the PR or
+     Issue, newer than the basis comment, with a line `declines: accepted` (accept
+     all blocking declines), `declines: fix` (order fixes for all blocking
+     declines), or `declines: fix <reviewer> <finding id>, ...` (order only those
+     findings; the other blocking declines are accepted). A wake is not an
+     escalation and adds no label.
+   - **Declined P2 list.** In each weekly batch, list the last 7 days of declined
+     P2s of the project's repository from its Issue comments:
+
+     ```sh
+     gh api --paginate "repos/{owner}/{repo}/issues/comments?since=$(date -u -d '7 days ago' +%FT%TZ)&per_page=100" --jq '.[] | select(.body | startswith("orch-findings")) | (.issue_url | split("/") | last) as $pr | .body | split("\n")[] | select(test("^\\S+ \\S+ \\S+: declined:")) | "#\($pr) \(.)"'
+     ```
+
+     It prints only `declined:` lines of `orch-findings` comments with the PR
+     number. A real defect found among them goes to the defect log and tightens
+     this rule.
 4. **Own mistakes.** An instruction of yours that was wrong: send the correction
    to the same recipients at once and say what changes.
 
