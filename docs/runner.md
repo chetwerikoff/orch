@@ -185,7 +185,8 @@ node --test scripts/runner
 
 `start <N> [--model <providerID>/<modelID>[#<variant>]]` admits an open Issue:
 it creates the Orca worktree with `--no-parent` if absent (never inheriting the
-calling terminal's worktree lineage), verifies
+calling terminal's worktree lineage; base and refusal per
+[dependent Issues](flow.md#dependent-issues)), verifies
 the exact `orch/<N>` branch, creates the worker session, queues the Issue prompt,
 opens a visible backend terminal (V2: `opencode2 --session <id>`), removes
 `orch:escalated`, and adds `orch:active`. An existing worktree is reused.
@@ -850,7 +851,8 @@ is due.
   leaves labels unchanged, so a later GitHub refresh retries the escalation.
 - `queue`: Issue number **0**; key = ready Issue numbers sorted ascending and
   joined by `-`, then `_a<open active count>` (for example `3-5_a1`). Facts list
-  the ready numbers and titles. Computed only on scheduled ticks as above; the
+  the ready numbers and titles, without those `start` would refuse over an open
+  predecessor ([flow](flow.md#dependent-issues)). Computed only on scheduled ticks as above; the
   orchestrator decides admission. There is no separate `merged` notice.
 - `review-outage`: emitted inside the review run for empty, truncated, or failed
   reviewer output; key = `<reviewer>_<round>_<head sha7>`; facts = reviewer and

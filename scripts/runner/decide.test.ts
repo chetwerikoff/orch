@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressMarker } from './decide.ts';
+import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressMarker, admissionBase } from './decide.ts';
 import type { Facts, SpecState, Review, DispositionLine, ProgressWake } from './decide.ts';
 import { parseSpecEditorMessage, parseSpecLensMessage } from './decide.ts';
-import { reviewFindings, parseFindingsComments, parseDecisions, parseProgressWakes } from './github.ts';
+import { reviewFindings, parseFindingsComments, parseDecisions, parseProgressWakes, predecessorNumbers } from './github.ts';
 
 export function facts(patch: Partial<Facts> = {}): Facts {
   return { number: 4, now: 30 * 60_000, key: 'orch', flow: '/orch/docs/flow.md', tier: 'T2', requests: [], seen: [], ci: 'success', reviews: [], smokes: [], statuses: {},
@@ -788,4 +788,44 @@ test('the marker round-trips, holds only IDs and numbers, and only authorized ma
   assert.equal(progressMarker(wake), 'orch-progress-wake\nhead: abc\nstep: msg_orch_4_start_1\nhead-clock: 60\nstep-clock: 120');
   assert.deepEqual(parseProgressWakes([{ body: progressMarker(wake), author_association: 'OWNER' }]), [wake]);
   assert.deepEqual(parseProgressWakes([{ body: progressMarker(wake), author_association: 'NONE' }]), []);
+});
+
+test('predecessors are read from any place in the body, once per "depends on #"', () => {
+  assert.deepEqual(predecessorNumbers('- depends on #3\r\nThis Depends On #4, and DEPENDS ON #5 and depends on #6.\ndepends on #3'), [3, 4, 5, 6]);
+  assert.deepEqual(predecessorNumbers('depends on #1 and #2'), [1]);
+  for (const body of ['needs #1', 'depends on #M', '', null]) assert.deepEqual(predecessorNumbers(body), []);
+});
+test('a new worktree is based on main, on the one ready predecessor, or refused', () => {
+  const ready = { number: 1, abandoned: false, ready: true };
+  assert.equal(admissionBase([]), 'origin/main');
+  assert.equal(admissionBase([ready]), 'origin/orch/1');
+  for (const refused of [[{ ...ready, ready: false }], [ready, { ...ready, number: 2 }], [{ ...ready, abandoned: true }]]) assert.equal(admissionBase(refused), undefined);
+});
+test('an open predecessor holds a green PR and withholds the base prompt; red CI is fixed as usual', () => {
+  const unlanded = [{ number: 1, abandoned: false, ready: true }];
+  const behind = { number: 5, head: 'abc', draft: false, merged: false, behind: true, conflict: true };
+  for (const patch of [{}, reviewed, { ...reviewed, smokeNotApplicable: true }]) {
+    const f = facts({ ...patch, unlanded });
+    assert.deepEqual(decide(f), { stage: 'HELD', action: { kind: 'none' } });
+    assert.deepEqual(decide({ ...f, pr: behind }), { stage: 'HELD', action: { kind: 'none' } });
+    assert.equal(trainCandidate(f), false);
+  }
+  assert.equal(trainCandidate(facts({ ...reviewed, smokeNotApplicable: true })), true);
+  assert.deepEqual(decide(facts({ unlanded, ci: 'pending', pr: behind })), { stage: 'CI', action: { kind: 'none' } });
+  const red = decide(facts({ unlanded, ci: 'failure', pr: behind }));
+  assert.equal(red.action.kind === 'prompt' && red.action.id, 'msg_orch_4_ci_abc');
+  assert.equal(decide(facts({ unlanded, pr: { ...behind, draft: true } })).stage, 'WORKING');
+});
+test('an abandoned predecessor escalates a green PR and is named', () => {
+  const unlanded = [{ number: 2, abandoned: false, ready: true }, { number: 1, abandoned: true, ready: false }];
+  const d = decide(facts({ unlanded }));
+  assert.equal(d.stage, 'ESCALATED');
+  assert.equal(d.action.kind, 'escalate');
+  assert.match(d.action.kind === 'escalate' ? d.action.reason : '', /Predecessor #1 was abandoned.*removes "depends on #1"/);
+  // A conflicting PR gets no CI run, so waiting for green would stall it unseen.
+  const pr = { number: 5, head: 'abc', draft: false, merged: false, behind: false, conflict: true };
+  assert.deepEqual(decide(facts({ unlanded, ci: 'pending', pr })), d);
+  assert.equal(decide(facts({ unlanded, ci: 'pending' })).stage, 'CI');
+  const red = decide(facts({ unlanded, ci: 'failure', pr }));
+  assert.equal(red.action.kind === 'prompt' && red.action.id, 'msg_orch_4_ci_abc');
 });

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -465,6 +466,7 @@ test('merge prompt states the READY contract with review and smoke settled', asy
   assert.match(prompt, /review round and smoke PASS on an earlier head of this PR count after a base update/);
   assert.match(prompt, /readiness here is only the exact head, mergeability, and current-head CI/i);
   assert.doesNotMatch(prompt, /Reread live readiness/);
+  assert.match(prompt, /merge commit \(`gh pr merge --merge`\), never squash or rebase/);
 });
 test('start reuses exact branch, advances worker suffix, and resumes escalation', async () => {
   const f = fixture(); f.prs.get(1).draft = true; f.issues.get(1).labels = [{ name: 'orch:escalated' }];
@@ -3274,4 +3276,112 @@ test('progress wake is sent while a busy orchestrator defers its notice', async 
   assert.match(f.output.join('\n'), /#1 deferred: orchestrator busy msg_orch_1_no-progress_/);
   assert.equal(progressSends(f).length, 1);
   assert.equal(progressMarkers(f).length, 1);
+});
+
+// Issue #2 depends on #1; `admit` leaves #2 without a worktree, session or PR.
+function dependent(count = 2) {
+  const f = fixture(count);
+  f.issues.get(2).body += '\nBuild on it: depends on #1.';
+  return f;
+}
+function admit(count = 2) {
+  const f = dependent(count);
+  f.trees.splice(2, 1); f.sessions.splice(2, 1); f.prs.delete(2); f.issues.get(2).labels = [];
+  const created = () => f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create');
+  return { ...f, created, base: () => created()[0].args[created()[0].args.indexOf('--base-branch') + 1] };
+}
+const stackedText = /This Issue depends on orch\/1, which is not merged; change only this Issue's scope; merge origin\/orch\/1 in when it moves; do not merge origin\/main before orch\/1 is merged\./;
+
+test('start stacks a new worktree on the one predecessor with a non-draft PR, else on main', async () => {
+  const stacked = admit();
+  await stacked.runner.start(2, v2Model);
+  assert.equal(stacked.base(), 'origin/orch/1');
+  const fetch = stacked.calls.findIndex(c => c.file === 'git' && c.args.join(' ') === 'fetch origin orch/1');
+  assert.ok(fetch >= 0 && fetch < stacked.calls.indexOf(stacked.created()[0]));
+  assert.match(stacked.inboxes.get('ses_orch_2')![0].text, stackedText);
+  await stacked.runner.start(2, v2Model);
+  assert.match(stacked.inboxes.get('ses_orch_2_2')![0].text, stackedText);
+
+  for (const landed of [
+    (f: ReturnType<typeof admit>) => { f.prs.get(1).merged_at = 'now'; },
+    (f: ReturnType<typeof admit>) => { f.prs.delete(1); f.issues.get(1).state = 'closed'; },
+  ]) {
+    const f = admit(); landed(f);
+    await f.runner.start(2, v2Model);
+    assert.equal(f.base(), 'origin/main');
+    assert.doesNotMatch(f.inboxes.get('ses_orch_2')![0].text, /is not merged/);
+  }
+});
+test('start refuses a blocked new worktree before any effect, never an existing one', async () => {
+  for (const [blocked, named] of [
+    [(f: ReturnType<typeof admit>) => { f.prs.get(1).draft = true; }, /#1 \(open, no non-draft PR\)/],
+    [(f: ReturnType<typeof admit>) => { f.prs.delete(1); }, /#1 \(open, no non-draft PR\)/],
+    [(f: ReturnType<typeof admit>) => { f.issues.get(2).body += ' depends on #3'; }, /#1 \(open, PR ready\), #3/],
+    [(f: ReturnType<typeof admit>) => { f.issues.get(1).state = 'closed'; f.prs.get(1).state = 'closed'; }, /#1 \(abandoned\)/],
+  ] as const) {
+    const f = admit(3); blocked(f);
+    await assert.rejects(f.runner.start(2, v2Model), named);
+    assert.equal(f.created().length, 0);
+    assert.ok(!f.sessions.some(s => s.id.startsWith('ses_orch_2')));
+    assert.deepEqual(f.issues.get(2).labels, []);
+    assert.ok(!f.calls.some(c => c.file === 'gh' && c.args.includes('POST')));
+  }
+  const f = dependent(); f.prs.get(1).draft = true; f.prs.get(2).draft = true;
+  await f.runner.start(2, v2Model);
+  assert.doesNotMatch(f.inboxes.get('ses_orch_2_2')![0].text, /is not merged/);
+});
+test('a dependent PR is held until the predecessor lands, then reviewed on the next tick', async () => {
+  const f = dependent();
+  f.issues.get(1).labels = []; f.prs.get(2).mergeable = false;
+  const reviews = () => (f.comments.get(102) ?? []).filter(c => c.body.startsWith('orch-review')).length;
+  await f.runner.tick(false, epoch);
+  assert.match(f.output.join('\n'), /#2 HELD \{"kind":"none"\} waits for predecessor #1/);
+  assert.equal(reviews(), 0); assert.equal(f.statuses.size, 0);
+  assert.equal(f.inboxes.get('ses_orch_2'), undefined);
+  f.prs.get(1).merged_at = 'now'; f.prs.get(1).state = 'closed'; f.prs.get(2).mergeable = true;
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(reviews(), 1);
+});
+test('an abandoned predecessor escalates once; without the depends-on text the flow resumes', async () => {
+  const f = dependent();
+  f.issues.get(1).labels = []; f.issues.get(1).state = 'closed'; f.prs.get(1).state = 'closed';
+  const escalations = () => (f.comments.get(2) ?? []).filter(c => c.body.startsWith('orch-escalation'));
+  await f.runner.tick(false, epoch);
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(escalations().length, 1);
+  assert.match(escalations()[0].body, /Predecessor #1 was abandoned/);
+  assert.deepEqual(f.issues.get(2).labels, [{ name: 'orch:escalated' }]);
+  f.issues.get(2).body = issueBody; f.issues.get(2).labels = [{ name: 'orch:active' }];
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal((f.comments.get(102) ?? []).filter(c => c.body.startsWith('orch-review')).length, 1);
+  assert.equal(escalations().length, 1);
+});
+test('the queue notice lists a dependent Issue once its predecessor PR leaves draft', async () => {
+  const f = fixture();
+  f.issues.set(7, { number: 7, title: 'Next', state: 'open', body: 'depends on #1', labels: [{ name: 'orch:ready' }] });
+  const queued = () => (f.inboxes.get('ses_orchestrator') ?? []).filter(m => m.text.startsWith('orch-notify #0 queue'));
+  f.prs.get(1).draft = true;
+  await f.runner.tick(false, epoch);
+  assert.equal(queued().length, 0);
+  f.prs.get(1).draft = false;
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.match(queued()[0].text, /#7 Next/);
+  // An abandoned predecessor stays listed, so `start` can name it.
+  f.issues.get(1).state = 'closed'; f.prs.get(1).state = 'closed'; f.issues.get(1).labels = [];
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal(queued().length, 2);
+});
+test('after a merge commit of the predecessor, the review diff holds only the dependent files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-stack-'));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8' });
+  const commit = (file: string) => { writeFileSync(join(dir, file), file); git('add', file); git('commit', '-qm', file); };
+  try {
+    git('init', '-qb', 'main'); commit('base');
+    git('checkout', '-qb', 'orch/1'); commit('predecessor');
+    git('checkout', '-qb', 'orch/2'); commit('dependent');
+    git('checkout', '-q', 'orch/1'); commit('predecessor-later');
+    git('checkout', '-q', 'main'); commit('main-moved');
+    git('merge', '-q', '--no-ff', '-m', 'merge', 'orch/1');
+    assert.equal(git('diff', '--name-only', 'main...orch/2'), 'dependent\n');
+  } finally { rmSync(dir, { recursive: true }); }
 });

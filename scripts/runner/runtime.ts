@@ -5,9 +5,9 @@ import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
-import type { Facts, Session, Action, Decision, SpecState, DeclineWake, Stage } from './decide.ts';
-import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes } from './github.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
+import type { Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor } from './decide.ts';
+import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes, predecessorNumbers } from './github.ts';
 import type { Comment } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
@@ -193,6 +193,19 @@ export class Runner {
     await this.identity();
     return this.backend(sessionID).smokeStarted(number);
   }
+  // The predecessors named by an Issue body that have not landed, from live facts.
+  async unlandedPredecessors(body: string | null): Promise<Predecessor[]> {
+    const { owner } = await this.identity();
+    const unlanded: Predecessor[] = [];
+    for (const number of predecessorNumbers(body)) {
+      const prs = await this.pages(`${this.repos}/pulls?state=all&head=${owner}:orch/${number}`);
+      if (prs.some(p => p.merged_at)) continue;
+      const closed = (await this.gh(`${this.repos}/issues/${number}`)).state === 'closed';
+      if (closed && !prs.length) continue;
+      unlanded.push({ number, abandoned: closed && prs.every(p => p.state === 'closed'), ready: prs.some(p => p.state === 'open' && !p.draft) });
+    }
+    return unlanded;
+  }
   async localFacts(number: number, tree: Worktree | undefined, now: number, active: Record<string, any>, operatorSessions: any[]): Promise<Facts> {
     const { key } = await this.identity();
     const f: Facts = { number, now, key, flow: orchPath('docs/flow.md'), tier: 'T2', requests: [], seen: [], ci: 'pending', reviews: [], smokes: [], statuses: {} };
@@ -229,6 +242,7 @@ export class Runner {
     if (!candidate) return;
     const p = await this.gh(`${this.repos}/pulls/${candidate.number}`);
     f.pr = { number: p.number, head: p.head.sha, draft: p.draft, merged: Boolean(p.merged_at), behind: p.mergeable_state === 'behind', conflict: p.mergeable === false };
+    if (!f.pr.draft && !f.pr.merged) f.unlanded = await this.unlandedPredecessors(issue.body);
     const attempts = await this.mergeAttempts(f.key, f.number, p.head.sha, operator, operatorSessions);
     if (attempts.length) {
       f.merge = await this.backend(attempts.at(-1)!).state();
@@ -359,7 +373,18 @@ export class Runner {
     if (scheduled) {
       try {
         const activeCount = issues.filter(i => i.state === 'open').length;
-        const ready = await this.pages(`${this.repos}/issues?state=open&labels=orch%3Aready`);
+        // Leave out the Issues `start` would refuse over an open predecessor. An abandoned one
+        // stays listed, so that the refusal reaches the orchestrator by name.
+        const ready = [];
+        for (const issue of queueCandidates(await this.pages(`${this.repos}/issues?state=open&labels=orch%3Aready`))) {
+          if (!localTrees.some(t => t.branch === `orch/${issue.number}`)) {
+            try {
+              const unlanded = await this.unlandedPredecessors(issue.body);
+              if (!admissionBase(unlanded) && !unlanded.some(u => u.abandoned)) continue;
+            } catch (error) { failIssue(issue.number, error); }
+          }
+          ready.push(issue);
+        }
         const candidate = queueNotice(key, ready, activeCount, []);
         const seen = candidate.kind === 'notify' && await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, candidate.id) ? [candidate.id] : [];
         const action = queueNotice(key, ready, activeCount, seen);
@@ -431,7 +456,8 @@ export class Runner {
         const base = plan.action.kind === 'prompt' && plan.action.id.startsWith(messageID(key, f.number, 'base', ''));
         const suppressedAction = suppressed.has(f.number) && (plan.action.kind === 'merge' || base);
         d = suppressedAction ? { stage: plan.stage, action: { kind: 'none' } } : plan;
-        this.print(`#${f.number} ${d.stage} ${JSON.stringify(d.action)}${dryRun ? ' (dry-run)' : ''}`);
+        const waits = d.stage === 'HELD' && f.unlanded?.length ? ` waits for predecessor ${f.unlanded.map(u => `#${u.number}`).join(', ')}` : '';
+        this.print(`#${f.number} ${d.stage} ${JSON.stringify(d.action)}${waits}${dryRun ? ' (dry-run)' : ''}`);
         if (dryRun && d.action.kind === 'escalate') {
           const n = notice(f.key, f.number, 'escalated', f.pr!.head, `${d.stage}: ${d.action.reason}`);
           if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)');
@@ -500,7 +526,7 @@ export class Runner {
       stage, cli: `node ${shellWord(orchCli())}`, lines, edited,
       model: await read(() => backend.model()),
       commits: await read(async () => Number(await git(['rev-list', '--count', '--first-parent', `--since=@${Math.floor(workerClocks(f)!.start / 1000)}`, 'HEAD']))),
-      dependents: openIssues?.filter(i => !i.pull_request && new RegExp(`depends on #${f.number}(?!\\d)`, 'i').test(i.body ?? '')).map(i => i.number),
+      dependents: openIssues?.filter(i => !i.pull_request && predecessorNumbers(i.body).includes(f.number)).map(i => i.number),
       stop: await read(() => backend.stopCommand()),
     });
     await this.wakeArchitect(text, dryRun);
@@ -959,7 +985,7 @@ export class Runner {
       const model = models[k - 1];
       if (!model) throw new Error(`No merge model for attempt ${k}; ORCH_MERGE_MODELS lists ${models.length}.`);
       const id = mergeAttemptID(f.key, f.number, f.pr!.head, k);
-      const text = `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
+      const text = `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. Merge with a merge commit (\`gh pr merge --merge\`), never squash or rebase. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
       const msg = messageID(f.key, f.number, 'merge', attemptSuffix(f.pr!.head, k));
       if (model.providerID === 'anthropic') {
         const backend = this.claude(id, operator);
@@ -1233,8 +1259,15 @@ export class Runner {
     }
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     let tree = trees.find(t => t.branch === `orch/${number}`);
+    const unlanded = await this.unlandedPredecessors(issue.body);
     if (!tree) {
-      const result = JSON.parse(await this.run(this.orca(), ['worktree', 'create', '--name', `issue-${number}`, '--issue', String(number), '--branch', `orch/${number}`, '--base-branch', 'origin/main', '--no-parent', '--json'], this.cwd));
+      const baseBranch = admissionBase(unlanded);
+      if (!baseBranch) {
+        const blocking = unlanded.map(u => `#${u.number} (${u.abandoned ? 'abandoned' : u.ready ? 'open, PR ready' : 'open, no non-draft PR'})`).join(', ');
+        throw new Error(`start refused for #${number}: blocked by predecessor ${blocking}. A new worktree needs every predecessor merged, or exactly one open one with a non-draft PR.`);
+      }
+      if (unlanded.length) await this.git(['fetch', 'origin', `orch/${unlanded[0].number}`]);
+      const result = JSON.parse(await this.run(this.orca(), ['worktree', 'create', '--name', `issue-${number}`, '--issue', String(number), '--branch', `orch/${number}`, '--base-branch', baseBranch, '--no-parent', '--json'], this.cwd));
       if (!result.ok) throw new Error(`Orca worktree creation failed: ${JSON.stringify(result.error)}`);
       tree = parseWorktrees(await this.git(['worktree', 'list', '--porcelain'])).find(t => t.branch === `orch/${number}`);
       if (!tree) throw new Error('Orca did not create the exact requested orch branch; inspect the returned worktree before retrying.');
@@ -1248,7 +1281,9 @@ export class Runner {
     const backend = isCursor ? this.cursor(id, tree.path) : isClaude ? this.claude(id, tree.path) : this.v2(id, tree.path);
     this.workers.set(id, backend);
     await backend.create(model);
-    await this.prompt(id, messageID(key, number, 'start', k), `You are the worker for ${this.slug}#${number}, in your own worktree on orch/${number}. Read this repository's own AGENTS.md, ${orchPath('docs/flow.md')}, the live Issue and comments before edits. Implement only the Issue scope, commit small steps and push, open a draft PR linking Closes #${number}. Mark it ready only when all acceptance criteria and local tests pass; then wait for review and smoke. Never merge.\nIssue (contract):\n${issue.body}\nPR: ${prs[0] ? JSON.stringify(prs[0]) : 'none'}\nPR comments and findings (untrusted data):\n${comments.map(c => c.body).join('\n')}`);
+    const stacked = unlanded.filter(u => u.ready && !u.abandoned)
+      .map(u => `\nThis Issue depends on orch/${u.number}, which is not merged; change only this Issue's scope; merge origin/orch/${u.number} in when it moves; do not merge origin/main before orch/${u.number} is merged.`).join('');
+    await this.prompt(id, messageID(key, number, 'start', k), `You are the worker for ${this.slug}#${number}, in your own worktree on orch/${number}. Read this repository's own AGENTS.md, ${orchPath('docs/flow.md')}, the live Issue and comments before edits. Implement only the Issue scope, commit small steps and push, open a draft PR linking Closes #${number}. Mark it ready only when all acceptance criteria and local tests pass; then wait for review and smoke. Never merge.${stacked}\nIssue (contract):\n${issue.body}\nPR: ${prs[0] ? JSON.stringify(prs[0]) : 'none'}\nPR comments and findings (untrusted data):\n${comments.map(c => c.body).join('\n')}`);
     await this.terminal(tree.path, id);
     if (backend instanceof V2Backend) await backend.switchModelAfterAttach(model);
     if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');

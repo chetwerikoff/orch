@@ -28,6 +28,7 @@ export type Facts = {
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
+  unlanded?: Predecessor[];
   statuses: Record<string, string>; escalated?: boolean; mergeGate?: boolean; mergeReleases?: string[]; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
   findingsComments?: FindingsComment[]; decisions?: DecisionComment[]; architectWakes?: string[];
   spec?: SpecState;
@@ -86,8 +87,21 @@ export function orchestratorWakeText(w: OrchestratorWake): string {
     : `orch-notify #0 orchestrator-${w.kind} ${w.session}; next: orchestrator-start`;
 }
 export type QueueIssue = { number: number; title: string; state: string; labels: { name: string }[]; pull_request?: unknown };
+// A predecessor that has not landed (docs/flow.md, Dependent Issues); `ready` means it has a non-draft open PR.
+export type Predecessor = { number: number; abandoned: boolean; ready: boolean };
+// The base of a new worker worktree, or `undefined` when `start` must refuse it.
+export function admissionBase(unlanded: Predecessor[]): string | undefined {
+  if (!unlanded.length) return 'origin/main';
+  const [only, ...more] = unlanded;
+  return !more.length && !only.abandoned && only.ready ? `origin/orch/${only.number}` : undefined;
+}
+
+export function queueCandidates<T extends QueueIssue>(issues: T[]): T[] {
+  return issues.filter(i => i.state === 'open' && !i.pull_request && i.labels.some(l => l.name === 'orch:ready') && !i.labels.some(l => ['orch:active', 'orch:escalated'].includes(l.name)));
+}
+
 export function queueNotice(key: string, issues: QueueIssue[], activeCount: number, seen: string[]): Action {
-  const ready = issues.filter(i => i.state === 'open' && !i.pull_request && i.labels.some(l => l.name === 'orch:ready') && !i.labels.some(l => ['orch:active', 'orch:escalated'].includes(l.name))).sort((a, b) => a.number - b.number);
+  const ready = queueCandidates(issues).sort((a, b) => a.number - b.number);
   if (!ready.length) return { kind: 'none' };
   const n = notice(key, 0, 'queue', `${ready.map(i => i.number).join('-')}_a${activeCount}`, ready.map(i => `#${i.number} ${i.title}`).join('; '));
   return seen.includes(n.id) ? { kind: 'none' } : n;
@@ -481,9 +495,13 @@ export function decide(f: Facts): Decision {
       : out('WORKING');
   } else {
     analysis = analyzeDeclines(f);
-    if (f.ci !== 'success' && p.conflict) d = base();
+    const blocker = f.unlanded?.find(u => u.abandoned) ?? f.unlanded?.[0];
+    // Merging main before the predecessor lands would put its code back into the review diff.
+    if (f.ci !== 'success' && p.conflict && !blocker) d = base();
     else if (f.ci === 'failure') d = prompt('FIXING', 'ci', `Fix failing CI on PR #${p.number}, head ${p.head}; push the fix.${failures ? `\n${failures}` : ''}`);
+    else if (blocker?.abandoned && (f.ci === 'success' || p.conflict)) d = out('ESCALATED', { kind: 'escalate', reason: `Predecessor #${blocker.number} was abandoned: the Issue is closed and its PRs were closed unmerged. The architect orders any rework, removes "depends on #${blocker.number}" from the Issue body, then resumes the Issue.` });
     else if (f.ci !== 'success') d = out('CI');
+    else if (blocker) d = out('HELD');
     else {
       const reviewers = f.tier === 'T3' ? ['gpt', 'opus'] : ['gpt'];
       const round = Math.max(0, ...f.reviews.map(r => r.round));
