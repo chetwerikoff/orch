@@ -5,7 +5,7 @@ import type { Transcript } from './backends.ts';
 import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
 import { parseStartArgs } from './start.ts';
-import { decide, noticeCandidates } from './decide.ts';
+import { decide, noticeCandidates, stepOf } from './decide.ts';
 import { cli } from './cli.ts';
 
 const directory = '/repo/issue-1';
@@ -329,4 +329,16 @@ test('v2UsageLimit counts provider.quota and provider.go-limit, not other provid
   assert.equal(v2UsageLimit('provider.go-limit'), true);
   assert.equal(v2UsageLimit('provider.timeout'), false);
   assert.equal(v2UsageLimit(undefined), false);
+});
+
+test('Claude step start is the newest runner prompt entry, also when a say is newest', async () => {
+  const f = fixture();
+  const b = f.backend();
+  const at = (id: string, timestamp: string) => ({ ...user(id), timestamp });
+  f.save([user('msg_orch_1_start_1', 'orch-worker-model: anthropic/sonnet#high'), at('msg_orch_1_ci_abc', '2026-11-07T01:00:00Z'), assistant('working'),
+    { type: 'user', timestamp: '2026-11-07T01:30:00Z', message: { content: [{ type: 'tool_result', content: 'orch-msg: msg_orch_1_base_x' }] } },
+    at('msg_orch_1_say_1', '2026-11-07T02:00:00Z')]);
+  assert.deepEqual(stepOf('orch', 1, await b.messages()), { prompt: { id: 'msg_orch_1_ci_abc', at: Date.parse('2026-11-07T01:00:00Z') }, others: 1, newest: Date.parse('2026-11-07T02:00:00Z') });
+  assert.equal(await b.model(), 'anthropic/sonnet#high');
+  assert.equal(await b.stopCommand(), `systemctl --user stop ${b.unit}`);
 });

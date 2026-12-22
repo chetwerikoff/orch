@@ -1,4 +1,4 @@
-import type { Review, Smoke, Facts, SpecReview, SpecEditor, SpecLens, SpecState, Finding, FindingsComment, DispositionLine, DecisionComment } from './decide.ts';
+import type { Review, Smoke, Facts, SpecReview, SpecEditor, SpecLens, SpecState, Finding, FindingsComment, DispositionLine, DecisionComment, ProgressWake } from './decide.ts';
 
 export type Comment = { body: string; user?: { login: string }; author_association?: string; id?: number; created_at?: string };
 export const authorizedComment = (c: Comment) => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association ?? '');
@@ -118,6 +118,16 @@ export function parseArchitectWakeBases(comments: Comment[]): string[] {
   return comments.filter(authorizedComment).flatMap(c => {
     const match = /^orch-architect-wake (\S+)$/.exec((c.body ?? '').trim());
     return match ? [match[1]] : [];
+  });
+}
+
+export function parseProgressWakes(comments: Comment[]): ProgressWake[] {
+  return comments.filter(authorizedComment).flatMap(c => {
+    const lines = (c.body ?? '').trim().split(/\r?\n/);
+    const field = (name: string) => lines.find(l => l.startsWith(`${name}: `))?.slice(name.length + 2);
+    const head = field('head'), step = field('step');
+    if (lines[0] !== 'orch-progress-wake' || !head || !step) return [];
+    return [{ head, step, headClock: Number(field('head-clock') ?? 0), stepClock: Number(field('step-clock') ?? 0) }];
   });
 }
 

@@ -8,7 +8,7 @@ import { Runner, parseWorktrees, runCommand } from './runtime.ts';
 import { claudeUUID } from './backends.ts';
 import type { Run } from './runtime.ts';
 import { parseComments, mergeReleases, ciState, ciFacts, reviewerResult, tierOf, smokeNotApplicable } from './github.ts';
-import { decide, trainCandidate } from './decide.ts';
+import { decide, trainCandidate, stepOf } from './decide.ts';
 import { trainBranchName } from './train.ts';
 import { facts } from './decide.test.ts';
 import { parseStartArgs } from './start.ts';
@@ -51,6 +51,9 @@ function fixture(count = 1, origin = orchOrigin) {
   const live: Record<string, any> = {};
   const forms = new Map<string, any[]>(), permissions = new Map<string, any[]>();
   const trees = [{ path: main, branch: 'main', head: base }];
+  // Delivered V2 user messages in chronological order, and the worker worktree's local state.
+  const history = new Map<string, { id: string; time: { created: number } }[]>();
+  const local: { numstat: string; tracked: string[]; untracked: string[]; commits: number; unreadable?: boolean } = { numstat: '', tracked: [], untracked: [], commits: 0 };
   const pendingTerminalResets = new Map<string, number>();
   let terminalResetPolls = 0;
   const commits = new Map<string, { parents: string[]; time: number }>([[base, { parents: [], time: epoch }]]);
@@ -84,6 +87,12 @@ function fixture(count = 1, origin = orchOrigin) {
       throw new Error(`fake git: unknown object ${ref}`);
     };
     if (file === 'git') {
+      if (args[0] === '--no-optional-locks') {
+        if (local.unreadable) throw new Error('fake git: unreadable');
+        if (args[1] === 'rev-list') return `${local.commits}\n`;
+        if (args[1] === 'ls-files') return local.untracked.map(p => `${p}\0`).join('');
+        return args.includes('--numstat') ? local.numstat : local.tracked.map(p => `${p}\0`).join('');
+      }
       if (args[0] === 'remote') return `${origin}\n`;
       if (args[0] === 'worktree') {
         if (args[1] === 'add') { const dir = args.at(-2)!; heads.set(dir, resolve(args.at(-1)!)); return ''; }
@@ -195,6 +204,7 @@ function fixture(count = 1, origin = orchOrigin) {
       if (op === 'session.message.get') return messages.get(params.sessionID)?.has(params.messageID) ? json({ data: { id: params.messageID } }) : fail('MessageNotFoundError');
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
       if (op === 'session.message.list' && params.limit === '1' && !params.type) return json({ data: lastMessages.has(params.sessionID) ? [lastMessages.get(params.sessionID)] : [], cursor: {} });
+      if (op === 'session.message.list' && params.type === 'user' && history.has(params.sessionID)) return json({ data: [...history.get(params.sessionID)!].reverse(), cursor: {} });
       if (op === 'session.message.list') return json({ data: params.type === 'idle' ? idleMessages : [...(messages.get(params.sessionID) ?? [])].map(id => ({ id })), cursor: {} });
       if (op === 'session.form.list') return json({ data: forms.get(params.sessionID) ?? [] });
       if (op === 'session.permission.list') return json({ data: permissions.get(params.sessionID) ?? [] });
@@ -271,7 +281,7 @@ function fixture(count = 1, origin = orchOrigin) {
     throw new Error(`Unhandled fake command ${file} ${args.join(' ')}`);
   };
   const runner = new Runner(main, { ...modelEnv, ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
-  return { project, runner, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
+  return { project, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
     commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; },
     delayTerminalReset: (polls: number) => { terminalResetPolls = polls; } };
 }
@@ -3063,4 +3073,103 @@ test('runtime keeps a missing disposition and its reviewed-head prompt after a p
   assert.match(f.output.join('\n'), /#1 HELD \{"kind":"none"\}/);
   assert.equal(architectSends(f).length, 1);
   assert.match(architectSends(f)[0].args.at(-1)!, /PR #101.*basis 10.*gpt F1 P1 no disposition/);
+});
+
+const wakeMinute = (minutes: number) => epoch + minutes * 60_000;
+const progressSends = (f: ReturnType<typeof fixture>) => architectSends(f).map(c => c.args.at(-1)!).filter(t => / progress /.test(t));
+const progressMarkers = (f: ReturnType<typeof fixture>) => (f.comments.get(1) ?? []).map(c => c.body).filter((b: string) => b.startsWith('orch-progress-wake'));
+function longWorker() {
+  const f = fixture();
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.history.set('ses_orch_1', [{ id: 'msg_orch_1_start_1', time: { created: epoch } }]);
+  return f;
+}
+
+test('progress wake: 60 then 120 minutes, once each with a marker, whatever the orchestrator does', async () => {
+  const f = longWorker();
+  await f.runner.tick(false, wakeMinute(55));
+  assert.deepEqual(progressSends(f), []);
+  assert.ok(!f.calls.some(c => c.file === 'gh' && c.args.some(a => /\/issues\/1\/comments/.test(a))), 'comments are read only once a threshold passed');
+  await f.runner.tick(false, wakeMinute(60));
+  await f.runner.tick(false, wakeMinute(65));
+  assert.equal(progressSends(f).length, 1);
+  assert.deepEqual(progressMarkers(f), [`orch-progress-wake\nhead: ${sha}\nstep: msg_orch_1_start_1\nhead-clock: 60`]);
+  // Head and step due together: one wake, one marker covering both.
+  await f.runner.tick(false, wakeMinute(120));
+  assert.equal(progressSends(f).length, 2);
+  assert.equal(progressMarkers(f)[1], `orch-progress-wake\nhead: ${sha}\nstep: msg_orch_1_start_1\nhead-clock: 120\nstep-clock: 120`);
+  assert.ok((f.inboxes.get('ses_orchestrator') ?? []).some(m => /no-progress/.test(m.id)), 'orchestrator notices are still queued');
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+});
+
+test('progress wake: a say does not move the clock; a new runner prompt restarts it', async () => {
+  const f = longWorker();
+  f.history.get('ses_orch_1')!.push({ id: 'msg_orch_1_say_1', time: { created: wakeMinute(40) } });
+  await f.runner.tick(false, wakeMinute(60));
+  assert.match(progressSends(f)[0], /head clock 60m, step clock 60m.*other messages since step start 1, newest /);
+  f.history.get('ses_orch_1')!.push({ id: `msg_orch_1_ci_${sha}`, time: { created: wakeMinute(70) } });
+  await f.runner.tick(false, wakeMinute(125));
+  assert.equal(progressSends(f).length, 1);
+  await f.runner.tick(false, wakeMinute(130));
+  assert.equal(progressSends(f).length, 2);
+  assert.match(progressMarkers(f)[1], new RegExp(`step: msg_orch_1_ci_${sha}\nhead-clock: 60$`));
+});
+
+test('progress wake: a failed send is retried, a failed marker post resends, a marked wake is not repeated', async () => {
+  const f = longWorker();
+  const run = f.runner.run;
+  let failSend = true, failMarker = true;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (failSend && file === '/orca-cli' && args[1] === 'send') { failSend = false; throw new Error('send failed'); }
+    if (failMarker && file === 'gh' && args.some(a => a.startsWith('body=orch-progress-wake'))) { failMarker = false; throw new Error('post failed'); }
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, wakeMinute(60)), false);
+  assert.deepEqual(progressMarkers(f), []);
+  assert.equal(await f.runner.tick(false, wakeMinute(65)), false);
+  assert.equal(progressSends(f).length, 1);
+  assert.equal(await f.runner.tick(false, wakeMinute(70)), true);
+  assert.equal(progressSends(f).length, 2);
+  assert.equal(progressMarkers(f).length, 1);
+  // A restarted runner reads the marker.
+  const restarted = new Runner(main, f.runner.env, run, () => {});
+  await restarted.tick(false, wakeMinute(75));
+  assert.equal(progressSends(f).length, 2);
+});
+
+test('progress wake text: one line with the facts and the stop command before start; unreadable facts are unknown', async () => {
+  const f = longWorker();
+  const dir = mkdtempSync(join(tmpdir(), 'orch-wake-'));
+  try {
+    writeFileSync(join(dir, 'new.ts'), 'a\nb\nc');
+    writeFileSync(join(dir, 'blob.bin'), Buffer.from([0, 10, 10]));
+    f.trees[1].path = dir;
+    f.sessions[1].location.directory = dir;
+    f.sessions[1].model = v2Model;
+    Object.assign(f.local, { numstat: '10\t2\ttracked.ts\n-\t-\timage.png\n', tracked: ['gone.ts'], untracked: ['new.ts', 'blob.bin'], commits: 2 });
+    f.issues.set(7, { number: 7, state: 'open', body: 'depends on #1', labels: [] });
+    f.issues.set(8, { number: 8, state: 'open', body: 'depends on #11', labels: [] });
+    await f.runner.tick(false, wakeMinute(60));
+    const [text] = progressSends(f);
+    assert.doesNotMatch(text, /\n/);
+    assert.match(text, /^orch-notify #1 progress T2 \S+ worker ses_orch_1 model openai\/gpt-6\.1-sol#medium; /);
+    assert.match(text, /step start \d{4}-.*; uncommitted lines 15, last edit \d{4}-[^;]*; commits since step start 2; other messages since step start 0; dependent Issues #7;/);
+    assert.match(text, /cli\.ts say 1 --now "<text>"/);
+    assert.match(text, /opencode2 api POST \/api\/session\/ses_orch_1\/interrupt first, then node \S+cli\.ts start 1 --model <model>/);
+    assert.doesNotMatch(progressMarkers(f)[0], /\/|opencode2|new\.ts/);
+    f.local.unreadable = true;
+    f.history.delete('ses_orch_1');
+    f.comments.delete(1);
+    await f.runner.tick(false, wakeMinute(65));
+    assert.match(progressSends(f)[1], /step start unknown; uncommitted lines unknown, last edit unknown; commits since step start unknown;/);
+    assert.match(progressMarkers(f)[0], /\nstep: ses_orch_1\n/);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('V2 step start reads delivered messages only, past a newer say', async () => {
+  const f = fixture();
+  await f.runner.identity();
+  f.history.set('ses_orch_1', [{ id: 'msg_orch_1_start_1', time: { created: 1 } }, { id: 'msg_orch_1_say_2', time: { created: 2 } }]);
+  f.inboxes.set('ses_orch_1', [{ id: `msg_orch_1_ci_${sha}`, time: { created: 3 } }]);
+  assert.deepEqual(stepOf('orch', 1, await f.runner.v2('ses_orch_1').messages(1)), { prompt: { id: 'msg_orch_1_start_1', at: 1 }, others: 1, newest: 2 });
 });

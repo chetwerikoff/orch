@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus } from './decide.ts';
-import type { Facts, SpecState, Review, DispositionLine } from './decide.ts';
+import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressMarker } from './decide.ts';
+import type { Facts, SpecState, Review, DispositionLine, ProgressWake } from './decide.ts';
 import { parseSpecEditorMessage, parseSpecLensMessage } from './decide.ts';
-import { reviewFindings, parseFindingsComments, parseDecisions } from './github.ts';
+import { reviewFindings, parseFindingsComments, parseDecisions, parseProgressWakes } from './github.ts';
 
 export function facts(patch: Partial<Facts> = {}): Facts {
   return { number: 4, now: 30 * 60_000, key: 'orch', flow: '/orch/docs/flow.md', tier: 'T2', requests: [], seen: [], ci: 'success', reviews: [], smokes: [], statuses: {},
@@ -719,4 +719,73 @@ test('a push keeps an outstanding fix order until a newer disposition line arriv
     findingsComments: [...fixedComment, ...declinedComment(21, 3, 'gpt F1 P2: fixed')],
   };
   assert.deepEqual(decide(cleared), { stage: 'READY', action: { kind: 'merge' } });
+});
+
+const min = 60_000;
+// An active worker created at 0 whose step started at `start` and whose HEAD is from `commit`.
+const clocked = (now: number, start: number, commit = 0, patch: Partial<Facts> = {}) => facts({ now: now * min, commitTime: commit * min,
+  worker: { id: 'ses_orch_4', active: true, created: 0 }, step: { prompt: { id: `msg_orch_4_start_${start}`, at: start * min }, others: 0 }, ...patch });
+const progressNotice = (f: Facts) => noticeCandidates(f).find(n => n.kind === 'no-progress');
+
+test('#1237: an old commit and a fresh runner prompt give no notice and no wake; each new prompt restarts both', () => {
+  const fresh = clocked(305, 300);
+  assert.equal(progressNotice(fresh), undefined);
+  assert.equal(progressWake(fresh, []), undefined);
+  const first = progressNotice(clocked(320, 300))!;
+  const again = progressNotice(clocked(420, 400))!;
+  assert.notEqual(first.id, again.id);
+  const sent: ProgressWake[] = [progressWake(clocked(360, 300), [])!];
+  assert.deepEqual(sent[0], { head: 'abc', step: 'msg_orch_4_start_300', headClock: 60 });
+  assert.equal(progressWake(clocked(365, 300), sent), undefined);
+  assert.equal(progressWake(clocked(460, 400), sent)?.headClock, 60);
+});
+
+test('#1247: head wakes at 60 and 120 minutes, notices say what is due, and only the highest passed threshold is sent', () => {
+  assert.doesNotMatch(progressNotice(clocked(20, 0))!.text, /due/);
+  assert.match(progressNotice(clocked(40, 0))!.text, /40 minutes without a new head; an order is due$/);
+  assert.match(progressNotice(clocked(60, 0))!.text, /an order is due; an architect wake is due$/);
+  assert.equal(progressWake(clocked(59, 0), []), undefined);
+  const sixty = progressWake(clocked(60, 0), [])!;
+  assert.equal(sixty.headClock, 60);
+  assert.equal(progressWake(clocked(115, 0), [sixty]), undefined);
+  assert.deepEqual(progressWake(clocked(120, 0), [sixty]), { head: 'abc', step: 'msg_orch_4_start_0', headClock: 120, stepClock: 120 });
+  // Passed unsent: one wake with the highest threshold of each clock.
+  const late = progressWake(clocked(250, 0), [])!;
+  assert.deepEqual([late.headClock, late.stepClock], [120, 240]);
+  assert.equal(progressWake(clocked(300, 0), [late]), undefined);
+});
+
+test('a new head resets only the head clock; a worker committing every 30 minutes gets step wakes', () => {
+  const sent: ProgressWake[] = [];
+  const seen: string[] = [];
+  for (let now = 0; now <= 300; now += 5) {
+    const wake = progressWake(clocked(now, 0, now - now % 30, { localHead: `head${Math.floor(now / 30)}` }), sent);
+    if (wake) { sent.push(wake); seen.push(`${now}:${wake.headClock ?? '-'}/${wake.stepClock ?? '-'}`); }
+  }
+  assert.deepEqual(seen, ['120:-/120', '240:-/240']);
+});
+
+test('no wake for a pending question, an idle worker, an escalated or merged Issue', () => {
+  assert.ok(progressWake(clocked(120, 0), []));
+  assert.equal(progressWake(clocked(120, 0, 0, { requests: [{ id: 'q', session: 'ses_orch_4', text: 'q' }] }), []), undefined);
+  assert.equal(progressWake(clocked(120, 0, 0, { worker: { id: 'ses_orch_4', active: false, created: 0 } }), []), undefined);
+  assert.equal(progressWake(clocked(120, 0, 0, { escalated: true }), []), undefined);
+  assert.equal(progressWake(clocked(120, 0, 0, { pr: { number: 5, head: 'abc', draft: false, merged: true, behind: false, conflict: false } }), []), undefined);
+});
+
+test('step start is the newest runner prompt, never a say; unknown falls back to worker creation', () => {
+  const at = (id: string, minute?: number) => ({ id, ...(minute === undefined ? {} : { at: minute * min }) });
+  assert.deepEqual(stepOf('orch', 4, [at('msg_orch_4_start_1', 1), at('msg_orch_4_ci_abc', 2), at('msg_orch_4_say_9', 40), at('msg_other', 41)]),
+    { prompt: { id: 'msg_orch_4_ci_abc', at: 2 * min }, others: 2, newest: 41 * min });
+  const unknown = stepOf('orch', 4, [at('msg_orch_4_start_1'), at('msg_orch_4_say_9', 40)]);
+  assert.deepEqual(unknown, { others: 1, newest: 40 * min });
+  const f = clocked(60, 0, 0, { step: unknown });
+  assert.equal(progressWake(f, [])?.step, 'ses_orch_4');
+});
+
+test('the marker round-trips, holds only IDs and numbers, and only authorized markers count', () => {
+  const wake = { head: 'abc', step: 'msg_orch_4_start_1', headClock: 60, stepClock: 120 };
+  assert.equal(progressMarker(wake), 'orch-progress-wake\nhead: abc\nstep: msg_orch_4_start_1\nhead-clock: 60\nstep-clock: 120');
+  assert.deepEqual(parseProgressWakes([{ body: progressMarker(wake), author_association: 'OWNER' }]), [wake]);
+  assert.deepEqual(parseProgressWakes([{ body: progressMarker(wake), author_association: 'NONE' }]), []);
 });

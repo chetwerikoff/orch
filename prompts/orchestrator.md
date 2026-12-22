@@ -53,9 +53,7 @@ rules do not settle go to the architect (duty 4).
      one order per head: commit the present state and push it to the draft PR now,
      then name the blocker and the remaining steps in a PR comment. Plain `say`
      waits for the end of the turn, so send the order with `say <N> --now`. No new
-     head at the next notice: escalate. The notice counts
-     from the last commit; when the runner gave the worker its current step later,
-     count from that prompt. Clean worktree and a test or smoke command still
+     head at the next notice: escalate. Clean worktree and a test or smoke command still
      running: let it finish.
    - Two steps you gave for the same problem without effect: escalate, no third
      attempt.

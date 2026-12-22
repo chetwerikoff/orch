@@ -6,6 +6,11 @@ export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'SPEC' | 
 export type Failure = { reason: string; limit: boolean };
 export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
 export type Request = { id: string; session: string; text: string };
+// One delivered user message to a worker; `at` is missing when its time cannot be read.
+export type WorkerMessage = { id: string; at?: number };
+// `prompt` is the step start: the newest runner prompt whose time could be read. `others`
+// counts the messages after that prompt (every non-runner message when there is none).
+export type Step = { prompt?: { id: string; at: number }; others: number; newest?: number };
 export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string; id?: number; created_at?: string };
 export type Finding = { reviewer: string; id: string; severity: string };
 export type DispositionLine = { reviewer: string; id: string; severity: string; kind: 'fixed' | 'declined'; reason?: string };
@@ -19,7 +24,7 @@ export type SpecUnit = { id: string; stage: 'editor' | 'lens'; round: number; ex
 export type SpecState = { reviews: SpecReview[]; editors: SpecEditor[]; lenses: SpecLens[]; round: number; unit?: SpecUnit };
 export type Facts = {
   number: number; now: number; key: string; flow: string; tier: 'T1' | 'T2' | 'T3';
-  worker?: Session; workerIDs?: string[]; workerFallback?: string; merge?: Session; mergeNext?: boolean; requests: Request[];
+  worker?: Session; step?: Step; workerIDs?: string[]; workerFallback?: string; merge?: Session; mergeNext?: boolean; requests: Request[];
   localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
@@ -88,8 +93,72 @@ export function queueNotice(key: string, issues: QueueIssue[], activeCount: numb
   return seen.includes(n.id) ? { kind: 'none' } : n;
 }
 
+// Any runner message ID for the Issue except `say`, which must not postpone a wake.
+export const isRunnerPrompt = (key: string, n: number, id: string) => id.startsWith(`msg_${key}_${n}_`) && !id.startsWith(messageID(key, n, 'say', ''));
+// `messages` are in chronological order.
+export function stepOf(key: string, n: number, messages: WorkerMessage[]): Step {
+  const i = messages.findLastIndex(m => isRunnerPrompt(key, n, m.id));
+  const prompt = messages[i];
+  const others = messages.slice(i + 1);
+  const times = others.flatMap(m => m.at === undefined ? [] : [m.at]);
+  return { ...(prompt?.at === undefined ? {} : { prompt: { id: prompt.id, at: prompt.at } }), others: others.length, ...(times.length ? { newest: Math.max(...times) } : {}) };
+}
+// The clocks of an active worker. Without a readable step prompt both start at worker creation.
+export function workerClocks(f: Pick<Facts, 'now' | 'worker' | 'step' | 'localHead' | 'commitTime'>) {
+  const w = f.worker;
+  if (!w?.active || !f.localHead || f.commitTime === undefined) return;
+  const start = f.step?.prompt?.at ?? w.created;
+  return { start, step: f.now - start, head: f.now - Math.max(start, f.commitTime) };
+}
+const headWakes = [60, 120], stepWakes = [120, 240];
+export type ProgressWake = { head: string; step: string; headClock?: number; stepClock?: number };
+// The architect wake due now: per clock the highest passed threshold, unless a sent wake
+// covers it (head clock: same head and step; step clock: same step).
+export function progressWake(f: Facts, sent: ProgressWake[]): ProgressWake | undefined {
+  const clocks = workerClocks(f);
+  if (!clocks || f.requests.length || f.escalated || f.pr?.merged) return;
+  const head = f.localHead!, step = f.step?.prompt?.id ?? f.worker!.id;
+  const due = (elapsed: number, thresholds: number[], covered: (s: ProgressWake) => number | undefined) => {
+    const passed = thresholds.filter(t => elapsed >= t * minute).at(-1);
+    return passed === undefined || sent.some(s => (covered(s) ?? 0) >= passed) ? undefined : passed;
+  };
+  const headClock = due(clocks.head, headWakes, s => s.head === head && s.step === step ? s.headClock : undefined);
+  const stepClock = due(clocks.step, stepWakes, s => s.step === step ? s.stepClock : undefined);
+  if (headClock === undefined && stepClock === undefined) return;
+  return { head, step, ...(headClock === undefined ? {} : { headClock }), ...(stepClock === undefined ? {} : { stepClock }) };
+}
+// IDs and numbers only: project repositories may be public.
+export const progressMarker = (w: ProgressWake) => [
+  'orch-progress-wake', `head: ${w.head}`, `step: ${w.step}`,
+  ...(w.headClock === undefined ? [] : [`head-clock: ${w.headClock}`]),
+  ...(w.stepClock === undefined ? [] : [`step-clock: ${w.stepClock}`]),
+].join('\n');
+// A fact left undefined could not be read.
+export type ProgressFacts = {
+  stage: Stage; cli: string; model?: string; lines?: number; edited?: number | 'none'; commits?: number; dependents?: number[]; stop?: string;
+};
+const known = (value: string | number | undefined) => value ?? 'unknown';
+const isoTime = (at: number | undefined) => at === undefined ? 'unknown' : new Date(at).toISOString();
+export function progressWakeText(f: Facts, p: ProgressFacts): string {
+  const clocks = workerClocks(f)!;
+  const minutes = (ms: number) => `${Math.floor(ms / minute)}m`;
+  const messages = !f.step ? 'unknown' : !f.step.others ? '0' : `${f.step.others}, newest ${isoTime(f.step.newest)}`;
+  const dependents = !p.dependents ? 'unknown' : p.dependents.map(n => `#${n}`).join(' ') || 'none';
+  return [
+    `orch-notify #${f.number} progress ${f.tier} ${p.stage} worker ${f.worker!.id} model ${known(p.model)}`,
+    `head clock ${minutes(clocks.head)}, step clock ${minutes(clocks.step)}, step start ${isoTime(f.step?.prompt?.at)}`,
+    `uncommitted lines ${known(p.lines)}, last edit ${typeof p.edited === 'number' ? isoTime(p.edited) : known(p.edited)}`,
+    `commits since step start ${known(p.commits)}`,
+    `other messages since step start ${messages}`,
+    `dependent Issues ${dependents}`,
+    `choose continue, narrow, split, change model or relaunch`,
+    `to steer: ${p.cli} say ${f.number} --now "<text>"`,
+    `to relaunch or change model: ${known(p.stop)} first, then ${p.cli} start ${f.number} --model <model>`,
+  ].join('; ').replace(/[\r\n]+/g, ' ');
+}
+
 // These candidates also drive the free, local/V2-only read schedule.
-export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'workerFallback' | 'localHead' | 'commitTime'>) {
+export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime'>) {
   const notices: { kind: string; key: string | number; text: string }[] = [];
   for (const r of f.requests) notices.push({ kind: 'asks', key: r.id, text: `${r.session}: ${r.text}` });
   const w = f.worker;
@@ -98,14 +167,17 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
     const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback}` : '';
     notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}` });
   }
-  if (w?.active && f.localHead && f.commitTime !== undefined) {
-    const periods = Math.floor((f.now - Math.max(f.commitTime, w.created)) / period);
-    if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${periods}`, text: `${w.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head` });
+  const clocks = workerClocks(f);
+  if (clocks) {
+    const periods = Math.floor(clocks.head / period);
+    const due = `${periods >= 2 ? '; an order is due' : ''}${periods >= 3 ? '; an architect wake is due' : ''}`;
+    // The step start is part of the ID: a new prompt on the same head restarts the periods.
+    if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_${periods}`, text: `${w!.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head${due}` });
   }
   return notices.map(n => ({ ...n, id: messageID(f.key, f.number, n.kind, n.key) }));
 }
 
-export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'workerFallback' | 'localHead' | 'commitTime' | 'seen'>): boolean {
+export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime' | 'seen'>): boolean {
   if (Math.floor(f.now / 60_000) % 5 === 0) return true;
   if (f.worker?.idle !== undefined && !f.worker.active && f.now >= f.worker.idle && f.now - f.worker.idle < 120_000) return true;
   return noticeCandidates(f).some(n => n.kind === 'asks' && !f.seen.includes(n.id));

@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readTranscript, stopUnit } from './backends.ts';
+import { readTranscript, stopUnit, workerModelLine } from './backends.ts';
 import type { ReadTranscript, Transcript, Wait, WorkerBackend } from './backends.ts';
 import { chatPattern } from './project.ts';
 import { isSmokeStart } from './decide.ts';
@@ -22,6 +22,17 @@ const messageID = (e: any) => {
   const prompt = text(e).replace(/^(?:<timestamp>[^\n]*<\/timestamp>\n)?<user_query>\n/, '');
   return /^orch-msg: ([^\n]+)(?:\n|$)/.exec(prompt)?.[1];
 };
+const months = 'JanFebMarAprMayJunJulAugSepOctNovDec';
+// `<timestamp>Saturday, Nov 7, 2026, 12:15 PM (UTC+7)</timestamp>`, minute precision.
+// `Date.parse` ignores the parenthesised offset, so it is applied here.
+export function promptTime(prompt: string): number | undefined {
+  const m = /^<timestamp>[^<\n]*?\b([A-Z][a-z]{2})[a-z]* (\d{1,2}), (\d{4}), (\d{1,2}):(\d{2}) ([AP])M \(UTC(?:([+-])(\d{1,2})(?::(\d{2}))?)?\)<\/timestamp>/.exec(prompt);
+  if (!m) return;
+  const month = months.indexOf(m[1]) / 3;
+  if (!Number.isInteger(month) || month < 0) return;
+  const offset = (m[7] === '-' ? -1 : 1) * (Number(m[8] ?? 0) * 60 + Number(m[9] ?? 0));
+  return Date.UTC(Number(m[3]), month, Number(m[2]), Number(m[4]) % 12 + (m[6] === 'P' ? 12 : 0), Number(m[5])) - offset * 60_000;
+}
 const firstUser = (t: Transcript) => t.entries.find(e => e.role === 'user');
 type Chat = { id: string; path: string; transcript: Transcript };
 
@@ -34,7 +45,7 @@ export class CursorBackend implements WorkerBackend {
   list: ListChats;
   project: string;
   bootstrap?: string;
-  model?: WorkerModel;
+  launchModel?: WorkerModel;
   orchestratorName?: string;
   constructor(name: string, key: string, directory: string, run: Run, read = readTranscript, home = homedir(), list = listChats, orchestratorName?: string) {
     this.name = name; this.key = key; this.directory = directory; this.run = run; this.read = read; this.list = list;
@@ -75,7 +86,7 @@ export class CursorBackend implements WorkerBackend {
   async create(model: WorkerModel) {
     if (model.variant) throw new Error('Cursor models do not accept #<variant>');
     await this.chat(); // Duplicate identities must fail even during creation.
-    this.model = model;
+    this.launchModel = model;
     const id = (await this.run('cursor-agent', ['create-chat'], this.directory)).trim();
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) throw new Error(`cursor-agent create-chat did not return a bare UUID: ${id}`);
     this.bootstrap = id;
@@ -87,6 +98,17 @@ export class CursorBackend implements WorkerBackend {
     }) ?? false;
   }
   async pendingRequests() { await this.chat(); return []; }
+  async messages() {
+    return ((await this.chat())?.transcript.entries ?? []).flatMap(e => {
+      const id = messageID(e), at = id ? promptTime(text(e)) : undefined;
+      return id ? [{ id, ...(at === undefined ? {} : { at }) }] : [];
+    });
+  }
+  async model() {
+    const t = (await this.chat())?.transcript;
+    return t ? workerModelLine(text(firstUser(t))) : undefined;
+  }
+  async stopCommand() { return `systemctl --user stop ${await this.unit()}`; }
   async state() {
     const t = (await this.chat())?.transcript;
     if (!t?.birthtime) throw new Error(`Missing Cursor transcript birth time for ${this.name}`);
@@ -97,7 +119,7 @@ export class CursorBackend implements WorkerBackend {
     if (await this.hasMessage(id)) return;
     const chat = await this.chat();
     const saved = chat && /^orch-worker-model: cursor\/([^\n]+)$/m.exec(text(firstUser(chat.transcript)));
-    const model = saved?.[1] ?? this.model?.id;
+    const model = saved?.[1] ?? this.launchModel?.id;
     if (!model) throw new Error(`Missing orch-worker-model for ${this.name}; inspect the Cursor transcript.`);
     const instructions = chat ? '' : `orch-worker: ${this.name}\norch-worker-model: cursor/${model}\n`;
     await this.run('systemd-run', ['--user', '--collect', '--unit', await this.unit(), '--expand-environment=no', '--setenv=PATH', '--working-directory', this.directory,
