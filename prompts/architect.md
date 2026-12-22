@@ -37,9 +37,9 @@ project's own `AGENTS.md` owns project rules.
      architect. An orchestrator escalates it to its own project architect
      (orchestrator duty 4); that architect logs it and wakes the orch architect
      with
-     `"$ORCA_CLI_COMMAND" terminal send --terminal "$ORCH_ARCHITECT_TERMINAL" --enter --text "<log line>"`,
-     both values from `~/.config/orch/orch.env` (the runner's transport; never
-     bare `orca`). In the orch project the orchestrator escalates straight to the
+     `"$ORCA_CLI_COMMAND" terminal send --terminal "$(cd ~/Projects/orch && node scripts/runner/architect-terminal.ts)" --enter --text "<log line>"`,
+     after `set -a; . ~/.config/orch/orch.env; set +a` (the runner's transport;
+     never bare `orca`). In the orch project the orchestrator escalates straight to the
      orch architect. The orch architect files a fix Issue the same day.
      Everything else is only logged and handled in the weekly batch. Project
      defects follow the same split inside the project: one that stops or stalls
