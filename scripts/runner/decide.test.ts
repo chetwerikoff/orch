@@ -138,11 +138,17 @@ test('findings, one round per tier, partial T3 round', () => {
     const f = facts({ tier, reviews, statuses: { 'orch-review/gpt': 'failure', 'orch-review/opus': 'success' } });
     assert.equal(decide(f).stage, 'FIXING');
     f.pr!.head = 'new';
-    assert.equal(decide(f).stage, 'SMOKE');
+    const pushed = decide(f);
+    assert.equal(pushed.stage, 'FIXING');
+    assert.equal(pushed.action.kind, 'prompt');
+    if (pushed.action.kind === 'prompt') assert.equal(pushed.action.id, 'msg_orch_4_review_1_abc');
   }
   assert.deepEqual(decide(facts({ tier: 'T3', ...reviewed })).action, { kind: 'review', round: 1, reviewers: ['opus'] });
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old', result: 'FINDINGS' }, { ...clean, reviewer: 'opus', head: 'old' }] });
-  assert.equal(decide(f).stage, 'SMOKE');
+  const staleFindings = decide(f);
+  assert.equal(staleFindings.stage, 'FIXING');
+  assert.equal(staleFindings.action.kind, 'prompt');
+  if (staleFindings.action.kind === 'prompt') assert.equal(staleFindings.action.id, 'msg_orch_4_review_1_old');
 });
 test('smoke fixes bypass review, later heads reuse same-PR PASS, failures escalate', () => {
   const failed = { head: 'abc', result: 'FAIL' as const, text: 'failed' };
@@ -232,7 +238,9 @@ test('a clean last round does not make another review due on a later head', () =
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus', head: 'old' }] });
   assert.equal(decide(f).stage, 'SMOKE');
   f.reviews[0].result = 'FINDINGS';
-  assert.equal(decide(f).stage, 'SMOKE');
+  const missing = decide(f);
+  assert.equal(missing.stage, 'FIXING');
+  assert.equal(missing.action.kind, 'prompt');
 });
 test('mixed-head partial round retries missing current-head reviewer without consuming another round', () => {
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus' }], statuses: { 'orch-review/opus': 'success' } });
@@ -493,21 +501,48 @@ test('missing dispositions prompt once per reviewed head, then every missing fin
   assert.equal(missing.action.kind, 'prompt');
   if (missing.action.kind === 'prompt') assert.equal(missing.action.id, missingID);
   assert.equal(missing.wake, undefined);
+  // A push before the missing-lines prompt keeps that prompt keyed to the reviewed head.
+  const pushedBeforePrompt = { ...f, pr: { ...facts().pr!, head: 'new' } };
+  const missingAfterPush = decide(pushedBeforePrompt);
+  assert.equal(missingAfterPush.stage, 'FIXING');
+  assert.equal(missingAfterPush.action.kind, 'prompt');
+  if (missingAfterPush.action.kind === 'prompt') assert.equal(missingAfterPush.action.id, missingID);
   f.seen.push(missingID);
   const held = decide(f);
   assert.equal(held.stage, 'HELD');
   assert.equal(held.action.kind, 'none');
   assert.equal(held.wake?.basis, '10');
   assert.match(held.wake!.text, /gpt F1 P2 no disposition/);
-  // A push before the missing prompt repeats nothing and settles the missing line.
-  const pushed = { ...f, seen: [findingsID, missingID], pr: { ...facts().pr!, head: 'new' } };
-  assert.deepEqual(decide(pushed), { stage: 'READY', action: { kind: 'merge' } });
+  // A push does not settle a remaining missing disposition: the same hold applies on the new head.
+  const heldAfterPush = decide({ ...pushedBeforePrompt, seen: [findingsID, missingID] });
+  assert.deepEqual(heldAfterPush, held);
   // Acceptance newer than the review comment releases the hold and names its status.
   const accepted = { ...f, decisions: [{ id: 30, created_at: atMin(2), body: 'orch-architect-decision\ndeclines: accepted' }] };
   const d = decide(accepted);
   assert.equal(d.stage, 'REVIEW');
   assert.deepEqual(d.action, { kind: 'review', round: 1, reviewers: [] });
   assert.deepEqual(reviewStatus(accepted, review), { state: 'success', description: 'Architect decision comment 30' });
+});
+
+test('a partial push keeps an omitted finding unresolved through one missing prompt and merge hold', () => {
+  const review = findingsReview('### F1\n- **severity:** P1\n### F2\n- **severity:** P1');
+  const f = facts({
+    reviews: [review], worker: idleWorker, smokeNotApplicable: true, statuses: { 'orch-review/gpt': 'failure' },
+    findingsComments: declinedComment(11, 1, 'gpt F1 P1: fixed'),
+    pr: { ...facts().pr!, head: 'new' },
+  });
+  f.seen = [workerPromptID(f, 'review_1', 'abc')];
+  const prompt = decide(f);
+  assert.equal(prompt.stage, 'FIXING');
+  assert.equal(prompt.action.kind, 'prompt');
+  if (prompt.action.kind === 'prompt') assert.equal(prompt.action.id, reviewMissingPromptID(f, 1, 'abc'));
+  assert.equal(prompt.wake, undefined);
+  f.seen.push(prompt.action.kind === 'prompt' ? prompt.action.id : '');
+  const held = decide(f);
+  assert.equal(held.stage, 'HELD');
+  assert.equal(held.wake?.basis, '11');
+  assert.match(held.wake!.text, /gpt F2 P1 no disposition/);
+  assert.doesNotMatch(held.wake!.text, /gpt F1/);
 });
 
 test('fixed without a new head, unreadable declines and review severity override worker wording', () => {
@@ -648,4 +683,40 @@ test('an accepted decision settles a fixed finding held for no new head, and fix
     statuses: {},
   };
   assert.deepEqual(decide(pushed), { stage: 'READY', action: { kind: 'merge' } });
+});
+
+
+test('a push keeps an outstanding fix order until a newer disposition line arrives', () => {
+  const review = findingsReview('### F1\n- **severity:** P2');
+  const fixedComment = declinedComment(11, 1, 'gpt F1 P2: fixed');
+  const decision = { id: 20, created_at: atMin(2), body: 'orch-architect-decision\ndeclines: fix' };
+  const f = facts({
+    reviews: [review], worker: idleWorker, smokeNotApplicable: true, statuses: { 'orch-review/gpt': 'failure' },
+    findingsComments: fixedComment, decisions: [decision],
+  });
+  const ordered = decide(f);
+  assert.equal(ordered.stage, 'FIXING');
+  assert.equal(ordered.action.kind, 'prompt');
+  const promptID = ordered.action.kind === 'prompt' ? ordered.action.id : '';
+  if (ordered.action.kind === 'prompt') assert.equal(ordered.action.id, declinePromptID(f, decision));
+  // A push without a newer disposition line keeps the order and keeps asking for the worker's lines.
+  const pushed = {
+    ...f, seen: [], worker: { ...idleWorker, active: true }, statuses: {},
+    pr: { ...facts().pr!, head: 'new' },
+  };
+  const pushedPrompt = decide(pushed);
+  assert.equal(pushedPrompt.stage, 'FIXING');
+  assert.equal(pushedPrompt.action.kind, 'prompt');
+  if (pushedPrompt.action.kind === 'prompt') assert.equal(pushedPrompt.action.id, promptID);
+  const waiting = { ...pushed, seen: [promptID], worker: idleWorker };
+  const stopped = decide(waiting);
+  assert.equal(stopped.stage, 'FIXING');
+  assert.equal(stopped.action.kind, 'notify');
+  if (stopped.action.kind === 'notify') assert.match(stopped.action.text, /stopped 100/);
+  // Only a newer orch-findings line for the finding clears the order.
+  const cleared = {
+    ...waiting,
+    findingsComments: [...fixedComment, ...declinedComment(21, 3, 'gpt F1 P2: fixed')],
+  };
+  assert.deepEqual(decide(cleared), { stage: 'READY', action: { kind: 'merge' } });
 });

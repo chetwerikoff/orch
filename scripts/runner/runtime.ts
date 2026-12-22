@@ -248,7 +248,8 @@ export class Runner {
     // GitHub has not finished calculating mergeability/required checks yet.
     if (f.ci === 'success' && p.mergeable === null) f.ci = 'pending';
     for (const s of statuses) if (!(s.context in f.statuses)) f.statuses[s.context] = s.state;
-    const ids = ['ci', 'cidone', 'smoke_fix', 'smoke', 'base', ...f.reviews.map(r => `review_${r.round}`)].map(k => workerPromptID(f, k, p.head.sha));
+    const ids = ['ci', 'cidone', 'smoke_fix', 'smoke', 'base'].map(k => workerPromptID(f, k, p.head.sha));
+    ids.push(...f.reviews.map(r => workerPromptID(f, `review_${r.round}`, r.head)));
     ids.push(...f.reviews.map(r => reviewMissingPromptID(f, r.round, r.head)));
     await this.remember(f, f.worker?.id, ids);
     if (declineNeedsIssue(f)) {

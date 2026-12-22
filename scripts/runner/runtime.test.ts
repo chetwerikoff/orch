@@ -3041,3 +3041,26 @@ test('runtime declines fix sends the decision text to an idle worker and waits f
   assert.equal(await f.runner.tick(false, epoch + 15 * 60_000), true);
   assert.match(f.output.join('\n'), /#1 READY .*"kind":"merge"/);
 });
+
+
+test('runtime keeps a missing disposition and its reviewed-head prompt after a push without findings comment', async () => {
+  const f = declineFixture('', { status: 'failure' });
+  f.issues.get(1).body += '\n```smoke-test-plan\nnot-applicable: true\nreason: text only\n```';
+  f.comments.set(101, [declineComment(declineReviewBody('### F1\n- **severity:** P1'), 10, 10)]);
+  f.prs.get(1)!.head.sha = 'new';
+  f.remoteRefs.set('refs/heads/orch/1', 'new');
+  f.commits.set('new', { parents: [], time: epoch });
+  f.checkRuns.set('new', [{ id: 1, name: 'test', status: 'completed', conclusion: 'success' }]);
+  f.statuses.set('new', []);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const missingID = `msg_orch_1_review_missing_1_${sha}`;
+  assert.equal(f.inboxes.get('ses_orch_1')!.filter(m => m.id === missingID).length, 1);
+  assert.equal(architectSends(f).length, 0);
+  f.messages.get('ses_orch_1')!.add(missingID);
+  f.inboxes.set('ses_orch_1', []);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(f.inboxes.get('ses_orch_1')!.filter(m => m.id === missingID).length, 0);
+  assert.match(f.output.join('\n'), /#1 HELD \{"kind":"none"\}/);
+  assert.equal(architectSends(f).length, 1);
+  assert.match(architectSends(f)[0].args.at(-1)!, /PR #101.*basis 10.*gpt F1 P1 no disposition/);
+});

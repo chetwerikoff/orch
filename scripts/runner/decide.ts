@@ -265,7 +265,7 @@ function analyzeDeclines(f: Facts): DeclineAnalysis {
     if (!declines || compareChron(event.timed, basis) <= 0) continue;
     const candidates = states.filter(state => !state.accepted && (
       (state.line?.kind === 'declined' && isBlockingSeverity(state.finding.severity))
-      || (state.line?.kind === 'fixed' && p.head === state.review.head)
+      || state.line?.kind === 'fixed'
     ));
     if (!candidates.length) continue;
     if (declines.kind === 'accepted') {
@@ -328,7 +328,6 @@ function analyzeDeclines(f: Facts): DeclineAnalysis {
       ordered.push(state); state.settled = false; continue;
     }
     if (!state.line) {
-      if (!headUnchanged) { state.settled = true; continue; }
       if (!findingsPromptSeen || !idleClean) { state.settled = false; continue; }
       if (!missingPromptSeen) { missingPrompt.push(state.finding); state.settled = false; continue; }
       blocking.push({ state, reason: 'no disposition' }); state.settled = false; continue;
@@ -430,12 +429,13 @@ export function decide(f: Facts): Decision {
       const findingsPromptID = workerPromptID(f, `review_${round}`, reviewedHead);
       const findingsPromptSeen = f.seen.includes(findingsPromptID) || (f.findingsComments ?? []).some(c => c.round === round);
       const idleClean = !f.worker?.active && !f.worker?.failure;
+      const missingLine = analysis.states.some(state => !state.accepted && !state.ordered && !state.line);
       if (!smokeStarted && (!round || incomplete)) {
         const next = round || 1;
         const done = f.reviews.filter(r => r.round === next && r.head === p.head);
         const missing = reviewers.filter(name => !done.some(r => r.reviewer === name));
         d = out('REVIEW', { kind: 'review', round: next, reviewers: missing });
-      } else if (!smokeStarted && current && findings && !findingsPromptSeen) {
+      } else if (!smokeStarted && findings && !findingsPromptSeen) {
         const keys = analysis.findings.map(finding => `${finding.reviewer} ${finding.id} ${finding.severity}`).join('\n');
         d = out('FIXING', {
           kind: 'prompt', id: findingsPromptID,
@@ -449,10 +449,10 @@ export function decide(f: Facts): Decision {
           kind: 'prompt', id,
           text: `Architect decision on declined findings (comment ${decision.id ?? 'unknown'}):\n${decision.body}\nOrdered findings: ${keys}\nApply the ordered fixes, push, and end the turn with one new orch-findings PR comment carrying a newer line for each ordered finding.`,
         });
-      } else if (!smokeStarted && current && findings && !(findingsPromptSeen && idleClean)) {
-        // Prompted and the worker has not gone cleanly idle yet; findings are not handled.
+      } else if (!smokeStarted && findings && !(findingsPromptSeen && idleClean) && (current || missingLine)) {
+        // Prompted and the worker has not gone cleanly idle yet, or a missing disposition still needs its prompt.
         d = out('FIXING');
-      } else if (!smokeStarted && current && findings && analysis.missingPrompt.length) {
+      } else if (!smokeStarted && findings && analysis.missingPrompt.length) {
         const id = reviewMissingPromptID(f, round, reviewedHead);
         const keys = analysis.missingPrompt.map(finding => `${finding.reviewer} ${finding.id} ${finding.severity}`).join(', ');
         d = out('FIXING', f.seen.includes(id) ? none : {
