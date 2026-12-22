@@ -44,6 +44,8 @@ TRAIN     --red-->                              FIXING   (members fall back to t
 TRAIN     --main moved / member drift-->        deleted (next scheduled tick may rebuild)
 any       --worker owes work, session stopped-->  notify orchestrator
 any       --session running, no new head 20m-->  notify orchestrator (again every 20m)
+any       --running, head clock 60m/120m-->      architect wake
+any       --running, step clock 120m/240m-->     architect wake
 ```
 
 - **Done signal:** the PR leaving draft, not the worker's report.
@@ -132,10 +134,19 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 - **Worker supervision** is the orchestrator's judgment, not the runner's. The
   runner only notices facts and notifies the orchestrator: the worker owes work
   (WORKING, FIXING, SMOKE) but its session stopped without a question; it waits
-  on a question or a permission; or it runs with no new head for 20 minutes. The
+  on a question or a permission; or it runs with no new head for 20 minutes
+  (the head clock below). The
   orchestrator looks at what the worker is doing (looping on one test, off task)
   and decides: continue, relaunch, or escalate to the operator. The runner never
   sends `continue` or relaunches a worker on its own.
+- **Worker clocks.** A **step start** is the time of the newest runner prompt
+  delivered to the worker (any of its `msg_<key>_<N>_…` IDs except `say`). The
+  **head clock** runs from the later of step start and the HEAD commit, the
+  **step clock** from step start regardless of new heads. An active worker whose
+  head clock passes 60 or 120 minutes, or step clock 120 or 240, reaches the
+  architect by itself, whatever the orchestrator concludes: it decides to
+  continue, narrow, split, change model or relaunch. The wake is not an
+  escalation and needs no reply ([runner.md](runner.md#architect-wakes)).
 
 ## Review
 

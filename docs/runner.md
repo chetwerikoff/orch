@@ -458,6 +458,48 @@ architect decision only while a blocking decline is open. A status repair for
 a settled declined review (`reviewers: []`) writes only the success status and
 needs neither a clean worker checkout nor a diff.
 
+**Long-running worker.** On a scheduled tick, for a worker that is active with no
+pending request on an Issue that is neither escalated nor merged, the runner
+measures two clocks ([flow](flow.md#stages)):
+
+| Clock | Runs from | Wakes at | Once per |
+| --- | --- | --- | --- |
+| head | later of step start and HEAD commit time | 60, 120 minutes | head, step, threshold |
+| step | step start | 120, 240 minutes | step, threshold |
+
+**Step start** is the time of the newest delivered message whose ID is
+`msg_<key>_<N>_…` except `say`: V2 message `time.created` (a prompt still in the
+inbox is not delivered), Claude entry `timestamp`, Cursor the `<timestamp>` prefix
+of the prompt with its `(UTC±H)` offset applied. When the prompt or its time cannot
+be read, both clocks use the worker creation time and the wake prints step start as
+`unknown`; a later `say` or the transcript mtime is never used.
+
+Clocks due together send one wake; of several thresholds passed unsent only the
+highest is sent. It is one line starting `orch-notify #<N> progress`: tier, stage,
+worker session and model, both clocks, step start, uncommitted lines and last edit,
+commits since step start, the other messages since step start, open Issues that say
+`depends on #<N>`, and the commands (`say <N> --now`; to relaunch, the backend's
+stop command first, then `start <N> --model`, because `start` does not stop a
+running worker). It carries no worker text; an unreadable fact prints `unknown`. It
+runs beside the Issue's action and any orchestrator notice.
+
+After Orca accepts the send, the runner posts this marker on the Issue, holding IDs
+and numbers only; `step:` is the prompt ID, or the worker session ID when step
+start is unknown, and each clock line is present only when that clock was due:
+
+```text
+orch-progress-wake
+head: <sha>
+step: <message id>
+head-clock: 60
+step-clock: 120
+```
+
+The runner reads Issue comments for it only once a threshold has passed; only
+authorized comments count. A failed send posts nothing. Delivery is at least once:
+if the comment fails after an accepted send, the next scheduled tick sends the wake
+again.
+
 **Resume.** Before either wake, the same scan checks for an authorized (`OWNER`, `MEMBER`,
 `COLLABORATOR`) Issue or PR comment whose first line is `orch-architect-decision` or
 `orch-merge-release`, newer than the latest `labeled orch:escalated` event. The latest such
@@ -791,7 +833,11 @@ All notices queue into `ORCH_ORCHESTRATOR_SESSION` with delivery `queue`, ID
 `msg_<key>_<N>_<kind>_<suffix>`, and text `orch-notify #<N> <kind> <suffix>` followed by
 one facts line. An ID already in the session's messages or inbox is skipped; no
 separate dedup store is used. Existing worker notices are `asks` (request ID),
-`stopped` (idle timestamp), and `no-progress` (HEAD plus 20-minute period).
+`stopped` (idle timestamp), and `no-progress` (`<HEAD>_<step start ms>_<20-minute
+period>`). `no-progress` counts from the later of the HEAD commit and the step start
+([progress wake](#architect-wakes)), so a new runner prompt restarts its periods;
+from 40 minutes its text says that an order is due, from 60 that an architect wake
+is due.
 
 - `escalated`: key = full PR head SHA; facts = stage and escalation reason.
   Queued **before** the `orch-escalation` comment or either label change. Failure
