@@ -209,7 +209,9 @@ After a provider usage limit, the `stopped` notice carries the failure reason (a
 failed V2 idle's `error.type`, such as `provider.chatgpt-limit`, or the Claude
 transcript's `rate_limit` API error) and the command
 `start <N> --model <ORCH_WORKER_FALLBACK_MODEL>`; the orchestrator decides whether
-to run it. There is no model auto-detection or automatic relaunch.
+to run it. There is no model auto-detection or automatic relaunch. A Claude limit
+that the runner waits out also names its reset time
+([Claude usage limits](#claude-usage-limits)).
 
 `orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL` (contract above) and a new
 `ORCH_ORCHESTRATOR_SESSION`; it works for V2, Cursor and Claude Code. It always sends the start
@@ -399,6 +401,43 @@ Print-mode transcripts and `--resume` continuation were confirmed on
 cursor-agent 2026.10.22. If an installed version stops supporting either, stop
 and report it in the PR; do not add a store.
 
+### Claude usage limits
+
+A usage limit ends a Claude turn with a last assistant/user transcript entry that
+has `isApiErrorMessage: true`, `error: "rate_limit"` and
+`apiErrorParams.rate_limit_info.resetsAt` (epoch seconds). A session is
+**waiting** while its unit is stopped, that entry is last, and now is before the
+reset. The runner waits only for a reset at most 6 hours after the entry; a
+longer one (a weekly limit) or an entry without `resetsAt` or a timestamp is
+treated as any other failed turn. Nothing is stored: every tick reads the entry
+again. This covers workers, the spec editor and lens, and the orchestrator, not
+merge or train adoption sessions (`ORCH_MERGE_MODELS`) and not OpenCode V2 or
+Cursor sessions.
+
+The runner sends a waiting session nothing:
+
+- spec editor and lens: no attempt 2 and no escalation;
+- worker: a due CI, review, conflict or smoke prompt is held and derived again
+  by a later tick. A held prompt is no action, so the `stopped` notice still goes
+  out, with the reset time and the relaunch command;
+- orchestrator: a notice is deferred as for a busy session, so it is not marked
+  as delivered.
+
+After the reset the first tick that evaluates the session (orchestrator: any
+tick; spec unit: a scheduled tick; worker: a tick that refreshes its Issue from
+GitHub) resumes the same session with one message,
+`msg_<key>_<N>_resume_<entry uuid>` (`N` is 0 for the orchestrator), before any
+other prompt. The ID gives each limited turn one resume, and a new limit is a new
+wait. It starts a worker step for the [worker clocks](flow.md) and is not attempt
+2 of a spec unit. A session that no longer needs work is not resumed; a worker is
+resumed only in WORKING, FIXING or SMOKE, so one whose Issue is in CI, REVIEW,
+HELD or READY gets the resume when the Issue returns to such a stage. A manual
+`say` is not blocked.
+
+A Claude PR or spec review whose transcript ends on such an entry posts nothing:
+the runner prints the reason and the reset time, sends no `review-outage` notice,
+and the next scheduled tick retries it.
+
 ### Tick
 
 `tick --dry-run` collects facts and prints each refreshed Issue's stage, its one
@@ -526,10 +565,11 @@ architect with their journal timestamp as the failure ID, using the same
 half-open window. This survives `--collect` unloading the failed unit; it does
 not use `systemctl show`'s lost result. Wakes still go to the architect terminal.
 `claude -p` exits 1 on an API error, so the journal also covers API errors,
-crashes and signals, and one failed Claude run yields one wake; the transcript's
-API-error marker is not read for the orchestrator (it would wake the same run
-twice). The usage-limit fallback below stays V2-only: an Anthropic limit is an
-ordinary `orchestrator-failed`.
+crashes and signals, and one failed Claude run yields one wake. A Claude failure
+whose last transcript entry at or before the journal record's time is a usage
+limit the runner waits out ([Claude usage limits](#claude-usage-limits)) wakes
+nobody; the runner prints it with the reset time. The usage-limit fallback below
+stays V2-only: any other Anthropic limit is an ordinary `orchestrator-failed`.
 
 A V2 failed idle whose error type is a usage limit (`provider.<...>limit...`,
 the worker classification) also moves the orchestrator. When
@@ -564,7 +604,7 @@ inbox entry, so several queued notices wake once per hour per stuck episode. A
 Cursor chat cannot exist without its first `orch-worker:` message, a Claude
 session is created only by `orchestrator-start`, and Cursor and Claude `stale` are
 not detected. A failed orchestrator turn (including a usage limit that
-ends it) is already `orchestrator-failed`.
+ends it, unless the runner waits it out) is already `orchestrator-failed`.
 
 Both notices use `$ORCA_CLI_COMMAND terminal send --terminal
 <resolved ORCH_ARCHITECT_TERMINAL> --enter --json --text "<text>"`. JSON `"ok": true`

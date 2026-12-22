@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ClaudeBackend, V2Backend, claudeUUID, v2UsageLimit } from './backends.ts';
+import { ClaudeBackend, V2Backend, claudeUUID, v2UsageLimit, transcriptLimit } from './backends.ts';
 import type { Transcript } from './backends.ts';
 import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
@@ -341,4 +341,23 @@ test('Claude step start is the newest runner prompt entry, also when a say is ne
   assert.deepEqual(stepOf('orch', 1, await b.messages()), { prompt: { id: 'msg_orch_1_ci_abc', at: Date.parse('2026-11-07T01:00:00Z') }, others: 1, newest: Date.parse('2026-11-07T02:00:00Z') });
   assert.equal(await b.model(), 'anthropic/sonnet#high');
   assert.equal(await b.stopCommand(), `systemctl --user stop ${b.unit}`);
+});
+
+test('only a Claude usage limit that resets within six hours of its entry is waited for', () => {
+  const timestamp = '2026-12-23T00:16:00.000Z', resetsAt = Date.parse('2026-12-23T00:50:00Z') / 1000;
+  const entry = { type: 'assistant', uuid: 'lim1', timestamp, isApiErrorMessage: true, error: 'rate_limit', apiErrorStatus: 429,
+    apiErrorParams: { rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'five_hour' } } };
+  const of = (...entries: any[]) => transcriptLimit({ entries, mtime: 0 });
+  assert.deepEqual(of(entry, { type: 'cost-state' }), { at: resetsAt * 1000, entry: 'lim1' });
+  const sixHours = Date.parse(timestamp) / 1000 + 6 * 3600;
+  const resetting = (at?: number) => ({ ...entry, apiErrorParams: { rate_limit_info: { resetsAt: at, rateLimitType: 'seven_day' } } });
+  assert.ok(of(resetting(sixHours)));
+  assert.equal(of(resetting(sixHours + 1)), undefined);
+  assert.equal(of(resetting(undefined)), undefined);
+  assert.equal(of({ ...entry, error: 'overloaded' }), undefined);
+  // A later entry ends the wait; `until` reads the transcript as it stood then.
+  const later = { type: 'user', uuid: 'u2', timestamp: '2026-12-23T00:51:00.000Z', message: { content: 'orch-msg: next\nwork' } };
+  assert.equal(of(entry, later), undefined);
+  assert.ok(transcriptLimit({ entries: [entry, later], mtime: 0 }, Date.parse(timestamp) + 1000));
+  assert.equal(transcriptLimit({ entries: [entry, later], mtime: 0 }, Date.parse(timestamp) - 1000), undefined);
 });

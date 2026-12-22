@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressMarker, admissionBase } from './decide.ts';
+import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressMarker, admissionBase, isRunnerPrompt } from './decide.ts';
 import type { Facts, SpecState, Review, DispositionLine, ProgressWake } from './decide.ts';
 import { parseSpecEditorMessage, parseSpecLensMessage } from './decide.ts';
 import { reviewFindings, parseFindingsComments, parseDecisions, parseProgressWakes, predecessorNumbers } from './github.ts';
@@ -828,4 +828,28 @@ test('an abandoned predecessor escalates a green PR and is named', () => {
   assert.equal(decide(facts({ unlanded, ci: 'pending' })).stage, 'CI');
   const red = decide(facts({ unlanded, ci: 'failure', pr }));
   assert.equal(red.action.kind === 'prompt' && red.action.id, 'msg_orch_4_ci_abc');
+});
+
+test('a usage-limited worker holds runner prompts, then is resumed only where it owes work', () => {
+  const reset = { at: 60 * 60_000, entry: 'lim1' };
+  const worker = { id: 'ses_orch_4', active: false, created: 0, idle: 1, failure: { reason: 'rate_limit', limit: true, reset } };
+  const red = facts({ worker, ci: 'failure', workerFallback: 'openai/gpt' });
+  const stopped = decide(red).action;
+  assert.equal(stopped.kind, 'notify');
+  assert.match((stopped as any).text, /usage limit: relaunch with start 4 --model openai\/gpt; limit resets 1970-01-01T01:00:00\.000Z/);
+  // Once the notice is seen nothing goes out: the CI prompt stays held.
+  assert.deepEqual(decide({ ...red, seen: [(stopped as any).id] }).action, { kind: 'none' });
+  const after = { ...red, now: reset.at };
+  const resume = decide(after);
+  assert.equal(resume.stage, 'FIXING');
+  assert.equal((resume.action as any).id, 'msg_orch_4_resume_lim1');
+  // The resume starts the worker's step, so the wait counts for no clock.
+  assert.ok(isRunnerPrompt('orch', 4, 'msg_orch_4_resume_lim1'));
+  for (const [stage, patch] of [['CI', { ci: 'pending' }], ['REVIEW', { ci: 'success' }], ['READY', { ci: 'success', ...reviewed, smokeNotApplicable: true }], ['HELD', { ci: 'success', ...reviewed, unlanded: [{ number: 3, abandoned: false, ready: true }] }]] as const) {
+    const d = decide({ ...after, ...patch });
+    assert.equal(d.stage, stage);
+    assert.notEqual(d.action.kind, 'prompt', stage);
+  }
+  assert.deepEqual(decide({ ...after, pr: { ...after.pr!, merged: true } }).action, { kind: 'finish' });
+  assert.deepEqual(decide({ ...after, escalated: true }).action, { kind: 'finish' });
 });

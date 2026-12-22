@@ -5,8 +5,8 @@ import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
-import type { Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor } from './decide.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
+import type { LimitReset, Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor } from './decide.ts';
 import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes, predecessorNumbers } from './github.ts';
 import type { Comment } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
@@ -15,7 +15,7 @@ import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
 import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel, envModel } from './models.ts';
 import type { WorkerModel } from './models.ts';
-import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure } from './backends.ts';
+import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure, transcriptPath, transcriptLimit } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
 import { resolveArchitectTerminal } from './architect-terminal.ts';
 import { CursorBackend, listChats } from './cursor.ts';
@@ -35,6 +35,7 @@ type Worktree = { path: string; branch?: string; head: string };
 class OrchestratorBusy extends Error {
   constructor(noticeID: string) { super(`orchestrator busy ${noticeID}`); }
 }
+type ReviewLimit = () => Promise<LimitReset | undefined>;
 type IssuePlan = { f: Facts; d: Decision; issue: any; tree?: Worktree; context?: unknown };
 const isArchitectDecision = (comment: Comment) => authorizedComment(comment) && /^orch-architect-decision\r?(?:\n|$)/.test(comment.body ?? '');
 // Authorized architect decisions are part of the specification the reviewers receive.
@@ -297,9 +298,11 @@ export class Runner {
       const exists = await backend.exists();
       const active = exists ? await backend.active() : false;
       const final = exists ? await backend.lastAssistantText() : undefined;
+      const limit = exists ? await backend.limit() : undefined;
       const attempt2 = exists && await backend.hasMessage(specPromptID(key, f.number, plan.stage, plan.round, 2));
       const unit: NonNullable<SpecState['unit']> = { id, stage: plan.stage, round: plan.round, exists, active, attempt2 };
       if (final !== undefined) unit.final = final;
+      if (limit) unit.limit = limit;
       f.spec = { ...spec, unit };
     } else f.spec = spec;
     return f;
@@ -337,6 +340,9 @@ export class Runner {
     this.configureOrchestrator(operator.path);
     const localTrees = trees.filter(t => /^orch\/\d+$/.test(t.branch ?? ''));
     const scheduled = Math.floor(now / 60_000) % 5 === 0;
+    // Before every orchestrator notice: a limited orchestrator takes its resume first.
+    try { await this.resumeOrchestrator(now, dryRun); }
+    catch (error) { failIssue(0, error); }
     if (scheduled) {
       const escalated = await this.pages(`${this.repos}/issues?state=open&labels=orch%3Aescalated`);
       for (const issue of escalated.filter(i => !i.pull_request)) {
@@ -414,7 +420,8 @@ export class Runner {
     if (!scheduled) for (const f of urgent) {
       try {
         const issue = await this.gh(`${this.repos}/issues/${f.number}`);
-        if (issue.labels.some((l: any) => l.name === 'orch:active')) issues.push(issue);
+        // A closed Issue is left to the scheduled tick, which only removes its label.
+        if (issue.state === 'open' && issue.labels.some((l: any) => l.name === 'orch:active')) issues.push(issue);
       } catch (error) { failIssue(f.number, error); }
     }
     // Scheduled ticks collect every Issue's facts and decisions before acting.
@@ -638,6 +645,17 @@ export class Runner {
       return oldest && inAgeWindow(now - oldest.time.created, 15) ? { kind: 'stale', session, entry: oldest.id } : undefined;
     });
   }
+  // Every tick: a Claude orchestrator whose usage limit has reset is resumed once.
+  async resumeOrchestrator(now: number, dryRun: boolean) {
+    const id = this.env.ORCH_ORCHESTRATOR_SESSION;
+    const backend = id ? this.backend(id) : undefined;
+    if (!(backend instanceof ClaudeBackend)) return;
+    const reset = await backend.limit();
+    if (!reset || now < reset.at) return;
+    const resume = resumePrompt(this.target.key, 0, reset.entry);
+    this.print(`#0 resume orchestrator after a usage limit ${resume.id}${dryRun ? ' (dry-run)' : ''}`);
+    if (!dryRun) await backend.prompt(resume.id, resume.text);
+  }
   // `record` is the V2 session read by wakeOrchestrator; its model decides a fallback switch.
   async wakeOrchestratorFailures(now: number, dryRun: boolean, fail: (error: unknown) => void, record?: { model?: WorkerModel }) {
     const sessionID = this.env.ORCH_ORCHESTRATOR_SESSION;
@@ -652,6 +670,11 @@ export class Runner {
         const time = Number(entry.__REALTIME_TIMESTAMP) / 1000;
         // Only systemd's own unit record counts; the service's stdout (stream-json) shares this journal.
         if (entry.SYSLOG_IDENTIFIER !== 'systemd' || !UNIT_FAILED.test(entry.MESSAGE ?? '') || !Number.isFinite(time) || time < end - 5 * 60_000 || time >= end) continue;
+        const reset = backend instanceof ClaudeBackend ? await backend.limitAt(time) : undefined;
+        if (reset) {
+          this.print(`#0 orchestrator turn ended on a usage limit (rate_limit); limit resets ${new Date(reset.at).toISOString()}; no architect wake`);
+          continue;
+        }
         try { await this.wakeArchitect(`orch-notify #0 orchestrator-failed ${entry.__REALTIME_TIMESTAMP} ${entry.MESSAGE.slice(0, 200)}`, dryRun); }
         catch (error) { fail(error); }
       }
@@ -930,7 +953,8 @@ export class Runner {
       const backend = this.backend(sessionID);
       if (sessionID === this.env.ORCH_ORCHESTRATOR_SESSION && (backend instanceof CursorBackend || backend instanceof ClaudeBackend)) {
         if (await backend.hasMessage(id)) return;
-        if (await backend.active()) throw new OrchestratorBusy(id);
+        // A limited session takes nothing before its resume, so the notice is not marked delivered.
+        if (await backend.active() || (backend instanceof ClaudeBackend && await backend.limit())) throw new OrchestratorBusy(id);
       }
       return backend.prompt(id, text);
     }
@@ -947,6 +971,7 @@ export class Runner {
     if (a.kind === 'finish') return this.removeLabel(f.number, 'orch:active');
     if (a.kind === 'spec-review') return this.specReview(f, a, issue, operator);
     if (a.kind === 'spec-prompt') return this.specPrompt(f, a.stage, a.round, a.attempt, operator);
+    if (a.kind === 'spec-resume') return this.prompt(a.session, a.id, a.text);
     if (a.kind === 'spec-record') {
       const body = a.stage === 'editor'
         ? `orch-spec-editor\nround: ${a.round}\n${a.text}`
@@ -1056,7 +1081,7 @@ export class Runner {
         await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: gpt\nround: ${a.round}\nresult: skipped (gpt limit)` });
         return;
       }
-      if (!result) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output', true); return; }
+      if (!result) { await this.reviewOutage(f, reviewer, a.round, run, true); return; }
       await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${used}\n${result.text}` });
     }));
   }
@@ -1093,7 +1118,7 @@ export class Runner {
         run = await this.reviewResult(used, input, checkout.path, reviewerResult, reviewEndings.pr);
       }
       const result = run.result;
-      if (!result) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output'); return; }
+      if (!result) { await this.reviewOutage(f, reviewer, a.round, run); return; }
       const body = `orch-review\nhead-sha: ${sha}\nreviewer: ${reviewer}\nround: ${a.round}\nresult: ${result.result}\nmodel: ${used}\n${result.text}`;
       await this.writeGitHub(`${this.repos}/issues/${f.pr!.number}/comments`, 'POST', { body });
       f.reviews.push({ head: sha, reviewer, round: a.round, ...result });
@@ -1105,31 +1130,33 @@ export class Runner {
   }
   // One review run plus at most one format follow-up: a run that finished with text
   // the parser rejects is asked once, in the same session, to restate its result.
-  async reviewResult<T extends { result: 'FINDINGS' | 'NO_FINDINGS' }>(value: string, input: string, cwd: string, parse: (output: string) => T | undefined, ending: string): Promise<{ result?: T; error?: string; session?: string }> {
-    const { output, error, session, followUp } = await this.reviewRun(value, input, cwd, ending);
+  async reviewResult<T extends { result: 'FINDINGS' | 'NO_FINDINGS' }>(value: string, input: string, cwd: string, parse: (output: string) => T | undefined, ending: string): Promise<{ result?: T; error?: string; session?: string; limit?: ReviewLimit }> {
+    const { output, error, session, followUp, limit } = await this.reviewRun(value, input, cwd, ending);
     const result = output === undefined ? undefined : parse(output);
-    if (result || !output?.trim()) return { result, error, session };
+    if (result || !output?.trim()) return { result, error, session, limit };
     // A usage limit or another failed turn can still print text; it is not a format slip.
     if (session && await lastFailure(this.api.bind(this), session).catch(() => undefined)) return { session };
     try {
       const reply = parse(await followUp!());
       // Findings in the first text cannot be restated away.
       const dropped = reply?.result === 'NO_FINDINGS' && /^### F\d+/m.test(output);
-      return { result: dropped ? undefined : reply, session };
-    } catch (error: any) { return { error: error.message, session }; }
+      return { result: dropped ? undefined : reply, session, limit };
+    } catch (error: any) { return { error: error.message, session, limit }; }
   }
   // One read-only review run. Anthropic models run through Claude Code, everything else
   // through a fresh OpenCode V2 session. A failure comes back as `error`; `session` is
   // the V2 session whose last message says why it failed. `followUp` asks the same
-  // session, with the same model and read-only limits, to restate its result.
-  async reviewRun(value: string, input: string, cwd: string, ending: string): Promise<{ output?: string; error?: string; session?: string; followUp?: () => Promise<string> }> {
+  // session, with the same model and read-only limits, to restate its result. `limit` reads
+  // whether a Claude run ended on a usage limit.
+  async reviewRun(value: string, input: string, cwd: string, ending: string): Promise<{ output?: string; error?: string; session?: string; followUp?: () => Promise<string>; limit?: ReviewLimit }> {
     const model = parseModel(value)!;
     const restate = `${restatePrompt}\n\n${ending}`;
     if (model.providerID === 'anthropic') {
       const id = randomUUID();
       const claude = (flag: '--session-id' | '--resume', text: string) => this.run('claude', ['-p', '--model', model.id, ...(model.variant ? ['--effort', model.variant] : []), '--tools', 'Read,Grep,Glob', '--strict-mcp-config', flag, id], cwd, text);
-      try { return { output: await claude('--session-id', input), followUp: () => claude('--resume', restate) }; }
-      catch (error: any) { return { error: error.message }; }
+      const limit = async () => transcriptLimit(await this.readTranscript(transcriptPath(this.env.HOME, cwd, id)));
+      try { return { output: await claude('--session-id', input), followUp: () => claude('--resume', restate), limit }; }
+      catch (error: any) { return { error: error.message, limit }; }
     }
     let session: string | undefined;
     const opencode = (...args: string[]) => this.run('opencode2', ['run', '--session', session!, '-m', value, ...args], cwd);
@@ -1142,7 +1169,14 @@ export class Runner {
     } catch (error: any) { return { error: error.message, session }; }
     finally { await unlink(file).catch(() => {}); await rmdir(scratch); }
   }
-  async reviewOutage(f: Facts, reviewer: string, round: number, error: string, spec = false) {
+  async reviewOutage(f: Facts, reviewer: string, round: number, run: { error?: string; limit?: ReviewLimit }, spec = false) {
+    const error = run.error ?? 'unusable output';
+    // An unreadable transcript leaves the ordinary outage.
+    const reset = await run.limit?.().catch(() => undefined);
+    if (reset) {
+      this.print(`Reviewer outage: ${reviewer}: rate_limit; limit resets ${new Date(reset.at).toISOString()}; retried on the next scheduled tick`);
+      return;
+    }
     this.print(`Reviewer outage: ${reviewer}: ${error}`);
     const suffix = spec ? `spec_${reviewer}_${round}` : `${reviewer}_${round}_${f.pr!.head.slice(0, 7)}`;
     const n = notice(f.key, f.number, 'review-outage', suffix, `${reviewer}: ${error}`);

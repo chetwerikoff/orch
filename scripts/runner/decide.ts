@@ -3,7 +3,10 @@ import { reviewFindings, parseDecisionDeclines } from './github.ts';
 
 export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'SPEC' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
 // `failure` is set when the session's last idle failed; `limit` marks a provider usage limit.
-export type Failure = { reason: string; limit: boolean };
+// `reset` is set for a Claude usage limit the runner waits out (docs/runner.md, Claude usage limits):
+// the reset time and the UUID of the limit entry.
+export type LimitReset = { at: number; entry: string };
+export type Failure = { reason: string; limit: boolean; reset?: LimitReset };
 export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
 export type Request = { id: string; session: string; text: string };
 // One delivered user message to a worker; `at` is missing when its time cannot be read.
@@ -20,7 +23,7 @@ export type Smoke = { id?: number; head: string; result: 'PASS' | 'FAIL' | 'BLOC
 export type SpecReview = { reviewer: 'gpt' | 'opus' | 'third'; round: number; model?: string; skipped?: boolean; text: string };
 export type SpecEditor = { round: number; text: string };
 export type SpecLens = { round: number; result: 'ready' | 'questions'; text: string };
-export type SpecUnit = { id: string; stage: 'editor' | 'lens'; round: number; exists: boolean; active: boolean; final?: string; attempt2: boolean };
+export type SpecUnit = { id: string; stage: 'editor' | 'lens'; round: number; exists: boolean; active: boolean; final?: string; attempt2: boolean; limit?: LimitReset };
 export type SpecState = { reviews: SpecReview[]; editors: SpecEditor[]; lenses: SpecLens[]; round: number; unit?: SpecUnit };
 export type Facts = {
   number: number; now: number; key: string; flow: string; tier: 'T1' | 'T2' | 'T3';
@@ -40,6 +43,7 @@ export type Action =
   | { kind: 'review'; round: number; reviewers: string[] }
   | { kind: 'spec-review'; round: number; reviewers: string[] }
   | { kind: 'spec-prompt'; stage: 'editor' | 'lens'; round: number; attempt: 1 | 2 }
+  | { kind: 'spec-resume'; session: string; id: string; text: string }
   | { kind: 'spec-record'; stage: 'editor' | 'lens'; round: number; text: string; result?: 'ready' | 'questions' }
   | { kind: 'spec-ready' }
   | { kind: 'spec-escalate'; round: number; questions?: string; reason?: string }
@@ -81,6 +85,12 @@ export const inAgeWindow = (age: number, startMinutes: number) => {
   return offset >= 0 && offset % (60 * minute) < 5 * minute;
 };
 export type OrchestratorWake = { kind: 'missing' | 'not-started'; session: string } | { kind: 'stale'; session: string; entry: string };
+// The one message that resumes a session whose turn a usage limit ended; `n` is 0 for the
+// orchestrator. The entry UUID makes it one resume per limited turn.
+export const resumePrompt = (key: string, n: number, entry: string) => ({
+  id: messageID(key, n, 'resume', entry),
+  text: 'The usage limit that ended your last turn has reset. Continue the interrupted work, including messages that got no answer.',
+});
 export function orchestratorWakeText(w: OrchestratorWake): string {
   return w.kind === 'stale'
     ? `orch-notify #0 orchestrator-stale ${w.session} ${w.entry}; next: check the orch orchestrator pane`
@@ -179,7 +189,8 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
   if (w && !w.active && w.idle !== undefined) {
     const failed = w.failure ? `; failed ${w.failure.reason}` : '';
     const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback}` : '';
-    notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}` });
+    const resets = w.failure?.reset ? `; limit resets ${new Date(w.failure.reset.at).toISOString()}` : '';
+    notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}${resets}` });
   }
   const clocks = workerClocks(f);
   if (clocks) {
@@ -255,6 +266,9 @@ function decideSpec(f: Facts): Decision {
   if (plan.kind === 'review') return { stage: 'SPEC', action: { kind: 'spec-review', round: plan.round, reviewers: plan.reviewers } };
   const unit = spec.unit && spec.unit.stage === plan.stage && spec.unit.round === plan.round ? spec.unit : undefined;
   if (!unit?.exists) return { stage: 'SPEC', action: { kind: 'spec-prompt', stage: plan.stage, round: plan.round, attempt: 1 } };
+  if (unit.limit) {
+    return { stage: 'SPEC', action: f.now < unit.limit.at ? none : { kind: 'spec-resume', session: unit.id, ...resumePrompt(f.key, f.number, unit.limit.entry) } };
+  }
   if (plan.stage === 'editor') {
     const text = parseSpecEditorMessage(unit.final);
     if (text !== undefined) return { stage: 'SPEC', action: { kind: 'spec-record', stage: 'editor', round: plan.round, text } };
@@ -579,11 +593,18 @@ export function decide(f: Facts): Decision {
       }
     }
   }
+  // A limited worker takes no runner prompt before the reset; a later tick derives it again. After
+  // the reset the resume goes first, and only in a stage where the worker owes work.
+  const owes = ['WORKING', 'FIXING', 'SMOKE'].includes(d.stage);
+  const limit = f.worker && !f.worker.active ? f.worker.failure?.reset : undefined;
+  if (limit && f.now < limit.at) {
+    if (d.action.kind === 'prompt') d = out(d.stage);
+  } else if (limit && owes) d = out(d.stage, { kind: 'prompt', ...resumePrompt(f.key, f.number, limit.entry) });
   const withWake = (decision: Decision): Decision => analysis.wake ? { ...decision, wake: analysis.wake } : decision;
   const notices = noticeCandidates(f);
   // A pending question blocks the ordinary action even after it was noticed.
   const asks = notices.filter(n => n.kind === 'asks');
-  const eligible = asks.length ? asks : notices.filter(n => n.kind === 'no-progress' || (n.kind === 'stopped' && d.action.kind === 'none' && ['WORKING', 'FIXING', 'SMOKE'].includes(d.stage)));
+  const eligible = asks.length ? asks : notices.filter(n => n.kind === 'no-progress' || (n.kind === 'stopped' && d.action.kind === 'none' && owes));
   const n = eligible.find(n => !f.seen.includes(n.id));
   if (n) return withWake(out(d.stage, { kind: 'notify', id: n.id, text: `orch-notify #${f.number} ${n.kind} ${n.key}\n${n.text}` }));
   if (asks.length) return withWake(out(d.stage));
