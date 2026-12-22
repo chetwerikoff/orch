@@ -34,6 +34,8 @@ Out: <what must not change, if not obvious>
   changes (rules, prompts, pipeline steps, reviewers/lens): `<observable outcome
   and where it shows>`. The weekly batch uses it to judge the change from git
   and GitHub ([architect](../prompts/architect.md)).
+- **Dependencies:** write `depends on #M` once per predecessor;
+  `depends on #1 and #2` names only #1 ([flow](flow.md#dependent-issues)).
 - **Smoke** scenarios describe executable behaviour; the worker runs them and
   publishes the report ([flow](flow.md#smoke)). For documentation, policy,
   prompt, or skill text only, the fence holds `not-applicable: true` and a

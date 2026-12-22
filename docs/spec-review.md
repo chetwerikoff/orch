@@ -120,6 +120,6 @@ chain script.
 The spec is ready for a worker when the last stage of its tier has applied its
 edits and no operator question is open. The runner adds `orch:ready` from the
 lens result (T1: from the published Issue), even while a `depends on #N` is still
-open: the label means the spec is done, and the orchestrator admits it once its
-dependencies merge. With an open operator question the lens asks it and the
+open: the label means the spec is done; admission follows
+[dependent Issues](flow.md#dependent-issues). With an open operator question the lens asks it and the
 runner escalates instead of adding `orch:ready`.

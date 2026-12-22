@@ -38,6 +38,9 @@ READY     --behind / conflict-->                FIXING
 READY     --orch:merge-gate, no release for head--> HELD   (notify orchestrator once per head)
 READY     --blocking decline unsettled-->       HELD   (architect wake once per basis; no notice)
 HELD      --release comment for head / decline settled--> READY
+CI        --green, predecessor open-->          HELD     (dependent Issue: no review, smoke or merge)
+CI        --green, predecessor abandoned-->     ESCALATED
+HELD      --predecessor landed-->               REVIEW   (next scheduled tick)
 READY(2+) --runner builds one train-->          TRAIN    (one CI run on the train branch)
 TRAIN     --green and current-->                MERGED   (main fast-forwards; Issues close)
 TRAIN     --red-->                              FIXING   (members fall back to the per-PR path)
@@ -90,7 +93,8 @@ any       --running, step clock 120m/240m-->     architect wake
 - **PR reviewers per tier:** T1 and T2 get the GPT reviewer; T3 gets the GPT and
   Opus reviewers in parallel, independent of each other.
   Reviewers use [`prompts/pr-review.md`](../prompts/pr-review.md).
-- **Merge:** on READY the runner starts a fresh merge agent. It merges the PR,
+- **Merge:** on READY the runner starts a fresh merge agent. It merges the PR
+  with a merge commit (`gh pr merge --merge`, never squash or rebase),
   adopts the merged `main` in the operator checkout, applies any local adoption
   steps, and removes the worker's worktree. With two or more ready PRs the
   runner lands them as one [merge train](#merge-train) instead. If the merge agent
@@ -147,6 +151,41 @@ any       --running, step clock 120m/240m-->     architect wake
   architect by itself, whatever the orchestrator concludes: it decides to
   continue, narrow, split, change model or relaunch. The wake is not an
   escalation and needs no reply ([runner.md](runner.md#architect-wakes)).
+
+## Dependent Issues
+
+A dependent Issue starts on its predecessor's branch as soon as the predecessor's
+PR leaves draft; its review and merge wait for the predecessor to land.
+
+- **Predecessor:** every number that follows `depends on #` anywhere in the Issue
+  body, case-insensitive.
+- **State,** from live facts. *Landed:* a PR of `orch/M` is merged, or Issue M is
+  closed and `orch/M` never had a PR. *Abandoned:* Issue M is closed and its
+  `orch/M` PRs are all closed unmerged. *Open:* anything else.
+- **Admission** applies only when `start` has to create the worktree. With every
+  predecessor landed the base is `origin/main`. With exactly one open
+  predecessor that has a non-draft open PR, and none abandoned, the base is
+  `origin/orch/M`. Otherwise `start` refuses before any effect and names the
+  blocking Issues. An existing worktree is reused without a check. The `queue`
+  notice leaves out the Issues `start` would refuse over an open predecessor;
+  one with an abandoned predecessor stays listed.
+- **Worker.** While an open predecessor has a non-draft PR, the start prompt says
+  to merge `origin/orch/M` when it moves and not to merge `origin/main` before
+  `orch/M` is merged.
+- **Hold.** While a predecessor is open, a non-draft PR with green CI is `HELD`:
+  no review, smoke or merge, and no train membership. Red CI gets the usual fix
+  prompt. The runner sends no update-from-main prompt: merging `main` early gives
+  `origin/main...<head>` two merge bases and brings the predecessor's code back
+  into the review diff. No label and no `held` notice; the tick line names the
+  predecessor.
+- **Release** is derived: once the predecessor has landed, the next scheduled tick
+  takes the normal path. This relies on PRs landing as merge commits, so
+  `origin/main...<head>` then shows only this Issue's changes, without a rebase.
+- **Abandoned predecessor:** a non-draft PR with green CI escalates instead of
+  holding. The architect orders any rework, removes the `depends on #M` text from
+  the Issue body, and resumes the Issue.
+- An Issue with two open predecessors is not admitted. A chain needs no extra
+  rule: the same hold applies to each link.
 
 ## Review
 
