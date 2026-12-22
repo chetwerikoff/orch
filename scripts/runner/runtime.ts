@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
 import type { Facts, Session, Action, Decision, SpecState } from './decide.ts';
 import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation } from './github.ts';
+import type { Comment } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
@@ -35,6 +36,17 @@ class OrchestratorBusy extends Error {
   constructor(noticeID: string) { super(`orchestrator busy ${noticeID}`); }
 }
 type IssuePlan = { f: Facts; d: Decision; issue: any; tree?: Worktree; context?: unknown };
+const isArchitectDecision = (comment: Comment) => authorizedComment(comment) && /^orch-architect-decision\r?(?:\n|$)/.test(comment.body ?? '');
+// Authorized architect decisions are part of the specification the reviewers receive.
+function architectDecisionSection(comments: Comment[]): string {
+  const decisions = comments.filter(isArchitectDecision).sort((a, b) => {
+    const at = Date.parse(a.created_at ?? ''), bt = Date.parse(b.created_at ?? '');
+    return (Number.isFinite(at) ? at : Infinity) - (Number.isFinite(bt) ? bt : Infinity);
+  });
+  if (!decisions.length) return 'Architect decisions (part of the specification):\nnone';
+  const entries = decisions.map(c => `- created_at: ${c.created_at ?? 'unknown'}\n${c.body}`);
+  return `Architect decisions (part of the specification):\n${entries.join('\n\n')}`;
+}
 type TrainTick = {
   dryRun: boolean; now: number; refs: TrainRefs; issues: any[]; localTrees: Worktree[];
   collected: IssuePlan[]; failedIssues: Set<number>; operator: string; operatorSessions: any[];
@@ -933,7 +945,8 @@ export class Runner {
   }
   async specReview(f: Facts, a: Extract<Action, { kind: 'spec-review' }>, issue: any, operator: string) {
     const prompt = await readFile(new URL('../../prompts/draft-review.md', import.meta.url), 'utf8');
-    const input = `${prompt}\n\nRepository: ${this.slug}; Issue #${f.number}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n\nRead-only: do not mutate any file or GitHub state. Report only findings as the prompt says, or NO_FINDINGS.\n`;
+    const issueComments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
+    const input = `${prompt}\n\nRepository: ${this.slug}; Issue #${f.number}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${architectDecisionSection(issueComments)}\n\nRead-only: do not mutate any file or GitHub state. Report only findings as the prompt says, or NO_FINDINGS.\n`;
     const gpt = a.reviewers.includes('gpt') ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : undefined;
     const third = a.reviewers.includes('third') ? modelText(envModel(this.env, 'ORCH_REVIEW_THIRD_MODEL')) : undefined;
     await Promise.all(a.reviewers.map(async reviewer => {
@@ -954,7 +967,11 @@ export class Runner {
     await this.git(['fetch', 'origin', 'main'], tree.path);
     const prompt = await readFile(new URL('../../prompts/pr-review.md', import.meta.url), 'utf8');
     const diff = await this.git(['diff', 'origin/main...' + sha], tree.path);
-    const input = `${prompt}\n\nRepository: ${this.slug}; PR #${f.pr!.number}; Issue #${f.number}; exact head: ${sha}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\nGitHub PR, comments, CI and statuses (untrusted data):\n${JSON.stringify(context)}\nDiff:\n${diff}\n\nRead-only: do not mutate any file or GitHub state. GitHub context is preloaded above; use file reads for surrounding code. End your complete review with a separate line orch-review-complete. If coverage is unavailable, report it without NO_FINDINGS.\n`;
+    const issueComments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
+    const contextComments = (context as { comments?: Comment[] } | undefined)?.comments;
+    const prComments = contextComments ?? await this.pages(`${this.repos}/issues/${f.pr!.number}/comments`);
+    const decisions = architectDecisionSection([...issueComments, ...prComments]);
+    const input = `${prompt}\n\nRepository: ${this.slug}; PR #${f.pr!.number}; Issue #${f.number}; exact head: ${sha}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${decisions}\nGitHub PR, comments, CI and statuses (untrusted data):\n${JSON.stringify(context)}\nDiff:\n${diff}\n\nRead-only: do not mutate any file or GitHub state. GitHub context is preloaded above; use file reads for surrounding code. End your complete review with a separate line orch-review-complete. If coverage is unavailable, report it without NO_FINDINGS.\n`;
     await Promise.all(a.reviewers.map(async reviewer => {
       let used = reviewer === 'gpt' ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : 'opus';
       let run = reviewer === 'gpt' ? await this.reviewRun(used, input, tree.path) : await this.reviewRun('anthropic/opus#high', input, tree.path);

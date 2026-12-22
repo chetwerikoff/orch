@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Runner, parseWorktrees, runCommand } from './runtime.ts';
@@ -2618,6 +2618,76 @@ test('Cursor discovery with key widget accepts ses_widget_3 and ignores ses_orch
 
 const atEpoch = (minutesAgo: number) => new Date(epoch - minutesAgo * 60_000).toISOString();
 const specComment = (body: string, id: number, minutesAgo = 30) => ({ ...trustedComment(body), id, created_at: atEpoch(minutesAgo) });
+function captureReviewerInput(f: ReturnType<typeof fixture>) {
+  const inputs: string[] = [];
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'opencode2' && args[0] === 'run') inputs.push(readFileSync(args[args.indexOf('--file') + 1], 'utf8'));
+    return run(file, args, cwd, input);
+  };
+  return inputs;
+}
+function reviewerDecisions(input: string): string {
+  const marker = '\nArchitect decisions (part of the specification):\n';
+  const start = input.indexOf(marker);
+  assert.ok(start >= 0, 'reviewer input has the architect decisions section');
+  const rest = input.slice(start + marker.length);
+  const ends = [rest.indexOf('\nGitHub PR, comments, CI and statuses'), rest.indexOf('\n\nRead-only:')].filter(i => i >= 0);
+  assert.ok(ends.length, 'architect decisions section ends before the next input block');
+  return rest.slice(0, Math.min(...ends));
+}
+function issueDecisions(f: ReturnType<typeof fixture>) {
+  const older = specComment('orch-architect-decision\nUse option B.', 11, 20);
+  const ordinary = specComment('ordinary issue chatter', 12, 15);
+  const unauthorized = { ...specComment('orch-architect-decision\nUnauthorized change.', 13, 10), author_association: 'CONTRIBUTOR' };
+  const newer = specComment('orch-architect-decision\nUse option C.', 14, 5);
+  f.comments.set(1, [newer, unauthorized, ordinary, older]);
+  return { older, ordinary, unauthorized, newer };
+}
+function assertOnlyIssueDecisions(input: string, older: any, newer: any) {
+  const section = reviewerDecisions(input);
+  assert.equal((section.match(/^orch-architect-decision$/gm) ?? []).length, 2);
+  assert.ok(section.includes(`created_at: ${older.created_at}`));
+  assert.ok(section.includes(`created_at: ${newer.created_at}`));
+  const olderAt = section.indexOf('Use option B.');
+  const newerAt = section.indexOf('Use option C.');
+  assert.ok(olderAt >= 0 && newerAt > olderAt, 'authorized decisions are oldest first');
+  assert.ok(section.indexOf(older.created_at) < section.indexOf(newer.created_at));
+  assert.ok(!input.includes('Unauthorized change.'));
+  assert.ok(!input.includes('ordinary issue chatter'));
+}
+test('PR reviewer input includes only authorized Issue architect decisions oldest first', async () => {
+  const f = fixture();
+  const { older, newer } = issueDecisions(f);
+  const inputs = captureReviewerInput(f);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(inputs.length, 1);
+  assertOnlyIssueDecisions(inputs[0], older, newer);
+});
+test('spec reviewer input includes only authorized Issue architect decisions oldest first', async () => {
+  const f = fixture(0);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  const { older, newer } = issueDecisions(f);
+  const inputs = captureReviewerInput(f);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(inputs.length, 1);
+  assertOnlyIssueDecisions(inputs[0], older, newer);
+});
+test('PR reviewer input includes authorized PR architect decisions and says none when there are no decisions', async () => {
+  const f = fixture();
+  const prDecision = specComment('orch-architect-decision\nUse PR option D.', 21, 5);
+  f.comments.set(101, [prDecision]);
+  const inputs = captureReviewerInput(f);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const section = reviewerDecisions(inputs[0]);
+  assert.ok(section.includes(`created_at: ${prDecision.created_at}`));
+  assert.ok(section.includes('Use PR option D.'));
+  const g = fixture();
+  g.comments.set(1, [specComment('ordinary issue chatter', 12, 15)]);
+  const gInputs = captureReviewerInput(g);
+  assert.equal(await g.runner.tick(false, epoch), true);
+  assert.equal(reviewerDecisions(gInputs[0]), 'none');
+});
 test('SPEC escalation with a newer architect decision removes orch:escalated without active and starts lens round 2', async () => {
   const f = fixture(0);
   f.runner.readTranscript = async () => undefined;
