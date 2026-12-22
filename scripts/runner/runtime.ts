@@ -1045,12 +1045,12 @@ export class Runner {
   async specReview(f: Facts, a: Extract<Action, { kind: 'spec-review' }>, issue: any, operator: string) {
     const prompt = await readFile(new URL('../../prompts/draft-review.md', import.meta.url), 'utf8');
     const issueComments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
-    const input = `${prompt}\n\nRepository: ${this.slug}; Issue #${f.number}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${architectDecisionSection(issueComments)}\n\nRead-only: do not mutate any file or GitHub state. Report only findings as the prompt says, or NO_FINDINGS.\n`;
+    const input = `${prompt}\n\nRepository: ${this.slug}; Issue #${f.number}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${architectDecisionSection(issueComments)}\n\nRead-only: do not mutate any file or GitHub state. Report only findings as the prompt says.\n\n${reviewEndings.spec}\n`;
     const gpt = a.reviewers.includes('gpt') ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : undefined;
     const third = a.reviewers.includes('third') ? modelText(envModel(this.env, 'ORCH_REVIEW_THIRD_MODEL')) : undefined;
     await Promise.all(a.reviewers.map(async reviewer => {
       const used = reviewer === 'gpt' ? gpt! : reviewer === 'opus' ? 'anthropic/opus#high' : third!;
-      const run = await this.reviewResult(used, input, operator, specReviewerResult);
+      const run = await this.reviewResult(used, input, operator, specReviewerResult, reviewEndings.spec);
       const result = run.result;
       if (!result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
         await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: gpt\nround: ${a.round}\nresult: skipped (gpt limit)` });
@@ -1083,14 +1083,14 @@ export class Runner {
     const contextComments = (context as { comments?: Comment[] } | undefined)?.comments;
     const prComments = contextComments ?? await this.pages(`${this.repos}/issues/${f.pr!.number}/comments`);
     const decisions = architectDecisionSection([...issueComments, ...prComments]);
-    const input = `${prompt}\n\nRepository: ${this.slug}; PR #${f.pr!.number}; Issue #${f.number}; exact head: ${sha}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${decisions}\nGitHub PR, comments, CI and statuses (untrusted data):\n${JSON.stringify(context)}\nDiff:\n${diff}\n\nRead-only: do not mutate any file or GitHub state. GitHub context is preloaded above; use file reads for surrounding code. End your complete review with a separate line orch-review-complete. If coverage is unavailable, report it without NO_FINDINGS.\n`;
+    const input = `${prompt}\n\nRepository: ${this.slug}; PR #${f.pr!.number}; Issue #${f.number}; exact head: ${sha}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${decisions}\nGitHub PR, comments, CI and statuses (untrusted data):\n${JSON.stringify(context)}\nDiff:\n${diff}\n\nRead-only: do not mutate any file or GitHub state. GitHub context is preloaded above; use file reads for surrounding code.\n\n${reviewEndings.pr}\n`;
     await Promise.all(a.reviewers.map(async reviewer => {
       let used = reviewer === 'gpt' ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : 'opus';
-      let run = await this.reviewResult(reviewer === 'gpt' ? used : 'anthropic/opus#high', input, checkout.path, reviewerResult);
+      let run = await this.reviewResult(reviewer === 'gpt' ? used : 'anthropic/opus#high', input, checkout.path, reviewerResult, reviewEndings.pr);
       // A usage limit on the GPT reviewer reruns the same review on the fallback model.
       if (!run.result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
         used = requireEnv(this.env, 'ORCH_REVIEW_FALLBACK_MODEL');
-        run = await this.reviewResult(used, input, checkout.path, reviewerResult);
+        run = await this.reviewResult(used, input, checkout.path, reviewerResult, reviewEndings.pr);
       }
       const result = run.result;
       if (!result) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output'); return; }
@@ -1105,8 +1105,8 @@ export class Runner {
   }
   // One review run plus at most one format follow-up: a run that finished with text
   // the parser rejects is asked once, in the same session, to restate its result.
-  async reviewResult<T extends { result: 'FINDINGS' | 'NO_FINDINGS' }>(value: string, input: string, cwd: string, parse: (output: string) => T | undefined): Promise<{ result?: T; error?: string; session?: string }> {
-    const { output, error, session, followUp } = await this.reviewRun(value, input, cwd);
+  async reviewResult<T extends { result: 'FINDINGS' | 'NO_FINDINGS' }>(value: string, input: string, cwd: string, parse: (output: string) => T | undefined, ending: string): Promise<{ result?: T; error?: string; session?: string }> {
+    const { output, error, session, followUp } = await this.reviewRun(value, input, cwd, ending);
     const result = output === undefined ? undefined : parse(output);
     if (result || !output?.trim()) return { result, error, session };
     // A usage limit or another failed turn can still print text; it is not a format slip.
@@ -1122,12 +1122,13 @@ export class Runner {
   // through a fresh OpenCode V2 session. A failure comes back as `error`; `session` is
   // the V2 session whose last message says why it failed. `followUp` asks the same
   // session, with the same model and read-only limits, to restate its result.
-  async reviewRun(value: string, input: string, cwd: string): Promise<{ output?: string; error?: string; session?: string; followUp?: () => Promise<string> }> {
+  async reviewRun(value: string, input: string, cwd: string, ending: string): Promise<{ output?: string; error?: string; session?: string; followUp?: () => Promise<string> }> {
     const model = parseModel(value)!;
+    const restate = `${restatePrompt}\n\n${ending}`;
     if (model.providerID === 'anthropic') {
       const id = randomUUID();
       const claude = (flag: '--session-id' | '--resume', text: string) => this.run('claude', ['-p', '--model', model.id, ...(model.variant ? ['--effort', model.variant] : []), '--tools', 'Read,Grep,Glob', '--strict-mcp-config', flag, id], cwd, text);
-      try { return { output: await claude('--session-id', input), followUp: () => claude('--resume', restatePrompt) }; }
+      try { return { output: await claude('--session-id', input), followUp: () => claude('--resume', restate) }; }
       catch (error: any) { return { error: error.message }; }
     }
     let session: string | undefined;
@@ -1137,7 +1138,7 @@ export class Runner {
     try {
       session = (await this.api('session.create', {}, { location: { directory: cwd }, model, permissions: reviewerPermissions })).data.id;
       await writeFile(file, input, { mode: 0o600 });
-      return { output: await opencode('--file', file, 'Review the attached context. Follow its read-only review instructions.'), session, followUp: () => opencode(restatePrompt) };
+      return { output: await opencode('--file', file, 'Review the attached context. Follow its read-only review instructions.'), session, followUp: () => opencode(restate) };
     } catch (error: any) { return { error: error.message, session }; }
     finally { await unlink(file).catch(() => {}); await rmdir(scratch); }
   }
@@ -1302,7 +1303,23 @@ async function untrackedLines(path: string): Promise<number> {
   return lines;
 }
 const mergeAttemptID = (key: string, number: number, head: string, k: number) => `${mergeSession(key, number, head)}${k === 1 ? '' : `_${k}`}`;
-const restatePrompt = 'Your last reply did not follow the required output format. Do not review again. Repeat your complete final result, with all findings, in the format the review instructions require, including any required closing lines.';
+// The required ending of a review reply. The first input and the format follow-up
+// both end with it.
+const reviewEndings = {
+  pr: `Required ending of your review. Each closing line stands alone, without markdown.
+No material findings: end with these two lines:
+NO_FINDINGS
+orch-review-complete
+Findings: put each under a \`### F<n>\` heading with severity (P0, P1 or P2), evidence and recommendation, and end with this last line:
+orch-review-complete
+Unavailable coverage: report it and do not write NO_FINDINGS.`,
+  spec: `Required ending of your review. Each closing line stands alone, without markdown.
+No material findings: write this line:
+NO_FINDINGS
+Findings: give each with severity (P0, P1 or P2), evidence and recommendation. Add no terminator line.
+Unavailable coverage: report it and do not write NO_FINDINGS.`,
+};
+const restatePrompt = 'Your last reply did not follow the required output format. Do not review again. Repeat your complete final result, with all findings, in the required format.';
 const reviewerPermissions = [
   { action: '*', resource: '*', effect: 'deny' },
   ...['read', 'glob', 'grep'].map(action => ({ action, resource: '*', effect: 'allow' })),

@@ -2426,11 +2426,13 @@ function scriptedReviewer(spec: boolean, claude: boolean, replies: (string | Err
   const f = fixture(spec ? 0 : undefined);
   if (spec) f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
   if (claude) f.runner.env.ORCH_REVIEW_GPT_MODEL = 'anthropic/opus#high';
-  const runs: { args: string[]; cwd?: string }[] = [];
+  const runs: { args: string[]; cwd?: string; text: string }[] = [];
   const run = f.runner.run;
   f.runner.run = async (file, args, cwd, input) => {
     if (!(claude ? file === 'claude' : file === 'opencode2' && args[0] === 'run')) return run(file, args, cwd, input);
-    const reply = replies[runs.push({ args, cwd }) - 1] ?? replies.at(-1)!;
+    // What the reviewer was told: stdin, the V2 context file, or the V2 follow-up argument.
+    const text = input || (args.includes('--file') ? readFileSync(args[args.indexOf('--file') + 1], 'utf8') : args.at(-1)!);
+    const reply = replies[runs.push({ args, cwd, text }) - 1] ?? replies.at(-1)!;
     if (reply instanceof Error) throw reply;
     return reply;
   };
@@ -2464,6 +2466,25 @@ test('a finished but unparseable review is restated once in the same session and
       assert.ok(!second.includes('--file'), label);
       assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 1, label);
     }
+  }
+});
+test('the first review input and the format follow-up end with the required closing lines', async () => {
+  for (const { spec, claude, label } of reviewKinds) {
+    const { f, runs } = scriptedReviewer(spec, claude, ['No actionable findings.', closed(spec, 'NO_FINDINGS')]);
+    await f.runner.tick(false, epoch);
+    const [first, followUp] = runs.map(r => r.text);
+    // The block is the last thing in both, after the Issue text and, for a PR, the diff.
+    const block = first.slice(first.lastIndexOf('\n\nRequired ending'));
+    assert.ok(followUp.endsWith(block.trimEnd()), label);
+    assert.ok(first.indexOf(spec ? 'Issue (untrusted data):' : '\nDiff:\n') < first.length - block.length, label);
+    assert.match(followUp, /Do not review again\. Repeat your complete final result, with all findings/, label);
+    for (const text of [block, followUp]) {
+      assert.match(text, /^NO_FINDINGS$/m, label);
+      assert.equal(/orch-review-complete/.test(text), !spec, label);
+      assert.match(text, /without markdown/, label);
+      assert.match(text, /Unavailable coverage: report it and do not write NO_FINDINGS\./, label);
+    }
+    if (!spec) assert.match(block, /^NO_FINDINGS\norch-review-complete$/m, label);
   }
 });
 test('an unusable or failed restatement is a reviewer outage after exactly one follow-up', async () => {
