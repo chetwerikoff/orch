@@ -38,6 +38,14 @@ A proposed gate, receipt, store, queue, watcher, lease, retry layer, or
 persistent state must be justified by a concrete invariant that existing
 authoritative state (GitHub Issue, PR, commit, CI, statuses) cannot protect.
 
+## Specification precedence
+
+Authorized `orch-architect-decision` comments supplied with the Issue are part
+of the specification. A decision overrides the Issue body and older decisions
+where they conflict; body text made stale by a decision is not a finding by
+itself. A decision does not excuse an unstated side effect: report that as a
+finding.
+
 ## Findings
 
 For each material finding give:
