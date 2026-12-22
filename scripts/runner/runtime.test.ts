@@ -1127,6 +1127,7 @@ test('a forged foreign-author PASS or review cannot skip review, repair status, 
 test('dirty or unpushed first worker does not prevent the next Issue being reviewed', async () => {
   for (const dirty of [true, false]) {
     const f = fixture(2); const run = f.runner.run;
+    delete f.live[`ses_${f.project.key}_1`];
     f.runner.run = async (file, args, cwd, input) => {
       if (file === 'git' && cwd === `${worker}1`) {
         if (dirty && args[0] === 'status') return '?? scratch.txt\n';
@@ -1138,6 +1139,39 @@ test('dirty or unpushed first worker does not prevent the next Issue being revie
     assert.match(f.output.join('\n'), /#1 error: Reviewer needs a clean worker checkout at the exact PR head/);
     assert.equal(f.comments.get(101), undefined); assert.equal(f.comments.get(102)!.length, 1);
     assert.match(f.output.at(-1)!, /^GitHub REST calls: \d+$/);
+  }
+});
+test('a due review waits for an active worker to push, then runs the same round', async () => {
+  for (const dirty of [true, false]) {
+    const f = fixture(); const run = f.runner.run;
+    const unpushed = 'b'.repeat(40);
+    let pending = true;
+    f.runner.run = async (file, args, cwd, input) => {
+      if (pending && file === 'git' && cwd === `${worker}1`) {
+        if (dirty && args[0] === 'status') return ' M scripts/a.ts\n';
+        if (!dirty && args[0] === 'rev-parse' && args[1] === 'HEAD') return unpushed;
+      }
+      return run(file, args, cwd, input);
+    };
+    assert.equal(await f.runner.tick(false, epoch), true);
+    assert.ok(f.output.includes(dirty
+      ? `#1 review waits: worker is active, checkout ${sha.slice(0, 7)} is not clean`
+      : `#1 review waits: worker is active, checkout ${unpushed.slice(0, 7)} differs from PR head ${sha.slice(0, 7)}`), f.output.join('\n'));
+    assert.equal(f.calls.filter(c => c.file === 'opencode2' && ['run', 'session.create', 'session.prompt'].includes(c.args[0] === 'run' ? 'run' : c.args[1])).length, 0);
+    assert.equal(f.comments.size, 0);
+    assert.equal(f.statuses.size, 0);
+    assert.equal(architectSends(f).length, 0);
+    assert.equal(f.inboxes.size, 0);
+
+    // After the push the checkout is clean at the new PR head and the worker is still active.
+    const pushed = dirty ? 'c'.repeat(40) : unpushed;
+    f.prs.get(1)!.head.sha = pushed;
+    pending = false;
+    f.runner.run = async (file, args, cwd, input) =>
+      file === 'git' && cwd === `${worker}1` && args[0] === 'rev-parse' && args[1] === 'HEAD' ? pushed : run(file, args, cwd, input);
+    assert.equal(await f.runner.tick(false, epoch), true);
+    assert.equal(f.comments.get(101)!.length, 1);
+    assert.match(f.comments.get(101)![0].body, new RegExp(`^orch-review\nhead-sha: ${pushed}\nreviewer: gpt\nround: 1\n`));
   }
 });
 test('a malformed first Issue leaves the second Issue unblocked and reports failure', async () => {

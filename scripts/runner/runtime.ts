@@ -1100,7 +1100,13 @@ export class Runner {
       return;
     }
     const checkout = tree!;
-    if (await this.git(['rev-parse', 'HEAD'], checkout.path) !== sha || await this.git(['status', '--porcelain'], checkout.path)) throw new Error('Reviewer needs a clean worker checkout at the exact PR head.');
+    const head = await this.git(['rev-parse', 'HEAD'], checkout.path);
+    if (head !== sha || await this.git(['status', '--porcelain'], checkout.path)) {
+      if (!f.worker?.active) throw new Error('Reviewer needs a clean worker checkout at the exact PR head.');
+      // A running worker has not pushed yet; a later tick derives the review again.
+      this.print(`#${f.number} review waits: worker is active, checkout ${head.slice(0, 7)} ${head === sha ? 'is not clean' : `differs from PR head ${sha.slice(0, 7)}`}`);
+      return;
+    }
     await this.git(['fetch', 'origin', 'main'], checkout.path);
     const prompt = await readFile(new URL('../../prompts/pr-review.md', import.meta.url), 'utf8');
     const diff = await this.git(['diff', 'origin/main...' + sha], checkout.path);
