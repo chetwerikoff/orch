@@ -174,6 +174,7 @@ node scripts/runner/cli.ts start 12
 node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high
 node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]'
 node scripts/runner/cli.ts say 12 "Continue with the Issue's specified option."
+node scripts/runner/cli.ts say 12 --now "Commit and push the present state."
 node scripts/runner/cli.ts tick --dry-run
 node scripts/runner/cli.ts orchestrator-start
 node scripts/runner/cli.ts say orchestrator "Read the current queue and report its status."
@@ -325,8 +326,16 @@ question (empty, or `none`, `n/a`, `no`, `nothing`, `-`, case-insensitive, punct
 trimmed) is ignored.
 
 `say <N> "<text>"` sends to the latest worker through its backend with ID
-`msg_<key>_<N>_say_<epoch-ms>`. For Claude it fails while the unit is active; retry
-after it stops. This is also how the orchestrator answers `orch-ask` requests.
+`msg_<key>_<N>_say_<epoch-ms>`. For Claude and Cursor it fails while the unit is
+active; retry after it stops. This is also how the orchestrator answers `orch-ask`
+requests.
+
+`say <N> --now "<text>"` reaches a worker in the middle of a turn. V2 gets
+`delivery: 'steer'` (before the next model call, no interrupt; plain `say` queues
+until the turn ends). For an active Claude or Cursor worker it stops that worker's
+unit, waits up to 2 minutes for it to be inactive (on timeout it names the unit and
+sends nothing), then resumes with the text; an inactive worker gets a plain `say`.
+`say orchestrator` has no `--now`.
 
 Claude runs with `--output-format stream-json --verbose`, so the journal carries
 every step, not only the final answer. The visible Orca terminal runs
@@ -335,8 +344,9 @@ every step, not only the final answer. The visible Orca terminal runs
 lines per text, tool call, and tool result, with paths relative to the worktree;
 systemd noise is hidden except a failed unit. Formatting is local and costs no
 tokens. Raw events stay in the journal.
-Interrupt a hung worker with `systemctl --user stop orch-claude-<uuid>`, then send
-its next step with `say`, or explicitly relaunch with `start --model anthropic/...`.
+Interrupt a hung worker and send its next step with `say <N> --now`, or stop it
+with `systemctl --user stop orch-claude-<uuid>` and explicitly relaunch with
+`start --model anthropic/...`.
 Never open interactive `claude --resume` on a worker: two processes must not
 write one session.
 
@@ -371,7 +381,8 @@ systemd-run --user --collect --unit orch-cursor-<chat-id> --expand-environment=n
 The unit's working directory determines the transcript project. `--collect`
 permits another launch after failure; literal prompt text and PATH handling match
 Claude. The active unit is the only lock: ordinary prompts wait for another tick;
-`say <N> "<text>"` fails while active. Never run a concurrent interactive resume.
+`say <N> "<text>"` fails while active (`--now` stops the unit first). Never run a
+concurrent interactive resume.
 Dedup checks the exact `orch-msg:` first prompt line in user messages, after
 Cursor's timestamp/`<user_query>` prefix (when present). Smoke history
 counts `msg_<key>_<N>_smoke_` IDs but not `msg_<key>_<N>_smoke_fix_`, across suffixes.
@@ -380,9 +391,9 @@ timestamp. Pending requests are empty; the orchestrator reads a last-message
 question as `asks` on a stopped notice.
 
 The visible Orca terminal follows `journalctl --user -f -u orch-cursor-<chat-id>`.
-Read the transcript for last messages. Interrupt with
-`systemctl --user stop orch-cursor-<chat-id>`, then send the next step via `say`,
-or relaunch with `start <N> --model cursor/<model>`.
+Read the transcript for last messages. Interrupt and send the next step with
+`say <N> --now`, or stop with `systemctl --user stop orch-cursor-<chat-id>` and
+relaunch with `start <N> --model cursor/<model>`.
 Print-mode transcripts and `--resume` continuation were confirmed on
 cursor-agent 2026.10.22. If an installed version stops supporting either, stop
 and report it in the PR; do not add a store.
