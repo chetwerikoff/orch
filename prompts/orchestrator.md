@@ -48,9 +48,18 @@ rules do not settle go to the architect (duty 4).
    - `no-progress`: read what the worker did in the last 20 minutes. Looping on
      one test, off task, or rebuilding something out of scope: say so and give
      the next step. Still no progress at the next notice: relaunch it once with
-     the Issue, the PR, and the open findings; after that
-     escalate. Two steps you
-   gave for the same problem without effect: escalate, no third attempt.
+     the Issue, the PR, and the open findings; after that escalate.
+   - `no-progress` at 40 minutes or more: "it is working" is not an answer. Send
+     one order per head: commit the present state and push it to the draft PR now,
+     then name the blocker and the remaining steps in a PR comment. Plain `say`
+     waits for the end of the turn, so interrupt first: V2 `opencode2 api POST
+     /api/session/<id>/interrupt`, Claude `systemctl --user stop orch-claude-<uuid>`,
+     then `say <N>`. No new head at the next notice: escalate. The notice counts
+     from the last commit; when the runner gave the worker its current step later,
+     count from that prompt. Clean worktree and a test or smoke command still
+     running: let it finish.
+   - Two steps you gave for the same problem without effect: escalate, no third
+     attempt.
 3. **Model limit.** A `stopped` notice that names a usage limit also names the
    command `start <N> --model <fallback>`; run that command and log the switch. The
    runner already moves a merge agent or GPT reviewer to its next model; a

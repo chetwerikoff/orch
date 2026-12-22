@@ -47,6 +47,10 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 ```
 
 - **Done signal:** the PR leaving draft, not the worker's report.
+- **Work in progress is pushed.** While a worker has uncommitted changes, it
+  commits and pushes them to its branch at least every 30 minutes and before any
+  long command, and opens the draft PR with the first push. Failing tests are fine
+  in a draft; the commit subject starts with `WIP:`.
 - **Order:** CI → review → smoke. A review is due until its one round is complete.
   A smoke fix goes back through CI to smoke, not to a new review round.
 - **Fixes:** the same worker session applies review and smoke findings. After a
