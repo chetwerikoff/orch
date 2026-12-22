@@ -221,6 +221,9 @@ export function ciState(checks: any[], statuses: any[]): Facts['ci'] {
   return ciFacts(checks, statuses).ci;
 }
 
+export function predecessorNumbers(body: string | null | undefined): number[] {
+  return [...new Set([...(body ?? '').matchAll(/depends on #(\d+)/gi)].map(m => Number(m[1])))];
+}
 export function tierOfOptional(body: string): Facts['tier'] | undefined {
   const tier = /```complexity-tier\s*\n\s*tier:\s*(T[123])\b/.exec(body)?.[1];
   return tier as Facts['tier'] | undefined;
