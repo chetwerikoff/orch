@@ -3173,3 +3173,13 @@ test('V2 step start reads delivered messages only, past a newer say', async () =
   f.inboxes.set('ses_orch_1', [{ id: `msg_orch_1_ci_${sha}`, time: { created: 3 } }]);
   assert.deepEqual(stepOf('orch', 1, await f.runner.v2('ses_orch_1').messages(1)), { prompt: { id: 'msg_orch_1_start_1', at: 1 }, others: 1, newest: 2 });
 });
+
+test('progress wake is sent while a busy orchestrator defers its notice', async () => {
+  const f = longWorker();
+  const c = cursorOrchestrator(f);
+  c.state.active = true;
+  await f.runner.tick(false, wakeMinute(60));
+  assert.match(f.output.join('\n'), /#1 deferred: orchestrator busy msg_orch_1_no-progress_/);
+  assert.equal(progressSends(f).length, 1);
+  assert.equal(progressMarkers(f).length, 1);
+});
