@@ -1,11 +1,16 @@
 import { workerPattern } from './project.ts';
+import { reviewFindings, parseDecisionDeclines } from './github.ts';
 
 export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'SPEC' | 'READY' | 'HELD' | 'MERGED' | 'ESCALATED';
 // `failure` is set when the session's last idle failed; `limit` marks a provider usage limit.
 export type Failure = { reason: string; limit: boolean };
 export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
 export type Request = { id: string; session: string; text: string };
-export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string };
+export type Review = { head: string; reviewer: string; round: number; result: 'FINDINGS' | 'NO_FINDINGS'; text: string; id?: number; created_at?: string };
+export type Finding = { reviewer: string; id: string; severity: string };
+export type DispositionLine = { reviewer: string; id: string; severity: string; kind: 'fixed' | 'declined'; reason?: string };
+export type FindingsComment = { id?: number; created_at?: string; round: number; lines: DispositionLine[] };
+export type DecisionComment = { id?: number; created_at?: string; body: string };
 export type Smoke = { id?: number; head: string; result: 'PASS' | 'FAIL' | 'BLOCKED'; text: string };
 export type SpecReview = { reviewer: 'gpt' | 'opus' | 'third'; round: number; model?: string; skipped?: boolean; text: string };
 export type SpecEditor = { round: number; text: string };
@@ -19,6 +24,7 @@ export type Facts = {
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
   statuses: Record<string, string>; escalated?: boolean; mergeGate?: boolean; mergeReleases?: string[]; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
+  findingsComments?: FindingsComment[]; decisions?: DecisionComment[]; architectWakes?: string[];
   spec?: SpecState;
 };
 export type Action =
@@ -34,7 +40,8 @@ export type Action =
   | { kind: 'merge' }
   | { kind: 'finish' }
   | { kind: 'escalate'; reason: string; smokeReport?: number };
-export type Decision = { stage: Stage; action: Action };
+export type DeclineWake = { basis: string; text: string; marker: string };
+export type Decision = { stage: Stage; action: Action; wake?: DeclineWake };
 const period = 20 * 60_000;
 // `key` is the project key; every message ID carries it because V2 message IDs are global.
 export const messageID = (key: string, n: number, kind: string, suffix: string | number) => `msg_${key}_${n}_${kind}_${suffix}`;
@@ -173,6 +180,214 @@ function decideSpec(f: Facts): Decision {
   return { stage: 'SPEC', action: { kind: 'spec-escalate', round: plan.round, reason: `${plan.stage} produced no result` } };
 }
 
+type Timed = { id?: number; created_at?: string; seq?: number };
+const timeOf = (value: Timed) => {
+  const time = Date.parse(value.created_at ?? '');
+  return Number.isFinite(time) ? time : undefined;
+};
+const compareChron = (a: Timed, b: Timed): number => {
+  const at = timeOf(a), bt = timeOf(b);
+  if (at !== undefined || bt !== undefined) {
+    if (at === undefined) return -1;
+    if (bt === undefined) return 1;
+    if (at !== bt) return at < bt ? -1 : 1;
+  }
+  if (a.id !== undefined || b.id !== undefined) {
+    if (a.id === undefined) return -1;
+    if (b.id === undefined) return 1;
+    if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+  }
+  return (a.seq ?? 0) - (b.seq ?? 0);
+};
+const isBlockingSeverity = (severity: string) => severity === 'P0' || severity === 'P1' || severity === 'P?';
+export const reviewMissingPromptID = (f: Pick<Facts, 'key' | 'number' | 'worker'>, round: number, head: string) =>
+  workerPromptID(f, `review_missing_${round}`, head);
+export const declinePromptID = (f: Pick<Facts, 'key' | 'number' | 'worker'>, decision: Pick<DecisionComment, 'id' | 'created_at'>) =>
+  workerPromptID(f, 'declines', String(decision.id ?? decision.created_at ?? 'decision'));
+
+type FindingState = {
+  finding: Finding; review: Review;
+  line?: Pick<DispositionLine, 'kind' | 'reason'>;
+  accepted: boolean; acceptedBy?: DecisionComment; acceptedByOrder?: number;
+  ordered: boolean; orderedBy?: DecisionComment; orderedByOrder?: number;
+  settled: boolean;
+};
+type BlockingDecline = { state: FindingState; reason: 'declined' | 'no disposition' | 'no new head'; note?: string };
+export type DeclineAnalysis = {
+  round: number; reviewedHead?: string; basis?: Timed; findings: Finding[]; states: FindingState[];
+  blocking: BlockingDecline[]; ordered: FindingState[]; missingPrompt: Finding[];
+  orderDecision?: DecisionComment; wake?: DeclineWake;
+};
+const emptyDeclineAnalysis = (): DeclineAnalysis => ({ round: 0, findings: [], states: [], blocking: [], ordered: [], missingPrompt: [] });
+const findingKey = (finding: Pick<Finding, 'reviewer' | 'id'>) => `${finding.reviewer}\0${finding.id}`;
+
+function analyzeDeclines(f: Facts): DeclineAnalysis {
+  const p = f.pr;
+  if (!p) return emptyDeclineAnalysis();
+  const round = Math.max(0, ...f.reviews.map(r => r.round));
+  if (!round) return emptyDeclineAnalysis();
+  const latest = new Map<string, Review>();
+  for (const review of f.reviews.filter(r => r.round === round)) latest.set(review.reviewer, review);
+  const last = [...latest.values()];
+  const required = f.tier === 'T3' ? ['gpt', 'opus'] : ['gpt'];
+  if (!required.every(name => last.some(r => r.reviewer === name))) return emptyDeclineAnalysis();
+  const findingReviews = last.filter(r => r.result === 'FINDINGS');
+  if (!findingReviews.length) return emptyDeclineAnalysis();
+  const reviewTimes = last.map((review, seq) => ({ review, timed: { ...review, seq } as Timed }));
+  reviewTimes.sort((a, b) => compareChron(a.timed, b.timed));
+  const basisReview = reviewTimes.at(-1)!.review;
+  const reviewedHead = basisReview.head;
+  const states: FindingState[] = findingReviews.flatMap(review => reviewFindings(review).map(finding => ({ finding, review, accepted: false, ordered: false, settled: false })));
+  const byKey = new Map(states.map(state => [findingKey(state.finding), state]));
+  const comments = (f.findingsComments ?? []).filter(c => c.round === round);
+  const decisions = f.decisions ?? [];
+  type Event = { kind: 'comment'; comment: FindingsComment; timed: Timed } | { kind: 'decision'; decision: DecisionComment; timed: Timed };
+  const events: Event[] = [
+    ...comments.map((comment, i) => ({ kind: 'comment' as const, comment, timed: { ...comment, seq: i + 1 } })),
+    ...decisions.map((decision, i) => ({ kind: 'decision' as const, decision, timed: { ...decision, seq: 100_000 + i } })),
+  ].sort((a, b) => compareChron(a.timed, b.timed));
+  let basis: Timed = { ...basisReview, seq: 0 };
+  let eventOrder = 0;
+  for (const event of events) {
+    eventOrder++;
+    if (event.kind === 'comment') {
+      if (compareChron(event.timed, basis) >= 0) basis = event.timed;
+      for (const line of event.comment.lines) {
+        const state = byKey.get(findingKey(line));
+        if (!state || state.accepted) continue;
+        state.line = { kind: line.kind, ...(line.reason === undefined ? {} : { reason: line.reason }) };
+        state.ordered = false; state.orderedBy = undefined; state.orderedByOrder = undefined;
+      }
+      continue;
+    }
+    const decision = event.decision;
+    const declines = parseDecisionDeclines(decision.body);
+    if (!declines || compareChron(event.timed, basis) <= 0) continue;
+    const candidates = states.filter(state => !state.accepted && (
+      (state.line?.kind === 'declined' && isBlockingSeverity(state.finding.severity))
+      || state.line?.kind === 'fixed'
+    ));
+    if (!candidates.length) continue;
+    if (declines.kind === 'accepted') {
+      for (const state of candidates) {
+        state.accepted = true; state.acceptedBy = decision; state.acceptedByOrder = eventOrder;
+        state.ordered = false; state.orderedBy = undefined; state.orderedByOrder = undefined;
+      }
+      continue;
+    }
+    let ordered = candidates;
+    if (declines.names?.length && declines.names.every(name => states.some(state => state.finding.reviewer === name.reviewer && state.finding.id === name.id))) {
+      ordered = [...new Set(declines.names.map(name => candidates.find(state => state.finding.reviewer === name.reviewer && state.finding.id === name.id)).filter(Boolean) as FindingState[])];
+      const orderedSet = new Set(ordered);
+      for (const state of candidates) if (!orderedSet.has(state)) {
+        state.accepted = true; state.acceptedBy = decision; state.acceptedByOrder = eventOrder;
+        state.ordered = false; state.orderedBy = undefined; state.orderedByOrder = undefined;
+      }
+    }
+    for (const state of ordered) {
+      state.ordered = true; state.orderedBy = decision; state.orderedByOrder = eventOrder;
+    }
+  }
+  // A decision newer than the final basis also speaks for findings the worker never disposed of.
+  const missingStates = states.filter(state => !state.line && !state.accepted);
+  if (missingStates.length) {
+    const applicable = decisions.map((decision, i) => ({ decision, timed: { ...decision, seq: 200_000 + i } as Timed }))
+      .filter(({ decision, timed }) => parseDecisionDeclines(decision.body) && compareChron(timed, basis) > 0)
+      .sort((a, b) => compareChron(a.timed, b.timed)).at(-1);
+    if (applicable) {
+      const declines = parseDecisionDeclines(applicable.decision.body)!;
+      if (declines.kind === 'accepted') {
+        for (const state of missingStates) {
+          state.accepted = true; state.acceptedBy = applicable.decision; state.acceptedByOrder = 300_000;
+        }
+      } else {
+        let ordered = missingStates;
+        if (declines.names?.length && declines.names.every(name => states.some(state => state.finding.reviewer === name.reviewer && state.finding.id === name.id))) {
+          ordered = [...new Set(declines.names.map(name => missingStates.find(state => state.finding.reviewer === name.reviewer && state.finding.id === name.id)).filter(Boolean) as FindingState[])];
+          const orderedSet = new Set(ordered);
+          for (const state of missingStates) if (!orderedSet.has(state)) {
+            state.accepted = true; state.acceptedBy = applicable.decision; state.acceptedByOrder = 300_000;
+          }
+        }
+        for (const state of ordered) {
+          state.ordered = true; state.orderedBy = applicable.decision; state.orderedByOrder = 300_000;
+        }
+      }
+    }
+  }
+  const idleClean = !f.worker?.active && !f.worker?.failure;
+  const findingsPromptSeen = comments.length > 0 || f.seen.includes(workerPromptID(f, `review_${round}`, reviewedHead));
+  const missingPromptSeen = f.seen.includes(reviewMissingPromptID(f, round, reviewedHead));
+  const blocking: BlockingDecline[] = [];
+  const ordered: FindingState[] = [];
+  const missingPrompt: Finding[] = [];
+  for (const state of states) {
+    const headUnchanged = p.head === state.review.head;
+    if (state.accepted) { state.settled = true; continue; }
+    if (state.ordered) {
+      ordered.push(state); state.settled = false; continue;
+    }
+    if (!state.line) {
+      if (!findingsPromptSeen || !idleClean) { state.settled = false; continue; }
+      if (!missingPromptSeen) { missingPrompt.push(state.finding); state.settled = false; continue; }
+      blocking.push({ state, reason: 'no disposition' }); state.settled = false; continue;
+    }
+    if (state.line.kind === 'fixed') {
+      if (!headUnchanged) { state.settled = true; continue; }
+      state.settled = false;
+      if (idleClean) blocking.push({ state, reason: 'no new head' });
+      continue;
+    }
+    if (isBlockingSeverity(state.finding.severity)) {
+      state.settled = false;
+      blocking.push({ state, reason: 'declined', ...(state.line.reason === undefined ? {} : { note: state.line.reason }) });
+    } else state.settled = true;
+  }
+  const basisId = basis.id !== undefined ? String(basis.id) : (basis.created_at ?? '');
+  const basisKey = basisId || 'unknown';
+  const orderedWithDecision = ordered.filter(state => state.orderedBy);
+  const orderState = [...orderedWithDecision].sort((a, b) => (b.orderedByOrder ?? 0) - (a.orderedByOrder ?? 0))[0];
+  const markerSeen = basisId !== '' && (f.architectWakes ?? []).includes(basisId);
+  let wake: DeclineWake | undefined;
+  if (blocking.length && idleClean && !markerSeen) {
+    const entries = blocking.map(({ state, reason, note }) => {
+      const key = `${state.finding.reviewer} ${state.finding.id} ${state.finding.severity}`;
+      if (reason !== 'declined') return `${key} ${reason}`;
+      const unreadable = state.finding.severity === 'P?' ? ' (unreadable severity)' : '';
+      return `${key} declined${note ? `: ${note}` : ''}${unreadable}`;
+    });
+    wake = {
+      basis: basisKey,
+      marker: `orch-architect-wake ${basisKey}`,
+      text: `orch-notify #${f.number} declined PR #${p.number} basis ${basisKey}: ${entries.join('; ')}; reply with an orch-architect-decision comment: declines: accepted, declines: fix, or declines: fix <reviewer> <finding id>, ...`,
+    };
+  }
+  return {
+    round, reviewedHead, basis, findings: states.map(state => state.finding), states, blocking, ordered, missingPrompt,
+    ...(orderState?.orderedBy ? { orderDecision: orderState.orderedBy } : {}),
+    ...(wake ? { wake } : {}),
+  };
+}
+
+export function declineNeedsIssue(f: Facts): boolean {
+  const analysis = analyzeDeclines(f);
+  return analysis.blocking.length > 0 || analysis.ordered.length > 0;
+}
+
+function reviewStatusFromAnalysis(f: Facts, review: Review, analysis: DeclineAnalysis): { state: 'success' | 'failure'; description: string } {
+  if (review.result === 'NO_FINDINGS') return { state: 'success', description: `Round ${review.round}: NO_FINDINGS` };
+  const states = analysis.states.filter(state => state.review.reviewer === review.reviewer
+    && state.review.round === review.round && state.review.head === review.head && state.review.text === review.text);
+  if (!states.length || !states.every(state => state.settled)) return { state: 'failure', description: `Round ${review.round}: FINDINGS` };
+  const accepted = states.filter(state => state.acceptedBy).sort((a, b) => (b.acceptedByOrder ?? 0) - (a.acceptedByOrder ?? 0))[0]?.acceptedBy;
+  if (accepted) return { state: 'success', description: `Architect decision comment ${accepted.id ?? accepted.created_at ?? 'unknown'}` };
+  return { state: 'success', description: 'only P2 declined' };
+}
+
+export function reviewStatus(f: Facts, review: Review) {
+  return reviewStatusFromAnalysis(f, review, analyzeDeclines(f));
+}
+
 export function decide(f: Facts): Decision {
   if (f.spec) return decideSpec(f);
   const none: Action = { kind: 'none' };
@@ -187,69 +402,102 @@ export function decide(f: Facts): Decision {
   const failures = (f.ciFailures ?? []).slice(0, 10).join('\n');
   if (p?.merged) return out('MERGED', { kind: 'finish' });
   if (f.escalated) return out('ESCALATED', { kind: 'finish' });
+  let analysis = emptyDeclineAnalysis();
   if (!p || p.draft) {
     d = p && f.worker && !f.worker.active && f.ci !== 'pending'
       ? prompt('WORKING', 'cidone', `CI ${f.ci} on draft PR #${p.number}, head ${p.head}; fix it, or mark the PR ready when the Issue is done.${failures ? `\n${failures}` : ''}`)
       : out('WORKING');
-  }
-  else if (f.ci !== 'success' && p.conflict) d = base();
-  else if (f.ci === 'failure') d = prompt('FIXING', 'ci', `Fix failing CI on PR #${p.number}, head ${p.head}; push the fix.${failures ? `\n${failures}` : ''}`);
-  else if (f.ci !== 'success') d = out('CI');
-  else {
-    const reviewers = f.tier === 'T3' ? ['gpt', 'opus'] : ['gpt'];
-    const round = Math.max(0, ...f.reviews.map(r => r.round));
-    const last = [...new Map(f.reviews.filter(r => r.round === round).map(r => [r.reviewer, r])).values()];
-    const complete = reviewers.every(name => last.some(r => r.reviewer === name));
-    const current = last.every(r => r.head === p.head);
-    const incomplete = !complete || (last.some(r => r.head === p.head) && !current);
-    const findings = last.some(r => r.result === 'FINDINGS');
-    const pass = f.smokeNotApplicable || f.smokes.some(s => s.result === 'PASS');
-    const failure = f.smokes.filter(s => s.result !== 'PASS' && !(s.result === 'BLOCKED' && s.id !== undefined && f.escalatedSmokeReports?.includes(s.id)));
-    const latestFailure = failure.at(-1);
-    // Once smoke has started, its fixes never open another review round.
-    const smokeStarted = f.smokeStarted || f.smokes.length > 0;
-    if (!smokeStarted && (!round || incomplete)) {
-      const next = round || 1;
-      const done = f.reviews.filter(r => r.round === next && r.head === p.head);
-      const missing = reviewers.filter(name => !done.some(r => r.reviewer === name));
-      d = out('REVIEW', { kind: 'review', round: next, reviewers: missing });
-    } else if (!smokeStarted && current && findings && !(f.seen.includes(workerPromptID(f, `review_${round}`, p.head)) && !f.worker?.active && !f.worker?.failure)) {
-      // Prompted and the worker went cleanly idle without a new head: findings are handled; fall through to smoke.
-      d = prompt('FIXING', `review_${round}`, `Apply round ${round} orch-review findings on PR #${p.number} (head ${p.head}); push fixes, or decline findings with a one-line PR comment.`);
-    } else if (!pass && latestFailure?.result === 'BLOCKED') {
-      d = out('ESCALATED', { kind: 'escalate', reason: `Smoke blocked: ${latestFailure.text}`, ...(latestFailure.id === undefined ? {} : { smokeReport: latestFailure.id }) });
-    } else if (!pass && latestFailure?.head === p.head) {
-      d = failure.length >= 2
-        ? out('ESCALATED', { kind: 'escalate', reason: 'Smoke failed twice; operator decision required.' })
-        : prompt('FIXING', 'smoke_fix', `Fix orch-smoke-report failure on PR #${p.number}, head ${p.head}; push the fix.`);
-    } else if (!pass) {
-      d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as ${f.flow} specifies.`);
-    } else if (p.behind || p.conflict) {
-      d = base();
-    } else if (!f.merge) {
-      // The gate holds only the merge dispatch; every earlier branch above ran unchanged.
-      if (f.mergeGate && !f.mergeReleases?.includes(p.head)) {
-        const n = notice(f.key, f.number, 'held', p.head, `Issue #${f.number} PR #${p.number} head ${p.head} is held by orch:merge-gate. Release condition is in the Issue Decisions. To release, post this PR comment as an authorized author: "orch-merge-release" on the first line, then "head-sha: ${p.head}" on the second.`);
-        d = out('HELD', f.seen.includes(n.id) ? none : n);
-      } else d = out('READY', { kind: 'merge' });
+  } else {
+    analysis = analyzeDeclines(f);
+    if (f.ci !== 'success' && p.conflict) d = base();
+    else if (f.ci === 'failure') d = prompt('FIXING', 'ci', `Fix failing CI on PR #${p.number}, head ${p.head}; push the fix.${failures ? `\n${failures}` : ''}`);
+    else if (f.ci !== 'success') d = out('CI');
+    else {
+      const reviewers = f.tier === 'T3' ? ['gpt', 'opus'] : ['gpt'];
+      const round = Math.max(0, ...f.reviews.map(r => r.round));
+      const last = [...new Map(f.reviews.filter(r => r.round === round).map(r => [r.reviewer, r])).values()];
+      const complete = reviewers.every(name => last.some(r => r.reviewer === name));
+      const current = last.every(r => r.head === p.head);
+      const incomplete = !complete || (last.some(r => r.head === p.head) && !current);
+      const findings = last.some(r => r.result === 'FINDINGS');
+      const pass = f.smokeNotApplicable || f.smokes.some(s => s.result === 'PASS');
+      const failure = f.smokes.filter(s => s.result !== 'PASS' && !(s.result === 'BLOCKED' && s.id !== undefined && f.escalatedSmokeReports?.includes(s.id)));
+      const latestFailure = failure.at(-1);
+      // Once smoke has started, its fixes never open another review round.
+      const smokeStarted = f.smokeStarted || f.smokes.length > 0;
+      const reviewedHead = analysis.reviewedHead ?? p.head;
+      const findingsPromptID = workerPromptID(f, `review_${round}`, reviewedHead);
+      const findingsPromptSeen = f.seen.includes(findingsPromptID) || (f.findingsComments ?? []).some(c => c.round === round);
+      const idleClean = !f.worker?.active && !f.worker?.failure;
+      const missingLine = analysis.states.some(state => !state.accepted && !state.ordered && !state.line);
+      if (!smokeStarted && (!round || incomplete)) {
+        const next = round || 1;
+        const done = f.reviews.filter(r => r.round === next && r.head === p.head);
+        const missing = reviewers.filter(name => !done.some(r => r.reviewer === name));
+        d = out('REVIEW', { kind: 'review', round: next, reviewers: missing });
+      } else if (!smokeStarted && findings && !findingsPromptSeen) {
+        const keys = analysis.findings.map(finding => `${finding.reviewer} ${finding.id} ${finding.severity}`).join('\n');
+        d = out('FIXING', {
+          kind: 'prompt', id: findingsPromptID,
+          text: `Apply round ${round} orch-review findings on PR #${p.number} (head ${p.head}); push fixes, or decline findings. End the turn with one new PR comment:\norch-findings\nround: ${round}\n<reviewer> <finding id> <severity>: fixed\n<reviewer> <finding id> <severity>: declined: <reason>\nFindings:\n${keys}`,
+        });
+      } else if (analysis.ordered.length) {
+        const decision = analysis.orderDecision!;
+        const id = declinePromptID(f, decision);
+        const keys = analysis.ordered.map(state => `${state.finding.reviewer} ${state.finding.id} ${state.finding.severity}`).join(', ');
+        d = out('FIXING', f.seen.includes(id) ? none : {
+          kind: 'prompt', id,
+          text: `Architect decision on declined findings (comment ${decision.id ?? 'unknown'}):\n${decision.body}\nOrdered findings: ${keys}\nApply the ordered fixes, push, and end the turn with one new orch-findings PR comment carrying a newer line for each ordered finding.`,
+        });
+      } else if (!smokeStarted && findings && !(findingsPromptSeen && idleClean) && (current || missingLine)) {
+        // Prompted and the worker has not gone cleanly idle yet, or a missing disposition still needs its prompt.
+        d = out('FIXING');
+      } else if (!smokeStarted && findings && analysis.missingPrompt.length) {
+        const id = reviewMissingPromptID(f, round, reviewedHead);
+        const keys = analysis.missingPrompt.map(finding => `${finding.reviewer} ${finding.id} ${finding.severity}`).join(', ');
+        d = out('FIXING', f.seen.includes(id) ? none : {
+          kind: 'prompt', id,
+          text: `Round ${round} orch-review findings on PR #${p.number} (head ${p.head}) have no disposition line for: ${keys}. End the turn with one new PR comment:\norch-findings\nround: ${round}\n<reviewer> <finding id> <severity>: fixed\n<reviewer> <finding id> <severity>: declined: <reason>`,
+        });
+      } else if (!pass && latestFailure?.result === 'BLOCKED') {
+        d = out('ESCALATED', { kind: 'escalate', reason: `Smoke blocked: ${latestFailure.text}`, ...(latestFailure.id === undefined ? {} : { smokeReport: latestFailure.id }) });
+      } else if (!pass && latestFailure?.head === p.head) {
+        d = failure.length >= 2
+          ? out('ESCALATED', { kind: 'escalate', reason: 'Smoke failed twice; operator decision required.' })
+          : prompt('FIXING', 'smoke_fix', `Fix orch-smoke-report failure on PR #${p.number}, head ${p.head}; push the fix.`);
+      } else if (!pass) {
+        d = prompt('SMOKE', 'smoke', `CI is green and review is complete for PR #${p.number}, head ${p.head}. Run every Issue smoke-test-plan scenario in order in this checkout; publish orch-smoke-report as ${f.flow} specifies.`);
+      } else if (p.behind || p.conflict) {
+        d = base();
+      } else if (!f.merge) {
+        // The gate holds only the merge dispatch; every earlier branch above ran unchanged.
+        const gateHold = f.mergeGate && !f.mergeReleases?.includes(p.head);
+        if (gateHold) {
+          const n = notice(f.key, f.number, 'held', p.head, `Issue #${f.number} PR #${p.number} head ${p.head} is held by orch:merge-gate. Release condition is in the Issue Decisions. To release, post this PR comment as an authorized author: "orch-merge-release" on the first line, then "head-sha: ${p.head}" on the second.`);
+          d = out('HELD', f.seen.includes(n.id) ? none : n);
+        } else if (analysis.blocking.length) {
+          d = out('HELD');
+        } else d = out('READY', { kind: 'merge' });
+      }
+      else if (f.merge.active) d = out('READY');
+      // A usage limit moves to the next configured merge model; any other stop escalates.
+      else if (f.merge.failure?.limit && f.mergeNext) d = out('READY', { kind: 'merge' });
+      else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped${f.merge.failure ? ` (failed ${f.merge.failure.reason})` : ''} but PR is not merged; orchestrator must inspect.` });
+      // A posted review whose status write was interrupted needs only status repair.
+      if (d.stage !== 'REVIEW' && last.some(r => r.head === p.head && f.statuses[`orch-review/${r.reviewer}`] !== reviewStatusFromAnalysis(f, r, analysis).state)) {
+        d = out('REVIEW', { kind: 'review', round, reviewers: [] });
+      }
     }
-    else if (f.merge.active) d = out('READY');
-    // A usage limit moves to the next configured merge model; any other stop escalates.
-    else if (f.merge.failure?.limit && f.mergeNext) d = out('READY', { kind: 'merge' });
-    else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped${f.merge.failure ? ` (failed ${f.merge.failure.reason})` : ''} but PR is not merged; orchestrator must inspect.` });
-    // A posted review whose status write was interrupted needs only status repair.
-    if (d.stage !== 'REVIEW' && last.some(r => r.head === p.head && f.statuses[`orch-review/${r.reviewer}`] !== (r.result === 'NO_FINDINGS' ? 'success' : 'failure'))) {
-      d = out('REVIEW', { kind: 'review', round, reviewers: [] });
-    }
   }
+  const withWake = (decision: Decision): Decision => analysis.wake ? { ...decision, wake: analysis.wake } : decision;
   const notices = noticeCandidates(f);
   // A pending question blocks the ordinary action even after it was noticed.
   const asks = notices.filter(n => n.kind === 'asks');
   const eligible = asks.length ? asks : notices.filter(n => n.kind === 'no-progress' || (n.kind === 'stopped' && d.action.kind === 'none' && ['WORKING', 'FIXING', 'SMOKE'].includes(d.stage)));
   const n = eligible.find(n => !f.seen.includes(n.id));
-  if (n) return out(d.stage, { kind: 'notify', id: n.id, text: `orch-notify #${f.number} ${n.kind} ${n.key}\n${n.text}` });
-  if (asks.length) return out(d.stage);
-  return d;
+  if (n) return withWake(out(d.stage, { kind: 'notify', id: n.id, text: `orch-notify #${f.number} ${n.kind} ${n.key}\n${n.text}` }));
+  if (asks.length) return withWake(out(d.stage));
+  return withWake(d);
 }
 
 // A merge-train candidate: the pre-notice decision would be `merge` if the PR were

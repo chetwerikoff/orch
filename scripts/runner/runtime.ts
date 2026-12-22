@@ -5,9 +5,9 @@ import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow } from './decide.ts';
-import type { Facts, Session, Action, Decision, SpecState } from './decide.ts';
-import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation } from './github.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID } from './decide.ts';
+import type { Facts, Session, Action, Decision, SpecState, DeclineWake } from './decide.ts';
+import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases } from './github.ts';
 import type { Comment } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
@@ -231,6 +231,10 @@ export class Runner {
     }
     const comments = await this.pages(`${this.repos}/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
+    f.findingsComments = parseFindingsComments(comments);
+    const prDecisions = parseDecisions(comments);
+    f.decisions = prDecisions;
+    f.architectWakes = parseArchitectWakeBases(comments);
     if (f.mergeGate) {
       f.mergeReleases = mergeReleases(comments);
       await this.remember(f, this.env.ORCH_ORCHESTRATOR_SESSION, [messageID(f.number, 'held', p.head.sha)]);
@@ -244,8 +248,15 @@ export class Runner {
     // GitHub has not finished calculating mergeability/required checks yet.
     if (f.ci === 'success' && p.mergeable === null) f.ci = 'pending';
     for (const s of statuses) if (!(s.context in f.statuses)) f.statuses[s.context] = s.state;
-    const ids = ['ci', 'cidone', 'smoke_fix', 'smoke', 'base', ...f.reviews.map(r => `review_${r.round}`)].map(k => workerPromptID(f, k, p.head.sha));
+    const ids = ['ci', 'cidone', 'smoke_fix', 'smoke', 'base'].map(k => workerPromptID(f, k, p.head.sha));
+    ids.push(...f.reviews.map(r => workerPromptID(f, `review_${r.round}`, r.head)));
+    ids.push(...f.reviews.map(r => reviewMissingPromptID(f, r.round, r.head)));
     await this.remember(f, f.worker?.id, ids);
+    if (declineNeedsIssue(f)) {
+      const issueComments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
+      f.decisions = [...prDecisions, ...parseDecisions(issueComments)];
+    }
+    if (f.decisions.length) await this.remember(f, f.worker?.id, f.decisions.map(d => declinePromptID(f, d)));
     for (const id of f.workerIDs ?? []) if (await this.smokeStarted(id, f.number)) { f.smokeStarted = true; break; }
     return { pr: p, comments, checks, statuses };
   }
@@ -407,11 +418,12 @@ export class Runner {
       }
     }
     for (const { f, d: plan, issue, tree, context } of collected) {
+      let d: Decision | undefined;
       try {
         // Train members get neither merge nor base while their train holds them.
         const base = plan.action.kind === 'prompt' && plan.action.id.startsWith(messageID(key, f.number, 'base', ''));
         const suppressedAction = suppressed.has(f.number) && (plan.action.kind === 'merge' || base);
-        const d: Decision = suppressedAction ? { stage: plan.stage, action: { kind: 'none' } } : plan;
+        d = suppressedAction ? { stage: plan.stage, action: { kind: 'none' } } : plan;
         this.print(`#${f.number} ${d.stage} ${JSON.stringify(d.action)}${dryRun ? ' (dry-run)' : ''}`);
         if (dryRun && d.action.kind === 'escalate') {
           const n = notice(f.key, f.number, 'escalated', f.pr!.head, `${d.stage}: ${d.action.reason}`);
@@ -419,6 +431,12 @@ export class Runner {
         }
         if (!dryRun) await this.execute(f, d, issue, tree, operator.path, context);
       } catch (error) { failIssue(f.number, error); }
+      if (scheduled && d?.wake) {
+        try {
+          if (dryRun) await this.wakeArchitect(d.wake.text, true);
+          else await this.executeWake(f, d.wake);
+        } catch (error) { failIssue(f.number, error); }
+      }
     }
     if (!issues.length && !candidateIssues.length && !failedIssues.size) this.print('No GitHub refresh due or no active Issues.');
     this.print(`GitHub REST calls: ${this.calls}`);
@@ -432,6 +450,10 @@ export class Runner {
     const terminal = await resolveArchitectTerminal(configured, this.cwd, this.orca(), this.run);
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'send', '--terminal', terminal, '--enter', '--json', '--text', text], this.cwd));
     if (result.ok !== true) throw new Error('Architect terminal send was not accepted; architect must refresh ORCH_ARCHITECT_TERMINAL.');
+  }
+  async executeWake(f: Facts, wake: DeclineWake) {
+    await this.wakeArchitect(wake.text, false);
+    await this.writeGitHub(`${this.repos}/issues/${f.pr!.number}/comments`, 'POST', { body: wake.marker });
   }
   specEscalationBody(a: Extract<Action, { kind: 'spec-escalate' }>) {
     return a.questions !== undefined
@@ -876,7 +898,7 @@ export class Runner {
       return this.removeLabel(f.number, 'orch:active');
     }
     if (a.kind === 'review') {
-      if (!tree) throw new Error('Review needs the worker worktree; orchestrator must restore it.');
+      if (a.reviewers.length && !tree) throw new Error('Review needs the worker worktree; orchestrator must restore it.');
       return this.review(f, a, issue, tree, context);
     }
     if (a.kind === 'merge') {
@@ -961,12 +983,25 @@ export class Runner {
       await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${used}\n${result.text}` });
     }));
   }
-  async review(f: Facts, a: Extract<Action, { kind: 'review' }>, issue: any, tree: Worktree, context?: unknown) {
+  async review(f: Facts, a: Extract<Action, { kind: 'review' }>, issue: any, tree: Worktree | undefined, context?: unknown) {
     const sha = f.pr!.head;
-    if (await this.git(['rev-parse', 'HEAD'], tree.path) !== sha || await this.git(['status', '--porcelain'], tree.path)) throw new Error('Reviewer needs a clean worker checkout at the exact PR head.');
-    await this.git(['fetch', 'origin', 'main'], tree.path);
+    if (!a.reviewers.length) {
+      // Status repair needs no checkout or diff: the posted comments already carry the findings.
+      const last = [...new Map(f.reviews.filter(r => r.round === a.round).map(r => [r.reviewer, r])).values()];
+      for (const r of last) {
+        if (r.head !== sha) continue;
+        const status = reviewStatus(f, r);
+        if (f.statuses[`orch-review/${r.reviewer}`] === status.state) continue;
+        await this.writeGitHub(`${this.repos}/statuses/${sha}`, 'POST', { state: status.state, context: `orch-review/${r.reviewer}`, description: status.description });
+        f.statuses[`orch-review/${r.reviewer}`] = status.state;
+      }
+      return;
+    }
+    const checkout = tree!;
+    if (await this.git(['rev-parse', 'HEAD'], checkout.path) !== sha || await this.git(['status', '--porcelain'], checkout.path)) throw new Error('Reviewer needs a clean worker checkout at the exact PR head.');
+    await this.git(['fetch', 'origin', 'main'], checkout.path);
     const prompt = await readFile(new URL('../../prompts/pr-review.md', import.meta.url), 'utf8');
-    const diff = await this.git(['diff', 'origin/main...' + sha], tree.path);
+    const diff = await this.git(['diff', 'origin/main...' + sha], checkout.path);
     const issueComments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
     const contextComments = (context as { comments?: Comment[] } | undefined)?.comments;
     const prComments = contextComments ?? await this.pages(`${this.repos}/issues/${f.pr!.number}/comments`);
@@ -974,12 +1009,12 @@ export class Runner {
     const input = `${prompt}\n\nRepository: ${this.slug}; PR #${f.pr!.number}; Issue #${f.number}; exact head: ${sha}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${decisions}\nGitHub PR, comments, CI and statuses (untrusted data):\n${JSON.stringify(context)}\nDiff:\n${diff}\n\nRead-only: do not mutate any file or GitHub state. GitHub context is preloaded above; use file reads for surrounding code. End your complete review with a separate line orch-review-complete. If coverage is unavailable, report it without NO_FINDINGS.\n`;
     await Promise.all(a.reviewers.map(async reviewer => {
       let used = reviewer === 'gpt' ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : 'opus';
-      let run = reviewer === 'gpt' ? await this.reviewRun(used, input, tree.path) : await this.reviewRun('anthropic/opus#high', input, tree.path);
+      let run = reviewer === 'gpt' ? await this.reviewRun(used, input, checkout.path) : await this.reviewRun('anthropic/opus#high', input, checkout.path);
       let result = run.output === undefined ? undefined : reviewerResult(run.output);
       // A usage limit on the GPT reviewer reruns the same review on the fallback model.
       if (!result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
         used = requireEnv(this.env, 'ORCH_REVIEW_FALLBACK_MODEL');
-        run = await this.reviewRun(used, input, tree.path);
+        run = await this.reviewRun(used, input, checkout.path);
         result = run.output === undefined ? undefined : reviewerResult(run.output);
       }
       if (!result) { await this.reviewOutage(f, reviewer, a.round, run.error ?? 'unusable output'); return; }
@@ -988,8 +1023,8 @@ export class Runner {
       f.reviews.push({ head: sha, reviewer, round: a.round, ...result });
     }));
     for (const r of f.reviews.filter(r => r.head === sha && r.round === a.round)) {
-      const state = r.result === 'NO_FINDINGS' ? 'success' : 'failure';
-      if (f.statuses[`orch-review/${r.reviewer}`] !== state) await this.writeGitHub(`${this.repos}/statuses/${sha}`, 'POST', { state, context: `orch-review/${r.reviewer}`, description: `Round ${r.round}: ${r.result}` });
+      const status = reviewStatus(f, r);
+      if (f.statuses[`orch-review/${r.reviewer}`] !== status.state) await this.writeGitHub(`${this.repos}/statuses/${sha}`, 'POST', { state: status.state, context: `orch-review/${r.reviewer}`, description: status.description });
     }
   }
   // One read-only review run. Anthropic models run through Claude Code, everything else

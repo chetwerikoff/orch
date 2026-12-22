@@ -26,7 +26,7 @@ CI        --red on head-->                      FIXING
 CI        --green, review due-->                REVIEW   (status on head)
 CI        --green, no review due-->             SMOKE    (worker, in its PR checkout)
 REVIEW    --clean-->                            SMOKE
-REVIEW    --findings-->                         FIXING (then CI, then SMOKE; no new round)
+REVIEW    --findings-->                         FIXING (disposition, then CI, then SMOKE; no new round)
 REVIEW    --worker cannot fix-->                ESCALATED (orchestrator, on asks/stopped notice)
 SMOKE     --same-PR PASS exists-->              READY    (CI green on current head)
 SMOKE     --fail (1st)-->                       FIXING
@@ -36,7 +36,8 @@ FIXING    --new head pushed-->                  CI
 READY     --runner starts merge agent-->        MERGED
 READY     --behind / conflict-->                FIXING
 READY     --orch:merge-gate, no release for head--> HELD   (notify orchestrator once per head)
-HELD      --release comment for head-->         READY
+READY     --blocking decline unsettled-->       HELD   (architect wake once per basis; no notice)
+HELD      --release comment for head / decline settled--> READY
 READY(2+) --runner builds one train-->          TRAIN    (one CI run on the train branch)
 TRAIN     --green and current-->                MERGED   (main fast-forwards; Issues close)
 TRAIN     --red-->                              FIXING   (members fall back to the per-PR path)
@@ -48,12 +49,38 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 - **Done signal:** the PR leaving draft, not the worker's report.
 - **Order:** CI → review → smoke. A review is due until its one round is complete.
   A smoke fix goes back through CI to smoke, not to a new review round.
-- **Fixes:** the same worker session applies review and smoke findings. It may
-  decline a finding with a one-line reason in the PR. A turn that ends with no new head counts as handled; the runner proceeds to smoke. If the session is dead or
-  compacted, start a fresh worker in the same worktree from the Issue, the PR, and the findings.
+- **Fixes:** the same worker session applies review and smoke findings. After a
+  findings prompt it ends the turn with one new PR comment: first line
+  `orch-findings`, second line `round: <k>`, then one line per finding
+  `<reviewer> <finding id> <severity>: fixed` or
+  `<reviewer> <finding id> <severity>: declined: <reason>`. Only authorized
+  comments of that round count; each finding's newest line counts, so a later
+  comment may list only what it changes. Severity is read from the review, not
+  the worker's copy. The findings prompt lists the `<reviewer> <finding id>
+  <severity>` keys. A declined P2 or lower is settled at once. A declined P0/P1,
+  a declined finding with unreadable severity, a missing disposition after one
+  missing-lines prompt (keyed by the reviewed head), or a finding marked `fixed`
+  while the head did not change (judged only while the worker is idle) is a
+  blocking decline: it wakes the architect once per basis comment and holds only
+  the merge, while CI and smoke still run. A push with fixed and declined
+  findings keeps the same hold on the new head. If the session is dead or
+  compacted, start a fresh worker in the same worktree from the Issue, the PR,
+  and the findings.
+- **Architect decision on declines.** An authorized `orch-architect-decision`
+  PR or Issue comment newer than the basis comment (newest disposition comment,
+  or newest review comment of the round when none) with `declines: accepted`,
+  `declines: fix`, or `declines: fix <reviewer> <finding id>, ...` settles the
+  blocking declines. `accepted` settles all; `fix` sends the decision to the
+  worker and keeps ordered findings open at stage `FIXING` until a newer
+  `orch-findings` line for each; other blocking declines are accepted. A name
+  that matches no finding of the round makes the line plain `declines: fix`. A
+  decline the architect accepted stays settled. A wake is not an escalation: the
+  Issue keeps `orch:active` and gets no `orch:escalated`.
 - **Review rounds:** every tier gets 1 round. After it the worker applies the
   findings, CI runs on the new head, then smoke; there is no extra review of
-  the fix.
+  the fix. A settled finding on the reviewed head turns its red
+  `orch-review/*` status to success (`only P2 declined` or naming the architect
+  decision comment); no PR merges with an unresolved red status on its head.
 - **PR reviewers per tier:** T1 and T2 get the GPT reviewer; T3 gets the GPT and
   Opus reviewers in parallel, independent of each other.
   Reviewers use [`prompts/pr-review.md`](../prompts/pr-review.md).
@@ -62,7 +89,10 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
   steps, and removes the worker's worktree. With two or more ready PRs the
   runner lands them as one [merge train](#merge-train) instead. If the merge agent
   stops on a provider usage limit, the runner starts the next model of
-  `ORCH_MERGE_MODELS` for the same head; any other stop escalates.
+  `ORCH_MERGE_MODELS` for the same head; any other stop escalates. A blocking
+  decline holds the merge at `HELD` in place of `merge` with no orchestrator
+  notice; this hold and `orch:merge-gate` are independent and both must be
+  released, with the same merge-session cutoff.
 - **Merge gate.** An Issue labelled `orch:merge-gate` holds its ready PR. The
   architect or operator adds it and states the release condition in the Issue's
   Decisions. In place of `merge`, the runner returns HELD and queues one `held`
