@@ -6,6 +6,7 @@ import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
 import { parseStartArgs } from './start.ts';
 import { decide, noticeCandidates } from './decide.ts';
+import { cli } from './cli.ts';
 
 const directory = '/repo/issue-1';
 const name = 'ses_orch_1';
@@ -15,12 +16,15 @@ const assistant = (text: string) => ({ type: 'assistant', uuid: 'question-uuid',
 function fixture() {
   const transcripts = new Map<string, Transcript>();
   const units = new Set<string>();
+  const stuck = new Set<string>();
   const calls: { file: string; args: string[]; cwd?: string }[] = [];
   const v2: any[] = [];
   const body = '```complexity-tier\ntier: T2\nbecause: test\n```';
   const run: Run = async (file, args, cwd) => {
     calls.push({ file, args, cwd });
     if (file === 'systemctl') {
+      if (args[1] === 'stop') { if (!stuck.has(args.at(-1)!)) units.delete(args.at(-1)!); return ''; }
+      if (args[1] === 'show') return units.has(args.at(-1)!) ? 'deactivating\n' : 'inactive\n';
       if (units.has(args.at(-1)!)) return 'active\n';
       throw Object.assign(new Error('inactive'), { stdout: 'inactive\n', code: 3 });
     }
@@ -63,7 +67,7 @@ function fixture() {
   const backend = (n = name) => new ClaudeBackend(n, 'orch', directory, run, read, '/home/test');
   const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read);
   const save = (entries: any[], n = name, mtime = 12345) => transcripts.set(backend(n).path, { entries, mtime });
-  return { transcripts, units, calls, v2, backend, runtime, save };
+  return { transcripts, units, stuck, calls, v2, backend, runtime, save };
 }
 
 test('Claude uses a fixed UUIDv5 and encodes every nonalphanumeric worktree character', () => {
@@ -233,6 +237,55 @@ test('runner sends no ordinary Claude prompt while active, retries after exit', 
   f.units.clear();
   await r.execute(facts, decision, {}, undefined, directory);
   assert.equal(f.calls.filter(c => c.file === 'systemd-run').length, 1);
+});
+
+test('say --now stops an active Claude unit, then resumes it once with the text', async () => {
+  const f = fixture(), unit = f.backend().unit;
+  f.save([user('start', 'orch-worker-model: anthropic/sonnet')]);
+  f.units.add(unit);
+  assert.equal(await cli(['say', '1', '--now', 'push now'], f.runtime()), 0);
+  const effects = f.calls.filter(c => c.file === 'systemd-run' || c.args[1] === 'stop');
+  assert.deepEqual(effects.map(c => c.file), ['systemctl', 'systemd-run']);
+  assert.deepEqual(effects[0].args, ['--user', 'stop', '--no-block', unit]);
+  assert.match(effects[1].args.at(-1)!, /^orch-msg: msg_orch_1_say_\d+\npush now$/);
+  assert.ok(effects[1].args.includes('--resume'));
+});
+
+test('say --now does not stop an inactive Claude unit', async () => {
+  const f = fixture();
+  f.save([user('start', 'orch-worker-model: anthropic/sonnet')]);
+  await f.runtime().say(1, 'reply', 123, undefined, true);
+  assert.ok(!f.calls.some(c => c.args[1] === 'stop'));
+  assert.equal(f.calls.filter(c => c.file === 'systemd-run').length, 1);
+});
+
+test('say --now names the Claude unit on stop timeout and sends nothing', async () => {
+  const f = fixture(), unit = f.backend().unit;
+  f.save([user('start', 'orch-worker-model: anthropic/sonnet')]);
+  f.units.add(unit); f.stuck.add(unit);
+  let elapsed = 0;
+  await assert.rejects(f.runtime().say(1, 'reply', 123, async ms => { elapsed += ms; }, true), new RegExp(`Timed out.*${unit}`));
+  assert.equal(elapsed, 120_000);
+  assert.ok(!f.calls.some(c => c.file === 'systemd-run'));
+});
+
+test('say --now steers a V2 worker; plain say still queues', async () => {
+  const f = fixture();
+  f.v2.push({ id: name });
+  await f.runtime().say(1, 'plain', 123);
+  assert.equal(await cli(['say', '1', '--now', 'urgent'], f.runtime()), 0);
+  const bodies = f.calls.filter(c => c.args[1] === 'session.prompt').map(c => JSON.parse(c.args[c.args.indexOf('--data') + 1]));
+  assert.deepEqual(bodies.map(b => [b.text, b.delivery]), [['plain', 'queue'], ['urgent', 'steer']]);
+  assert.ok(!f.calls.some(c => c.file === 'systemctl' && c.args[1] === 'stop'));
+});
+
+test('say orchestrator --now and a --now without text are usage errors', async () => {
+  for (const args of [['say', 'orchestrator', '--now', 'x'], ['say', 'orchestrator', '--now'], ['say', '1', '--now']]) {
+    const f = fixture(), errors: string[] = [];
+    assert.equal(await cli(args, f.runtime(), line => errors.push(line)), 1);
+    assert.match(errors[0], /^runner: Usage: /);
+    assert.deepEqual(f.calls, []);
+  }
 });
 
 test('Claude unit transport failures do not authorize prompt delivery', async () => {

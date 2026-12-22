@@ -1064,7 +1064,7 @@ export class Runner {
     }
     return this.backend(id);
   }
-  async say(number: number | 'orchestrator', text: string, now = Date.now(), wait: (ms: number) => Promise<unknown> = delay) {
+  async say(number: number | 'orchestrator', text: string, now = Date.now(), wait: (ms: number) => Promise<unknown> = delay, immediate = false) {
     const { key } = await this.identity();
     if (number === 'orchestrator') {
       const backend = await this.orchestratorBackend();
@@ -1082,7 +1082,9 @@ export class Runner {
     if (!tree) throw new Error(`No worktree for Issue #${number}; restore it before replying.`);
     const [id] = await this.discover(number, tree.path);
     if (!id) throw new Error(`No worker for Issue #${number}; use start.`);
-    await this.prompt(id, messageID(key, number, 'say', now), text);
+    const message = messageID(key, number, 'say', now);
+    if (immediate) await this.backend(id).promptNow(message, text, wait);
+    else await this.prompt(id, message, text);
   }
   async orchestratorStart() {
     const model = this.orchestratorModel();
