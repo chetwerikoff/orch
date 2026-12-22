@@ -3,9 +3,10 @@ import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isOrchestratorSay, isSmokeStart, orchestratorStartID } from './decide.ts';
-import type { Session, Request, Failure } from './decide.ts';
+import { isOrchestratorSay, isRunnerPrompt, isSmokeStart, orchestratorStartID } from './decide.ts';
+import type { Session, Request, Failure, WorkerMessage } from './decide.ts';
 import type { Run } from './runtime.ts';
+import { modelText } from './models.ts';
 import type { WorkerModel } from './models.ts';
 
 export type Wait = (ms: number) => Promise<unknown>;
@@ -18,6 +19,11 @@ export interface WorkerBackend {
   pendingRequests(): Promise<Request[]>;
   hasMessage(id: string): Promise<boolean>;
   smokeStarted(number: number): Promise<boolean>;
+  // Delivered messages in chronological order, reaching back at least to the newest runner prompt.
+  messages(number: number): Promise<WorkerMessage[]>;
+  model(): Promise<string | undefined>;
+  // The command that stops the running worker before a relaunch.
+  stopCommand(): Promise<string>;
 }
 type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[]) => Promise<any>;
 // A V2 usage limit is a failed idle whose error type is `provider.<...>limit...` or `provider.quota`.
@@ -92,6 +98,25 @@ export class V2Backend implements WorkerBackend {
     return [...forms.map((r: any) => ({ id: r.id, session: this.name, text: `${r.title} ${JSON.stringify(r.fields)}` })),
       ...permissions.map((r: any) => ({ id: r.id, session: this.name, text: `${r.action} ${JSON.stringify(r.resources)} ${r.message ?? ''}` }))];
   }
+  // Inbox entries are not delivered, so only the message list counts.
+  async messages(number: number) {
+    const messages: WorkerMessage[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.api('session.message.list', { sessionID: this.name, type: 'user', limit: '100', ...(cursor ? { cursor } : { order: 'desc' }) });
+      for (const m of page.data) {
+        messages.unshift({ id: m.id, ...(m.time?.created === undefined ? {} : { at: m.time.created }) });
+        if (isRunnerPrompt(this.key, number, m.id)) return messages;
+      }
+      cursor = page.data.length === 100 ? page.cursor?.next : undefined;
+    } while (cursor);
+    return messages;
+  }
+  async model() {
+    const model = (await this.get())?.model;
+    return model ? modelText(model) : undefined;
+  }
+  async stopCommand() { return `opencode2 api POST /api/session/${this.name}/interrupt`; }
   async smokeStarted(number: number) {
     if ((await this.api('session.inbox.list', { sessionID: this.name })).data.some((m: any) => isSmokeStart(this.key, number, m.id))) return true;
     let cursor: string | undefined;
@@ -140,6 +165,7 @@ export const readTranscript: ReadTranscript = async path => {
     return { entries, mtime: info.mtimeMs, birthtime: info.birthtimeMs };
   } catch (error: any) { if (error.code === 'ENOENT') return undefined; throw error; }
 };
+export const workerModelLine = (prompt: string) => /^orch-worker-model: (.+)$/m.exec(prompt)?.[1];
 const entryText = (e: any): string => typeof e.message?.content === 'string' ? e.message.content
   : (e.message?.content ?? []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n');
 const apiEntries = (entries: any[] | undefined) => entries?.filter(e => e.type === 'assistant' || e.type === 'user');
@@ -149,7 +175,7 @@ export class ClaudeBackend implements WorkerBackend {
   readonly uuid: string;
   readonly unit: string;
   readonly path: string;
-  model?: WorkerModel;
+  launchModel?: WorkerModel;
   name: string;
   key: string;
   directory: string;
@@ -172,9 +198,20 @@ export class ClaudeBackend implements WorkerBackend {
     }
   }
   async exists() { return Boolean(await this.read(this.path)) || await this.active(); }
-  async create(model: WorkerModel) { this.model = model; }
+  async create(model: WorkerModel) { this.launchModel = model; }
   async hasMessage(id: string) { return (await this.read(this.path))?.entries.some(e => entryID(e) === id) ?? false; }
   async smokeStarted(number: number) { return (await this.read(this.path))?.entries.some(e => isSmokeStart(this.key, number, entryID(e) ?? '')) ?? false; }
+  async messages() {
+    return ((await this.read(this.path))?.entries ?? []).flatMap(e => {
+      const id = entryID(e), at = Date.parse(e.timestamp);
+      return id ? [{ id, ...(Number.isFinite(at) ? { at } : {}) }] : [];
+    });
+  }
+  async model() {
+    const first = (await this.read(this.path))?.entries.find(e => e.type === 'user');
+    return first ? workerModelLine(entryText(first)) : undefined;
+  }
+  async stopCommand() { return `systemctl --user stop ${this.unit}`; }
   async state() {
     const t = await this.read(this.path);
     const first = t?.entries.find(e => e.type === 'user');
@@ -205,7 +242,7 @@ export class ClaudeBackend implements WorkerBackend {
     const t = await this.read(this.path);
     const first = t?.entries.find(e => e.type === 'user');
     const saved = first && /^orch-worker-model: anthropic\/([^\s#]+)(?:#([^\s]+))?$/m.exec(entryText(first));
-    const model = saved ? { providerID: 'anthropic', id: saved[1], variant: saved[2] } : this.model;
+    const model = saved ? { providerID: 'anthropic', id: saved[1], variant: saved[2] } : this.launchModel;
     if (!model) throw new Error(`Missing orch-worker-model in ${this.path}; inspect the worker transcript.`);
     const instructions = t ? '' : `orch-worker-model: anthropic/${model.id}${model.variant ? `#${model.variant}` : ''}\n${this.ask ? 'When you need an answer, end your turn with a line orch-ask: <question>. Write this line only when you need an answer; otherwise omit it.\n' : ''}`;
     await this.run('systemd-run', ['--user', '--unit', this.unit, '--collect', '--expand-environment=no', '--setenv=PATH', '--working-directory', this.directory,

@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { readFile, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
+import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID } from './decide.ts';
-import type { Facts, Session, Action, Decision, SpecState, DeclineWake } from './decide.ts';
-import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases } from './github.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
+import type { Facts, Session, Action, Decision, SpecState, DeclineWake, Stage } from './decide.ts';
+import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes } from './github.ts';
 import type { Comment } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
@@ -201,6 +201,11 @@ export class Runner {
     f.workerFallback = this.env.ORCH_WORKER_FALLBACK_MODEL?.trim();
     const toSession = (s: any): Session => ({ id: s.id, active: Boolean(active[s.id]), created: s.time.created, idle: s.time.idle });
     if (workers[0]) f.worker = await this.backend(workers[0]).state();
+    if (f.worker?.active) {
+      // Unreadable messages leave the step start unknown; the clocks then use worker creation.
+      try { f.step = stepOf(key, number, await this.backend(f.worker.id).messages(number)); }
+      catch (error: any) { this.print(`#${number} step start unreadable: ${error.message}`); }
+    }
     if (tree) {
       const [head, time] = (await this.git(['show', '-s', '--format=%H %ct', 'HEAD'], tree.path)).split(' ');
       f.localHead = head; f.commitTime = Number(time) * 1000;
@@ -367,9 +372,11 @@ export class Runner {
     // Published but unadmitted Issues with a tier fence are the spec-review candidates.
     // One extra open-Issue list per scheduled tick; PRs are dropped.
     const candidateIssues: any[] = [];
+    let openIssues: any[] | undefined;
     if (scheduled) {
       try {
         const open = await this.pages(`${this.repos}/issues?state=open`);
+        openIssues = open;
         for (const issue of open) {
           if (issue.pull_request || issue.state !== 'open') continue;
           const labels = (issue.labels ?? []).map((l: any) => l.name ?? l);
@@ -437,6 +444,11 @@ export class Runner {
           else await this.executeWake(f, d.wake);
         } catch (error) { failIssue(f.number, error); }
       }
+      // Independent of the Issue's action: a deferred orchestrator notice does not hold it.
+      if (scheduled) {
+        try { await this.wakeProgress(f, plan.stage, tree, openIssues, dryRun); }
+        catch (error) { failIssue(f.number, error); }
+      }
     }
     if (!issues.length && !candidateIssues.length && !failedIssues.size) this.print('No GitHub refresh due or no active Issues.');
     this.print(`GitHub REST calls: ${this.calls}`);
@@ -454,6 +466,45 @@ export class Runner {
   async executeWake(f: Facts, wake: DeclineWake) {
     await this.wakeArchitect(wake.text, false);
     await this.writeGitHub(`${this.repos}/issues/${f.pr!.number}/comments`, 'POST', { body: wake.marker });
+  }
+  // The clock wake for a worker that runs long. The Issue marker is written only after
+  // an accepted send, so delivery is at least once.
+  async wakeProgress(f: Facts, stage: Stage, tree: Worktree | undefined, openIssues: any[] | undefined, dryRun: boolean) {
+    if (!progressWake(f, [])) return;
+    const comments = `${this.repos}/issues/${f.number}/comments`;
+    const wake = progressWake(f, parseProgressWakes(await this.pages(comments)));
+    if (!wake) return;
+    const read = async <T>(fact: () => Promise<T>) => { try { return await fact(); } catch { return undefined; } };
+    const backend = this.backend(f.worker!.id);
+    const path = tree!.path;
+    const git = (args: string[]) => this.git(['--no-optional-locks', ...args], path);
+    const names = async (args: string[]) => (await git(args)).split('\0').filter(Boolean);
+    const tracked = await read(() => names(['diff', '--name-only', '-z', 'HEAD']));
+    const untracked = await read(() => names(['ls-files', '--others', '--exclude-standard', '-z']));
+    const changed = tracked && untracked ? [...tracked, ...untracked] : undefined;
+    const lines = await read(async () => {
+      let total = (await git(['diff', '--numstat', 'HEAD'])).split('\n')
+        .reduce((sum, line) => sum + line.split('\t').slice(0, 2).reduce((a, n) => a + (Number(n) || 0), 0), 0);
+      for (const file of untracked!) total += await untrackedLines(join(path, file));
+      return total;
+    });
+    const edited = changed && !changed.length ? 'none' as const : await read(async () => {
+      const times = await Promise.all(changed!.map(file => lstat(join(path, file)).then(s => s.mtimeMs, error => {
+        if (error.code === 'ENOENT') return undefined; // a deleted file has no edit time
+        throw error;
+      })));
+      const known = times.filter(t => t !== undefined);
+      return known.length ? Math.max(...known) : undefined;
+    });
+    const text = progressWakeText(f, {
+      stage, cli: `node ${shellWord(orchCli())}`, lines, edited,
+      model: await read(() => backend.model()),
+      commits: await read(async () => Number(await git(['rev-list', '--count', '--first-parent', `--since=@${Math.floor(workerClocks(f)!.start / 1000)}`, 'HEAD']))),
+      dependents: openIssues?.filter(i => !i.pull_request && new RegExp(`depends on #${f.number}(?!\\d)`, 'i').test(i.body ?? '')).map(i => i.number),
+      stop: await read(() => backend.stopCommand()),
+    });
+    await this.wakeArchitect(text, dryRun);
+    if (!dryRun) await this.writeGitHub(comments, 'POST', { body: progressMarker(wake) });
   }
   specEscalationBody(a: Extract<Action, { kind: 'spec-escalate' }>) {
     return a.questions !== undefined
@@ -1186,6 +1237,16 @@ export class Runner {
     await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
     this.print(`#${number} WORKING ${id} ${tree.path}`);
   }
+}
+// Lines of one untracked file, as `git diff --numstat` would count them; 0 for binaries
+// and for anything that is not a regular file.
+async function untrackedLines(path: string): Promise<number> {
+  if (!(await lstat(path)).isFile()) return 0;
+  const content = await readFile(path);
+  if (!content.length || content.includes(0)) return 0;
+  let lines = content.at(-1) === 10 ? 0 : 1;
+  for (const byte of content) if (byte === 10) lines++;
+  return lines;
 }
 const mergeAttemptID = (key: string, number: number, head: string, k: number) => `${mergeSession(key, number, head)}${k === 1 ? '' : `_${k}`}`;
 const reviewerPermissions = [

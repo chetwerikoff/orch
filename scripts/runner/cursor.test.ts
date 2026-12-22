@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CursorBackend } from './cursor.ts';
+import { CursorBackend, promptTime } from './cursor.ts';
+import { stepOf } from './decide.ts';
 import type { Transcript } from './backends.ts';
 import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
@@ -199,4 +200,22 @@ test('Cursor user-bus failures never authorize a writer', async () => {
   const b = f.backend();
   b.run = async () => { throw Object.assign(new Error('bus unavailable'), { code: 1 }); };
   await assert.rejects(b.prompt('next', 'work'), /bus unavailable/);
+});
+
+test('Cursor step start applies the prompt UTC offset; a prompt without a timestamp is unknown, never a later say', async () => {
+  const stamped = (stamp: string, id: string) => user(`<timestamp>Saturday, Nov 7, 2026, ${stamp}</timestamp>\n<user_query>\norch-msg: ${id}\nwork\n</user_query>`);
+  assert.equal(promptTime('<timestamp>Saturday, Nov 7, 2026, 12:15 PM (UTC+7)</timestamp>\n'), Date.UTC(2026, 10, 7, 5, 15));
+  assert.equal(promptTime('<timestamp>Monday, Jan 4, 2027, 12:05 AM (UTC-3:30)</timestamp>\n'), Date.UTC(2027, 0, 4, 3, 35));
+  assert.equal(promptTime('work'), undefined);
+  const f = fixture();
+  f.save(uuid, [initial(), stamped('1:00 PM (UTC+7)', 'msg_orch_1_ci_abc'), stamped('2:00 PM (UTC+7)', 'msg_orch_1_say_1')]);
+  assert.deepEqual(stepOf('orch', 1, await f.backend().messages()), { prompt: { id: 'msg_orch_1_ci_abc', at: Date.UTC(2026, 10, 7, 6) }, others: 1, newest: Date.UTC(2026, 10, 7, 7) });
+  assert.equal(await f.backend().model(), `cursor/${model.id}`);
+  assert.equal(await f.backend().stopCommand(), `systemctl --user stop orch-cursor-${uuid}`);
+  // An untimed step prompt leaves the step start unknown.
+  const untimed = user(`orch-msg: msg_orch_1_start_1\norch-worker: ${name}\nwork`);
+  f.save(uuid, [untimed, stamped('2:00 PM (UTC+7)', 'msg_orch_1_say_1')]);
+  const step = stepOf('orch', 1, await f.backend().messages());
+  assert.equal(step.prompt, undefined);
+  assert.equal(step.others, 1);
 });

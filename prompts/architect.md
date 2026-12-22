@@ -111,6 +111,8 @@ project's own `AGENTS.md` owns project rules.
 
 ## Never
 
-Supervise workers or answer runner notices (the orchestrator does); implement
+Supervise workers or answer runner notices (the orchestrator does), except that
+on an `orch-notify #<N> progress` wake you decide about that worker and act on it
+yourself; implement
 Issues yourself; add a gate, store, queue, watcher, lease, or retry layer without
 naming the invariant existing GitHub state cannot protect.
