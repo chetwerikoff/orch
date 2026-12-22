@@ -1,4 +1,4 @@
-import type { Review, Smoke, Facts, SpecReview, SpecEditor, SpecLens, SpecState } from './decide.ts';
+import type { Review, Smoke, Facts, SpecReview, SpecEditor, SpecLens, SpecState, Finding, FindingsComment, DispositionLine, DecisionComment } from './decide.ts';
 
 export type Comment = { body: string; user?: { login: string }; author_association?: string; id?: number; created_at?: string };
 export const authorizedComment = (c: Comment) => ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association ?? '');
@@ -18,15 +18,107 @@ export function mergeReleases(comments: Comment[]): string[] {
 export function parseComments(comments: Comment[]) {
   const reviews: Review[] = [], smokes: Smoke[] = [];
   for (const comment of comments) {
-    const { body, id } = comment;
+    const { body, id, created_at } = comment;
     // Only GitHub's repository-authorized roles may publish workflow records.
     if (!authorizedComment(comment)) continue;
     const review = /^orch-review\r?\nhead-sha: ([a-f0-9]+)\r?\nreviewer: (gpt|opus)\r?\nround: ([1-9]\d*)\r?\nresult: (FINDINGS|NO_FINDINGS)\r?\n([\s\S]+)$/.exec(body);
-    if (review) reviews.push({ head: review[1], reviewer: review[2], round: Number(review[3]), result: review[4] as Review['result'], text: review[5] });
+    if (review) reviews.push({ head: review[1], reviewer: review[2], round: Number(review[3]), result: review[4] as Review['result'], text: review[5], ...(id === undefined ? {} : { id }), ...(created_at ? { created_at } : {}) });
     const smoke = /^orch-smoke-report\r?\nhead-sha: ([a-f0-9]+)\r?\nresult: (PASS|FAIL|BLOCKED)\r?\nscenarios:\r?\n([\s\S]+)$/.exec(body);
     if (smoke) smokes.push({ ...(id === undefined ? {} : { id }), head: smoke[1], result: smoke[2] as Smoke['result'], text: smoke[3] });
   }
   return { reviews, smokes };
+}
+
+const cleanFieldId = (value: string) => value.trim().replace(/^[*`_\s]+|[*`_:\s]+$/g, '').split(/\s+/)[0] ?? '';
+const fieldValue = (line: string, name: string): string | undefined => {
+  const match = new RegExp(`^\\s*(?:[-*+]\\s+|\\d+[.)]\\s+)?[*\`]*${name}[*\`]*\\s*:\\s*[*\`]*\\s*(.*?)\\s*$`, 'i').exec(line);
+  return match ? match[1] : undefined;
+};
+// One `severity:` field line is one finding. Its id is the nearest `id:` field,
+// `### <id>` heading or bold-only `**<id>**` line since the previous finding.
+export function reviewFindings(review: Pick<Review, 'reviewer' | 'result' | 'text'>): Finding[] {
+  if (review.result !== 'FINDINGS') return [];
+  const findings: Finding[] = [];
+  let pendingId: string | undefined;
+  for (const line of review.text.split(/\r?\n/)) {
+    const severityValue = fieldValue(line, 'severity');
+    if (severityValue !== undefined) {
+      const token = /(?:^|[^A-Za-z0-9])P([0-9])(?![A-Za-z0-9])/.exec(severityValue);
+      findings.push({ reviewer: review.reviewer, id: pendingId ?? `#${findings.length + 1}`, severity: token ? `P${token[1]}` : 'P?' });
+      pendingId = undefined;
+      continue;
+    }
+    const idValue = fieldValue(line, 'id');
+    if (idValue !== undefined) {
+      const id = cleanFieldId(idValue);
+      if (id) pendingId = id;
+      continue;
+    }
+    const heading = /^\s*#{3}(?!#)\s+(\S+)/.exec(line);
+    if (heading) {
+      const id = cleanFieldId(heading[1]);
+      if (id) pendingId = id;
+      continue;
+    }
+    const bold = /^\s*(?:[-*+]\s+)?\*\*([^*]+)\*\*\s*$/.exec(line);
+    if (bold) {
+      const id = cleanFieldId(bold[1]);
+      if (id) pendingId = id;
+    }
+  }
+  if (!findings.length) return [{ reviewer: review.reviewer, id: '#1', severity: 'P?' }];
+  return findings;
+}
+
+export function parseFindingsComments(comments: Comment[]): FindingsComment[] {
+  const result: FindingsComment[] = [];
+  for (const comment of comments) {
+    if (!authorizedComment(comment)) continue;
+    const lines = (comment.body ?? '').split(/\r?\n/);
+    if (lines[0] !== 'orch-findings') continue;
+    const round = /^round:\s*([1-9]\d*)\s*$/.exec(lines[1] ?? '')?.[1];
+    if (!round) continue;
+    const entries: DispositionLine[] = [];
+    for (const line of lines.slice(2)) {
+      const match = /^(\S+) (\S+) (\S+): (fixed|declined)(?::\s*(.*))?$/.exec(line.trim());
+      if (!match) continue;
+      entries.push({ reviewer: match[1], id: match[2], severity: match[3], kind: match[4] as DispositionLine['kind'], ...(match[5] === undefined ? {} : { reason: match[5] }) });
+    }
+    result.push({ ...(comment.id === undefined ? {} : { id: comment.id }), ...(comment.created_at ? { created_at: comment.created_at } : {}), round: Number(round), lines: entries });
+  }
+  return result;
+}
+
+export function parseDecisions(comments: Comment[]): DecisionComment[] {
+  return comments.filter(c => authorizedComment(c) && /^orch-architect-decision\r?(\n|$)/.test(c.body ?? ''))
+    .map(c => ({ ...(c.id === undefined ? {} : { id: c.id }), ...(c.created_at ? { created_at: c.created_at } : {}), body: c.body }));
+}
+
+export type DeclineOrder = { reviewer: string; id: string };
+export type DeclineDecision = { kind: 'accepted' } | { kind: 'fix'; names?: DeclineOrder[] };
+export function parseDecisionDeclines(body: string): DeclineDecision | undefined {
+  let result: DeclineDecision | undefined;
+  for (const raw of body.split(/\r?\n/)) {
+    const match = /^declines: (accepted|fix)(?:[ \t]+(.+?))?\s*$/.exec(raw.trimEnd());
+    if (!match) continue;
+    if (match[1] === 'accepted') { result = { kind: 'accepted' }; continue; }
+    const rest = match[2]?.trim();
+    if (!rest) { result = { kind: 'fix' }; continue; }
+    const entries = rest.split(',').map(part => part.trim()).filter(Boolean);
+    const names = entries.map(entry => {
+      const pair = /^(\S+) (\S+)$/.exec(entry);
+      return pair ? { reviewer: pair[1], id: pair[2] } : undefined;
+    });
+    result = names.length && names.every(Boolean) ? { kind: 'fix', names: names as DeclineOrder[] } : { kind: 'fix' };
+  }
+  return result;
+}
+
+export function parseArchitectWakeBases(comments: Comment[]): string[] {
+  return comments.filter(authorizedComment).flatMap(c => {
+    const match = /^orch-architect-wake (\S+)$/.exec((c.body ?? '').trim());
+    return match ? [match[1]] : [];
+  });
 }
 
 // Spec review markers live on Issue comments. Only authorized comments count.

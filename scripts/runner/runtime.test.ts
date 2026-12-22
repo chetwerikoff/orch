@@ -2898,3 +2898,146 @@ test('spec reviewer unusable output is an outage and retries without posting a m
   assert.equal(f.comments.get(1)![0].body, 'orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt-6.1-sol#medium\nNO_FINDINGS');
   assert.equal(f.calls.filter(c => c.file === 'claude').length, 0);
 });
+
+const declineReviewBody = (text: string) => `orch-review\nhead-sha: ${sha}\nreviewer: gpt\nround: 1\nresult: FINDINGS\n${text}`;
+const declineComment = (body: string, id: number, minutesAgo: number) => ({ ...trustedComment(body), id, created_at: atEpoch(minutesAgo) });
+function declineFixture(lines: string, opts: { smoke?: boolean; status?: 'failure' | 'success' } = {}) {
+  const f = fixture();
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  delete f.live.ses_orch_1;
+  f.sessions[1].time.idle = epoch;
+  f.messages.set('ses_orch_1', new Set([`msg_orch_1_review_1_${sha}`]));
+  if (opts.smoke !== false) f.issues.get(1).body += '\n```smoke-test-plan\nnot-applicable: true\nreason: text only\n```';
+  f.statuses.set(sha, [{ context: 'orch-review/gpt', state: opts.status ?? 'failure' }]);
+  f.comments.set(101, [declineComment(declineReviewBody('### F1\n- **severity:** P1'), 10, 10), declineComment(`orch-findings\nround: 1\n${lines}`, 11, 9)]);
+  return f;
+}
+
+test('runtime declined P1 wakes once beside smoke, holds merge without notice, then Issue acceptance repairs status and reaches READY', async () => {
+  const f = declineFixture('gpt F1 P1: declined: no need', { smoke: false });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.match(f.output.join('\n'), /#1 SMOKE/);
+  assert.equal(f.inboxes.get('ses_orch_1')!.some(m => m.id === `msg_orch_1_smoke_${sha}`), true);
+  const sends = architectSends(f);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0].args.at(-1)!, /PR #101.*basis 11.*gpt F1 P1 declined: no need.*declines: accepted/);
+  assert.ok(f.comments.get(101)!.some(c => c.body === 'orch-architect-wake 11'));
+  // A fresh scheduled tick does not repeat the accepted wake.
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(architectSends(f).length, 1);
+  const heldRun = declineFixture('gpt F1 P1: declined: no need');
+  assert.equal(await heldRun.runner.tick(false, epoch), true);
+  assert.match(heldRun.output.join('\n'), /#1 HELD \{"kind":"none"\}/);
+  assert.equal(heldRun.inboxes.get('ses_orchestrator'), undefined);
+  heldRun.comments.set(1, [declineComment('orch-architect-decision\ndeclines: accepted', 30, 8)]);
+  assert.equal(await heldRun.runner.tick(false, epoch + 5 * 60_000), true);
+  const status = heldRun.statuses.get(sha)!.find(s => s.context === 'orch-review/gpt');
+  assert.equal(status.state, 'success');
+  assert.equal(status.description, 'Architect decision comment 30');
+  assert.equal(architectSends(heldRun).length, 1);
+  assert.ok(heldRun.calls.some(c => c.file === 'gh' && c.args.includes('GET') && c.args.some(a => a.includes('issues/1/comments'))));
+  await heldRun.runner.tick(true, epoch + 10 * 60_000);
+  assert.match(heldRun.output.join('\n'), /#1 READY .*"kind":"merge"/);
+});
+
+test('failed decline wake retries on the next scheduled tick while the smoke prompt still runs', async () => {
+  const f = declineFixture('gpt F1 P1: declined: no need', { smoke: false });
+  const run = f.runner.run;
+  let failWake = true;
+  let wakeAttempts = 0;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === '/orca-cli' && args[0] === 'terminal' && args[1] === 'send') wakeAttempts++;
+    if (failWake && file === '/orca-cli' && args[0] === 'terminal' && args[1] === 'send') throw new Error('architect pane unavailable');
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  assert.match(f.output.join('\n'), /#1 SMOKE/);
+  assert.match(f.output.join('\n'), /#1 error: architect pane unavailable/);
+  assert.equal(f.inboxes.get('ses_orch_1')!.some(m => m.id === `msg_orch_1_smoke_${sha}`), true);
+  assert.ok(!f.comments.get(101)!.some(c => c.body.startsWith('orch-architect-wake')));
+  assert.equal(wakeAttempts, 1);
+  failWake = false;
+  f.messages.get('ses_orch_1')!.add(`msg_orch_1_smoke_${sha}`);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(wakeAttempts, 2);
+  assert.equal(architectSends(f).length, 1);
+  assert.ok(f.comments.get(101)!.some(c => c.body === 'orch-architect-wake 11'));
+});
+
+test('runtime missing dispositions prompt once, then wake keyed by the review comment', async () => {
+  const f = declineFixture('', { status: 'failure' });
+  f.comments.set(101, [declineComment(declineReviewBody('### F1\n- **severity:** P2'), 10, 10)]);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const missingID = `msg_orch_1_review_missing_1_${sha}`;
+  assert.equal(f.inboxes.get('ses_orch_1')!.filter(m => m.id === missingID).length, 1);
+  assert.equal(architectSends(f).length, 0);
+  f.messages.get('ses_orch_1')!.add(missingID);
+  f.inboxes.set('ses_orch_1', []);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.match(f.output.join('\n'), /#1 HELD \{"kind":"none"\}/);
+  assert.equal(architectSends(f).length, 1);
+  assert.match(architectSends(f)[0].args.at(-1)!, /basis 10.*gpt F1 P2 no disposition/);
+  assert.ok(f.comments.get(101)!.some(c => c.body === 'orch-architect-wake 10'));
+});
+
+test('runtime only P2 declined repairs status without reading Issue comments or needing a clean checkout', async () => {
+  const f = declineFixture('gpt F1 P2: declined: test scope');
+  f.comments.set(101, [
+    declineComment(declineReviewBody('### F1\n- **severity:** P2'), 10, 10),
+    declineComment('orch-findings\nround: 1\ngpt F1 P2: declined: test scope', 11, 9),
+  ]);
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'git' && cwd?.startsWith(worker)) {
+      if (args[0] === 'status') return '?? dirty.txt\n';
+      if (args[0] === 'rev-parse') return 'wrong-head';
+    }
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const status = f.statuses.get(sha)!.find(s => s.context === 'orch-review/gpt');
+  assert.equal(status.state, 'success');
+  assert.equal(status.description, 'only P2 declined');
+  assert.equal(architectSends(f).length, 0);
+  assert.equal(f.calls.filter(c => c.file === 'gh' && c.args.includes('GET') && c.args.some(a => a.includes('issues/1/comments'))).length, 0);
+  f.calls.length = 0;
+  await f.runner.tick(true, epoch + 5 * 60_000);
+  assert.match(f.output.join('\n'), /#1 READY .*"kind":"merge"/);
+});
+
+
+
+test('runtime declines fix sends the decision text to an idle worker and waits for ordered lines', async () => {
+  const f = declineFixture('gpt F1 P1: declined: a\ngpt F2 P1: declined: b');
+  const decision = { id: 20, created_at: new Date(epoch - 8 * 60_000).toISOString(), body: 'orch-architect-decision\ndeclines: fix gpt F1' };
+  f.comments.get(101)!.push({ ...trustedComment(decision.body), id: decision.id, created_at: decision.created_at });
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const prompt = f.inboxes.get('ses_orch_1')!.find(m => m.id === 'msg_orch_1_declines_20')!;
+  assert.ok(prompt);
+  assert.match(prompt.text, /declines: fix gpt F1/);
+  assert.match(prompt.text, /Ordered findings: gpt F1 P1/);
+  assert.match(f.output.join('\n'), /#1 FIXING/);
+  // An ordered finding with no newer line keeps FIXING; declining accepted F2 again does not wake.
+  f.messages.get('ses_orch_1')!.add(prompt.id);
+  f.comments.get(101)!.push({ ...trustedComment('orch-findings\nround: 1\ngpt F2 P1: declined: again'), id: 21, created_at: new Date(epoch - 7 * 60_000).toISOString() });
+  f.output.length = 0;
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(architectSends(f).length, 0);
+  assert.match(f.output.join('\n'), /#1 FIXING \{"kind":"notify","id":"msg_orch_1_stopped_/);
+  assert.doesNotMatch(f.output.join('\n'), /declines_20/);
+  // A push with a fixed line for F1 clears the order and goes to CI on the new head.
+  f.prs.get(1)!.head.sha = 'new';
+  f.remoteRefs.set('refs/heads/orch/1', 'new');
+  f.commits.set('new', { parents: [], time: epoch });
+  f.checkRuns.set('new', [{ id: 1, name: 'test', status: 'queued' }]);
+  f.statuses.set('new', []);
+  f.comments.get(101)!.push({ ...trustedComment('orch-findings\nround: 1\ngpt F1 P1: fixed\ngpt F2 P1: declined: again'), id: 22, created_at: new Date(epoch - 6 * 60_000).toISOString() });
+  f.output.length = 0;
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.match(f.output.join('\n'), /#1 CI/);
+  assert.equal(architectSends(f).length, 0);
+  f.checkRuns.set('new', [{ id: 1, name: 'test', status: 'completed', conclusion: 'success' }]);
+  f.output.length = 0;
+  assert.equal(await f.runner.tick(false, epoch + 15 * 60_000), true);
+  assert.match(f.output.join('\n'), /#1 READY .*"kind":"merge"/);
+});
