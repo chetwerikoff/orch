@@ -125,6 +125,9 @@ any       --running, step clock 120m/240m-->     architect wake
 - **Reviewer outage** is retried on the next run and does not consume a round. A GPT
   reviewer usage limit is not an outage: the runner reruns the review in the same
   tick on `ORCH_REVIEW_FALLBACK_MODEL` ([runner.md](runner.md)).
+- **Claude usage limit.** A session whose turn a Claude usage limit ended is held
+  until the reset and resumed once; it uses no attempt and escalates nothing
+  ([runner.md](runner.md#claude-usage-limits)).
 - **Escalation** goes to the orchestrator and, from there, to the architect, who
   asks the operator only for what the system lacks. The
   runner never tries to resolve an unusual case itself. A BLOCKED smoke report

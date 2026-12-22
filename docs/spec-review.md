@@ -114,6 +114,8 @@ chain script.
   findings; any other outcome or failed run posts no marker and sends a
   `review-outage` notice to the orchestrator, and the next scheduled tick retries
   the missing reviewer. The GPT usage limit is the separate skipped marker above.
+  A Claude usage limit, of a reviewer or of an editor or lens unit, is waited out
+  ([runner.md](runner.md#claude-usage-limits)).
 
 ## Done
 

@@ -59,7 +59,10 @@ rules do not settle go to the architect (duty 4).
    - Two steps you gave for the same problem without effect: escalate, no third
      attempt.
 3. **Model limit.** A `stopped` notice that names a usage limit also names the
-   command `start <N> --model <fallback>`; run that command and log the switch. The
+   command `start <N> --model <fallback>`. Without a reset time, run that command
+   and log the switch. With one (`limit resets <time>`), choose: run it when the
+   wait would cost more than a new worker, otherwise send nothing — the runner
+   resumes the worker after the reset, and waiting is its step. The
    runner already moves a merge agent or GPT reviewer to its next model; a
    `review-outage` after that fallback: escalate.
 4. **Escalations** (`orch:escalated`, `orch-escalation` comment): decide when the
