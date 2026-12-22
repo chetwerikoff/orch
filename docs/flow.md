@@ -159,8 +159,11 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
   `result` is `NO_FINDINGS` only when the reviewer's output says `NO_FINDINGS`.
   Then the runner sets a commit status on that SHA. Round counts come from these
   comments.
-- Empty, truncated, or failed reviewer output is a reviewer outage: nothing is
-  posted, and the next run retries.
+- A PR or spec reviewer that finishes without error but whose non-empty text the
+  runner cannot parse is asked once, in the same session, to restate its result.
+- Empty or failed reviewer output, or a restated answer that fails, is still
+  unusable, or says `NO_FINDINGS` after a first text with a `### F<n>` finding,
+  is a reviewer outage: nothing is posted, and the next run retries.
 
 ## Smoke
 

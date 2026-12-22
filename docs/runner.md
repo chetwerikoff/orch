@@ -766,17 +766,23 @@ train state file: branch names are the state.
 Review and smoke formats are owned by [flow.md](flow.md#review). Reviewer runs
 have read-only file tools, receive the exact Issue/PR/CI/comment context and
 `git diff origin/main...<head>`, and must finish with `orch-review-complete`.
-Missing completion, failed execution, or unusable verdict is an outage: no review
-comment is posted, and the next tick refreshing the Issue from GitHub retries
-without consuming a round. Review comments bind the runner's
-SHA, not anything the reviewer printed. A lost status write is repaired from the
+A PR or spec review run that returns without error, with non-empty text the parser
+rejects, gets one follow-up in the same session with the same model and read-only
+limits: restate the complete result in the required format, without reviewing
+again. Only the reply is parsed (V2: `opencode2 run --session`; Claude Code:
+`--session-id` on the first run, `--resume` on the follow-up). There is no
+follow-up after an execution error, a failed V2 turn such as a usage limit, or
+empty output. Failed execution, or a verdict still unusable after the follow-up
+(including `NO_FINDINGS` when the first text has a `### F<n>` heading), is an
+outage: no review comment is posted, and the next tick refreshing the Issue from
+GitHub retries without consuming a round. Review comments bind the runner's SHA, not anything the reviewer printed. A lost status write is repaired from the
 posted comment without rerunning the reviewer. A dirty or wrong-head checkout
 fails rather than resetting the worker's work.
 
 Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When `opencode2 run` fails or
-returns unusable output, the runner reads the review session's last message; on a
-usage limit (`error.type` starting `provider.` and containing `limit`) it reruns the
-same review in the same tick with `ORCH_REVIEW_FALLBACK_MODEL`. The runner still
+returns unusable output (after any follow-up), the runner reads the review
+session's last message; on a usage limit (`error.type` starting `provider.` and
+containing `limit`) it reruns the same review in the same tick with `ORCH_REVIEW_FALLBACK_MODEL`. The runner still
 publishes the review comment and `orch-review/gpt` status under the `gpt` slot; the
 first body line after `result:` is `model: <value>`, the model actually used. Any
 other outage, or a failing fallback, is a reviewer outage as above.
