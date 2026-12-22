@@ -861,8 +861,11 @@ empty output. Failed execution, or a verdict still unusable after the follow-up
 (including `NO_FINDINGS` when the first text has a `### F<n>` heading), is an
 outage: no review comment is posted, and the next tick refreshing the Issue from
 GitHub retries without consuming a round. Review comments bind the runner's SHA, not anything the reviewer printed. A lost status write is repaired from the
-posted comment without rerunning the reviewer. A dirty or wrong-head checkout
-fails rather than resetting the worker's work.
+posted comment without rerunning the reviewer. The runner never resets a dirty
+or wrong-head checkout. While the worker's turn is running, a due review waits:
+no reviewer runs, nothing is posted, no round is used, the tick prints
+`#<N> review waits: …` and succeeds, and a later tick derives the review again.
+With the turn not running, the tick fails.
 
 Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When `opencode2 run` fails or
 returns unusable output (after any follow-up), the runner reads the review
