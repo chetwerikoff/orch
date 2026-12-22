@@ -986,7 +986,7 @@ test('empty, truncated and failed reviewers notify once per key while every refr
   for (const output of ['', 'NO_FINDINGS', new Error('usage limit')]) {
     const f = fixture(); const run = f.runner.run; let attempts = 0;
     f.runner.run = async (file, args, cwd, input) => {
-      if (file === 'opencode2' && args[0] === 'run') { attempts++; if (output instanceof Error) throw output; return output; }
+      if (file === 'opencode2' && args[0] === 'run') { if (args.includes('--file')) attempts++; if (output instanceof Error) throw output; return output; }
       return run(file, args, cwd, input);
     };
     await f.runner.tick(false, epoch);
@@ -2419,6 +2419,98 @@ test('a non-limit GPT reviewer failure keeps the outage behaviour and runs no fa
   assert.equal(f.comments.get(101), undefined);
   assert.match(f.inboxes.get('ses_orchestrator')![0].text, /review-outage/);
 });
+// Scripts the reviewer's replies in order; `claude` sends the gpt slot through Claude Code.
+function scriptedReviewer(spec: boolean, claude: boolean, replies: (string | Error)[]) {
+  const f = fixture(spec ? 0 : undefined);
+  if (spec) f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  if (claude) f.runner.env.ORCH_REVIEW_GPT_MODEL = 'anthropic/opus#high';
+  const runs: { args: string[]; cwd?: string }[] = [];
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (!(claude ? file === 'claude' : file === 'opencode2' && args[0] === 'run')) return run(file, args, cwd, input);
+    const reply = replies[runs.push({ args, cwd }) - 1] ?? replies.at(-1)!;
+    if (reply instanceof Error) throw reply;
+    return reply;
+  };
+  const posted = () => f.comments.get(spec ? 1 : 101) ?? [];
+  const outages = () => (f.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage'));
+  return { f, runs, posted, outages };
+}
+const reviewKinds = [false, true].flatMap(spec => [false, true].map(claude => ({ spec, claude, label: `${spec ? 'spec' : 'PR'} ${claude ? 'Claude' : 'V2'}` })));
+const closed = (spec: boolean, text: string) => spec ? text : `${text}\norch-review-complete`;
+const restated = 'P1: broken. Evidence: a.ts:1. Recommendation: fix it.';
+
+test('a finished but unparseable review is restated once in the same session and posted', async () => {
+  for (const { spec, claude, label } of reviewKinds) {
+    const { f, runs, posted, outages } = scriptedReviewer(spec, claude, ['No actionable findings.', closed(spec, restated)]);
+    await f.runner.tick(false, epoch);
+    assert.equal(runs.length, 2, label);
+    assert.equal(posted().length, 1, label);
+    assert.ok(posted()[0].body.endsWith(`\n${restated}`), label);
+    assert.doesNotMatch(posted()[0].body, /actionable/, label);
+    assert.equal(outages().length, 0, label);
+    const [first, second] = runs.map(r => r.args);
+    assert.equal(runs[1].cwd, runs[0].cwd, label);
+    if (claude) {
+      const id = first[first.indexOf('--session-id') + 1];
+      assert.match(id, /^[0-9a-f-]{36}$/, label);
+      assert.deepEqual(second, first.map(a => a === '--session-id' ? '--resume' : a), label);
+      assert.equal(first[first.indexOf('--tools') + 1], 'Read,Grep,Glob', label);
+    } else {
+      assert.deepEqual(second.slice(0, 5), first.slice(0, 5), label);
+      assert.deepEqual(first.slice(1, 3), ['--session', 'ses_reviewer'], label);
+      assert.ok(!second.includes('--file'), label);
+      assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 1, label);
+    }
+  }
+});
+test('an unusable or failed restatement is a reviewer outage after exactly one follow-up', async () => {
+  for (const { spec, claude, label } of reviewKinds) {
+    for (const [first, reply, error] of [
+      ['No actionable findings.', 'Still no findings.', 'unusable output'],
+      ['No actionable findings.', new Error('resume failed'), 'resume failed'],
+      // A first text with a finding heading cannot be restated as NO_FINDINGS.
+      ['### F1 broken guard', closed(spec, 'NO_FINDINGS'), 'unusable output'],
+    ] as const) {
+      const { f, runs, posted, outages } = scriptedReviewer(spec, claude, [first, reply]);
+      await f.runner.tick(false, epoch);
+      assert.equal(runs.length, 2, label);
+      assert.equal(posted().length, 0, label);
+      assert.equal(outages().length, 1, label);
+      assert.ok(outages()[0].text.endsWith(`gpt: ${error}`), label);
+    }
+  }
+});
+test('execution errors, usage limits and empty output get no format follow-up', async () => {
+  for (const { spec, claude, label } of reviewKinds) {
+    for (const output of [new Error('boom'), new Error('usage limit'), '', ' \n']) {
+      const { f, runs, posted, outages } = scriptedReviewer(spec, claude, [output]);
+      await f.runner.tick(false, epoch);
+      assert.equal(runs.length, 1, label);
+      assert.equal(posted().length, 0, label);
+      assert.equal(outages().length, 1, label);
+    }
+  }
+  // A V2 usage limit can still print text: the fallback or skip path runs, not a follow-up.
+  for (const spec of [false, true]) {
+    const { f, runs, posted, outages } = scriptedReviewer(spec, false, ['Partial answer']);
+    f.lastMessages.set('ses_reviewer', limitIdle());
+    await f.runner.tick(false, epoch);
+    assert.equal(runs.length, 1);
+    assert.match(posted()[0].body, spec ? /result: skipped \(gpt limit\)/ : /result: NO_FINDINGS\nmodel: anthropic\//);
+    assert.equal(outages().length, 0);
+  }
+});
+test('the usage-limit fallback reviewer gets its own format follow-up', async () => {
+  const { f, runs, posted, outages } = scriptedReviewer(false, false, [new Error('opencode2 run failed')]);
+  f.lastMessages.set('ses_reviewer', limitIdle());
+  const run = f.runner.run; let fallbacks = 0;
+  f.runner.run = async (file, args, cwd, input) => file !== 'claude' ? run(file, args, cwd, input)
+    : ++fallbacks === 1 ? 'No actionable findings.' : closed(false, restated);
+  await f.runner.tick(false, epoch);
+  assert.deepEqual([runs.length, fallbacks, posted().length, outages().length], [1, 2, 1, 0]);
+  assert.match(posted()[0].body, /reviewer: gpt\n[\s\S]*model: anthropic\//);
+});
 test('the CLI loads ~/.config/orch/orch.env; a missing file is an error naming it, and existing values win', () => {
   assert.throws(() => loadOrchEnv('/home/test', () => { throw new Error('unreachable'); }), /\/home\/test\/\.config\/orch\/orch\.env/);
   const dir = mkdtempSync(join(tmpdir(), 'orch-env-'));
@@ -2897,7 +2989,7 @@ test('spec reviewer unusable output is an outage and retries without posting a m
   const f = fixture(0);
   f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
   let calls = 0;
-  f.setOpencodeRun(() => ++calls === 1 ? 'Unable to complete this review' : 'NO_FINDINGS');
+  f.setOpencodeRun(() => ++calls <= 2 ? 'Unable to complete this review' : 'NO_FINDINGS');
   assert.equal(await f.runner.tick(false, epoch), true);
   assert.equal(f.comments.get(1), undefined);
   const notice = f.inboxes.get('ses_orchestrator')![0];
