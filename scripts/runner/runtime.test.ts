@@ -3488,7 +3488,11 @@ test('a relaunched worker\'s old session and a closed Issue\'s session get no re
   const g = fixture(), d = claudeSessions(g);
   d.session('ses_orch_1', `${worker}1`).add(promptEntry('msg_orch_1_start_1', 0), limitEntry('lim1', epoch - minutes(1), epoch));
   g.issues.get(1).state = 'closed';
-  await d.tick(epoch);
+  g.prs.get(1)!.draft = true;
+  // An unscheduled tick refreshes a just-stopped worker's Issue; the scheduled one drops it.
+  await d.tick(epoch + minutes(1));
+  assert.ok(g.calls.some(c => c.file === 'gh' && c.args.includes('repos/chetwerikoff/orch/issues/1')));
+  await d.tick(epoch + minutes(5));
   assert.deepEqual(d.sent, []);
 });
 test('a limited lens unit is neither retried nor escalated; one resume, then the ordinary attempts', async () => {

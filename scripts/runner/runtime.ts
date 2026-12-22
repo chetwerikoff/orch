@@ -420,7 +420,8 @@ export class Runner {
     if (!scheduled) for (const f of urgent) {
       try {
         const issue = await this.gh(`${this.repos}/issues/${f.number}`);
-        if (issue.labels.some((l: any) => l.name === 'orch:active')) issues.push(issue);
+        // A closed Issue is left to the scheduled tick, which only removes its label.
+        if (issue.state === 'open' && issue.labels.some((l: any) => l.name === 'orch:active')) issues.push(issue);
       } catch (error) { failIssue(f.number, error); }
     }
     // Scheduled ticks collect every Issue's facts and decisions before acting.
