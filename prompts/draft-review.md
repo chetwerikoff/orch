@@ -15,7 +15,10 @@ unsupported speculation.
 1. Find contradictions.
 2. Establish feasibility as written. Check against the live code; cite file:line.
    When the artifact depends on a field, API, or tool behaviour that may not
-   exist, probe it or mark it as needing verification.
+   exist, probe it. If you cannot check it from here (a runtime artifact, an
+   external service), report a P2 finding: the claim, what you checked, and what
+   to verify. That is not unavailable coverage: unavailable coverage means you
+   could not read the artifact or the repository.
 3. Cut unnecessary machinery, or propose the cheapest sufficient design.
 4. Find missing material scope, recovery, rollout, test, or acceptance coverage.
 5. Find material design decisions the artifact leaves for the worker to invent,
