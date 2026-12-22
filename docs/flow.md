@@ -105,7 +105,8 @@ any       --session running, no new head 20m-->  notify orchestrator (again ever
 
 ## Review
 
-- The runner starts each reviewer with the PR, the Issue, and the exact head SHA,
+- The runner starts each reviewer with the PR, the Issue (including its
+  authorized `orch-architect-decision` comments), and the exact head SHA,
   and takes the reviewer's text output (`opencode2 run` for GPT, Claude Code
   print mode for Opus). The reviewer has no GitHub write access and changes
   nothing.

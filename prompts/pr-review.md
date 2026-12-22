@@ -36,6 +36,14 @@ publishes it ([flow](../docs/flow.md#review)).
 Delegated summaries are navigation aids; independently validate each finding and
 retain judgment on the primary model under the repository's delegation policy.
 
+## Specification precedence
+
+Authorized `orch-architect-decision` comments supplied with the Issue or PR are
+part of the specification. A decision overrides the Issue body and older
+decisions where they conflict; body text made stale by a decision is not a
+finding by itself. A decision does not excuse an unstated side effect: report
+that as a finding.
+
 ## Materiality and cost
 
 Optimize the merge decision, not finding count: weigh reachable defect harm,
