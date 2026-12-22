@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isOrchestratorSay, isRunnerPrompt, isSmokeStart, orchestratorStartID } from './decide.ts';
-import type { Session, Request, Failure, WorkerMessage } from './decide.ts';
+import type { LimitReset, Session, Request, Failure, WorkerMessage } from './decide.ts';
 import type { Run } from './runtime.ts';
 import { modelText } from './models.ts';
 import type { WorkerModel } from './models.ts';
@@ -170,6 +170,23 @@ const entryText = (e: any): string => typeof e.message?.content === 'string' ? e
   : (e.message?.content ?? []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n');
 const apiEntries = (entries: any[] | undefined) => entries?.filter(e => e.type === 'assistant' || e.type === 'user');
 const entryID = (e: any) => e.type === 'user' ? /^orch-msg: ([^\n]+)(?:\n|$)/.exec(entryText(e))?.[1] : undefined;
+export const transcriptPath = (home: string | undefined, directory: string, uuid: string) =>
+  join(home ?? homedir(), '.claude/projects', directory.replace(/[^A-Za-z0-9]/g, '-'), `${uuid}.jsonl`);
+// A reset further than this from the limit entry (a weekly limit) is not waited for.
+const maxLimitWait = 6 * 60 * 60_000;
+// The reset of the usage limit a turn ended on, read from its last assistant/user entry.
+function limitReset(entry: any): LimitReset | undefined {
+  if (entry?.type !== 'assistant' || entry.isApiErrorMessage !== true || entry.error !== 'rate_limit') return;
+  const at = entry.apiErrorParams?.rate_limit_info?.resetsAt * 1000;
+  // A missing `resetsAt` or timestamp makes the difference NaN, which is not within the wait.
+  if (!(at - Date.parse(entry.timestamp) <= maxLimitWait) || typeof entry.uuid !== 'string') return;
+  return { at, entry: entry.uuid };
+}
+// `until` looks at the transcript as it stood at that time.
+export function transcriptLimit(transcript: Transcript | undefined, until?: number): LimitReset | undefined {
+  const entries = apiEntries(transcript?.entries);
+  return limitReset((until === undefined ? entries : entries?.filter(e => Date.parse(e.timestamp) <= until))?.at(-1));
+}
 
 export class ClaudeBackend implements WorkerBackend {
   readonly uuid: string;
@@ -186,7 +203,7 @@ export class ClaudeBackend implements WorkerBackend {
   constructor(name: string, key: string, directory: string, run: Run, read = readTranscript, home = homedir(), ask = true) {
     this.name = name; this.key = key; this.directory = directory; this.run = run; this.read = read; this.ask = ask;
     this.uuid = claudeUUID(name); this.unit = `orch-claude-${this.uuid}`;
-    this.path = join(home, '.claude/projects', directory.replace(/[^A-Za-z0-9]/g, '-'), `${this.uuid}.jsonl`);
+    this.path = transcriptPath(home, directory, this.uuid);
   }
   async active() {
     try { return (await this.run('systemctl', ['--user', 'is-active', this.unit])).trim() === 'active'; }
@@ -218,10 +235,18 @@ export class ClaudeBackend implements WorkerBackend {
     const active = await this.active();
     // Metadata entries follow the API error, so the marker is the last assistant/user entry.
     const last = apiEntries(t?.entries)?.at(-1);
+    const reset = limitReset(last);
     const failure = !active && last?.type === 'assistant' && last.isApiErrorMessage === true && typeof last.error === 'string'
-      ? { reason: last.error, limit: last.error === 'rate_limit' } : undefined;
+      ? { reason: last.error, limit: last.error === 'rate_limit', ...(reset ? { reset } : {}) } : undefined;
     return { id: this.name, active, created: first ? Date.parse(first.timestamp) : Date.now(), idle: t?.mtime, ...(failure ? { failure } : {}) };
   }
+  // The reset a stopped session waits for, or waited for and was not resumed after.
+  async limit() {
+    const reset = transcriptLimit(await this.read(this.path));
+    return reset && !await this.active() ? reset : undefined;
+  }
+  // The reset of the limit that had ended the session's turn by `time`.
+  async limitAt(time: number) { return transcriptLimit(await this.read(this.path), time); }
   async lastAssistantText(): Promise<string | undefined> {
     const last = apiEntries((await this.read(this.path))?.entries)?.at(-1);
     return last?.type === 'assistant' ? entryText(last) : undefined;

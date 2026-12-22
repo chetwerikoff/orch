@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Runner, parseWorktrees, runCommand } from './runtime.ts';
-import { claudeUUID } from './backends.ts';
+import { claudeUUID, transcriptPath } from './backends.ts';
 import type { Run } from './runtime.ts';
 import { parseComments, mergeReleases, ciState, ciFacts, reviewerResult, tierOf, smokeNotApplicable } from './github.ts';
 import { decide, trainCandidate, stepOf } from './decide.ts';
@@ -3405,4 +3405,172 @@ test('after a merge commit of the predecessor, the review diff holds only the de
     git('merge', '-q', '--no-ff', '-m', 'merge', 'orch/1');
     assert.equal(git('diff', '--name-only', 'main...orch/2'), 'dependent\n');
   } finally { rmSync(dir, { recursive: true }); }
+});
+
+// --- Claude usage limits (docs/runner.md) ---
+// The transcript entry a limited turn ends with, as Claude Code writes it.
+const limitEntry = (uuid: string, at: number, resetsAt?: number) => ({
+  type: 'assistant', uuid, timestamp: new Date(at).toISOString(), isApiErrorMessage: true, error: 'rate_limit', apiErrorStatus: 429,
+  apiErrorParams: { rate_limit_info: { status: 'rejected', ...(resetsAt === undefined ? {} : { resetsAt: resetsAt / 1000 }), rateLimitType: 'five_hour' } },
+  message: { content: [{ type: 'text', text: "You've hit your session limit" }] },
+});
+const promptEntry = (id: string, at: number) => ({ type: 'user', uuid: `u_${id}`, timestamp: new Date(at).toISOString(), message: { content: `orch-msg: ${id}\norch-worker-model: anthropic/opus#high\nwork` } });
+const answerEntry = (text: string, at: number) => ({ type: 'assistant', uuid: `a_${at}`, timestamp: new Date(at).toISOString(), message: { content: [{ type: 'text', text }] } });
+// Claude sessions of one fixture: a run appends its prompt to the session's transcript.
+function claudeSessions(f: ReturnType<typeof fixture>) {
+  f.runner.env.HOME = '/home/test';
+  const transcripts = new Map<string, Transcript>();
+  const clock = { now: epoch };
+  const sent: { name: string; id: string }[] = [];
+  const names = new Map<string, string>();
+  const session = (name: string, dir: string) => {
+    const uuid = claudeUUID(name), path = transcriptPath('/home/test', dir, uuid);
+    names.set(uuid, name);
+    return {
+      add: (...entries: any[]) => {
+        const t = transcripts.get(path) ?? { entries: [], mtime: epoch, birthtime: epoch };
+        t.entries.push(...entries); transcripts.set(path, t);
+      },
+      stop: () => { f.units.delete(`orch-claude-${uuid}`); },
+      path,
+    };
+  };
+  f.runner.readTranscript = async path => transcripts.get(path);
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'systemd-run' && args.includes('claude')) {
+      const uuid = args[args.indexOf('claude') + 3], name = names.get(uuid)!;
+      const id = /^orch-msg: (\S+)/.exec(args.at(-1)!)![1];
+      sent.push({ name, id });
+      session(name, cwd!).add(promptEntry(id, clock.now));
+    }
+    return run(file, args, cwd, input);
+  };
+  const tick = async (at: number) => { clock.now = at; assert.equal(await f.runner.tick(false, at), true, f.output.join('\n')); };
+  return { session, sent, tick };
+}
+const notices = (f: ReturnType<typeof fixture>) => (f.inboxes.get('ses_orchestrator') ?? []).map(m => m.text as string);
+const minutes = (n: number) => n * 60_000;
+
+test('a limited Claude worker takes no prompt until one resume per limit; the CI prompt follows the resumed turn', async () => {
+  const f = fixture(), c = claudeSessions(f), w = c.session('ses_orch_1', `${worker}1`);
+  f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'completed', conclusion: 'failure' }]);
+  const reset = epoch + minutes(120);
+  w.add(promptEntry('msg_orch_1_start_1', epoch - minutes(10)), limitEntry('lim1', epoch - minutes(1), reset));
+  await c.tick(epoch);
+  await c.tick(epoch + minutes(5));
+  assert.deepEqual(c.sent, []);
+  assert.equal(notices(f).length, 1);
+  assert.match(notices(f)[0], new RegExp(`stopped [\\s\\S]*failed rate_limit; usage limit: relaunch with start 1 --model \\S+; limit resets ${new Date(reset).toISOString()}`));
+  await c.tick(reset);
+  assert.deepEqual(c.sent, [{ name: 'ses_orch_1', id: 'msg_orch_1_resume_lim1' }]);
+  await c.tick(reset + minutes(5));
+  assert.equal(c.sent.length, 1);
+  assert.equal(notices(f).filter(n => n.includes('no-progress')).length, 0);
+  // A second limit is a second wait and a second resume.
+  const again = reset + minutes(30);
+  w.add(limitEntry('lim2', reset + minutes(6), again)); w.stop();
+  await c.tick(reset + minutes(10));
+  assert.equal(c.sent.length, 1);
+  await c.tick(again);
+  assert.deepEqual(c.sent.at(-1), { name: 'ses_orch_1', id: 'msg_orch_1_resume_lim2' });
+  w.add(answerEntry('done', again + minutes(1))); w.stop();
+  await c.tick(again + minutes(5));
+  assert.deepEqual(c.sent.at(-1), { name: 'ses_orch_1', id: `msg_orch_1_ci_${sha}` });
+  assert.equal(c.sent.length, 3);
+});
+test('a relaunched worker\'s old session and a closed Issue\'s session get no resume', async () => {
+  const f = fixture(), c = claudeSessions(f);
+  c.session('ses_orch_1', `${worker}1`).add(promptEntry('msg_orch_1_start_1', 0), limitEntry('lim1', epoch - minutes(1), epoch));
+  c.session('ses_orch_1_2', `${worker}1`).add(promptEntry('msg_orch_1_start_2', 0), answerEntry('working', 1));
+  await c.tick(epoch);
+  assert.ok(!c.sent.some(s => s.name === 'ses_orch_1' || s.id.includes('_resume_')), JSON.stringify(c.sent));
+  const g = fixture(), d = claudeSessions(g);
+  d.session('ses_orch_1', `${worker}1`).add(promptEntry('msg_orch_1_start_1', 0), limitEntry('lim1', epoch - minutes(1), epoch));
+  g.issues.get(1).state = 'closed';
+  await d.tick(epoch);
+  assert.deepEqual(d.sent, []);
+});
+test('a limited lens unit is neither retried nor escalated; one resume, then the ordinary attempts', async () => {
+  const setup = () => {
+    const f = fixture(0), c = claudeSessions(f);
+    f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+    f.comments.set(1, [
+      trustedComment('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt\nNO_FINDINGS'),
+      trustedComment('orch-spec-editor\nround: 1\ntable\nOperator questions: none'),
+    ]);
+    return { f, c, lens: c.session('ses_orch_1_spec_lens_1', main) };
+  };
+  const reset = epoch + minutes(20);
+  const limited = async () => {
+    const s = setup();
+    await s.c.tick(epoch);
+    s.lens.add(limitEntry('lim1', epoch + minutes(1), reset)); s.lens.stop();
+    await s.c.tick(epoch + minutes(5));
+    assert.deepEqual(s.c.sent.map(x => x.id), ['msg_orch_1_spec_lens_1']);
+    assert.deepEqual(s.f.issues.get(1).labels, []);
+    await s.c.tick(reset);
+    await s.c.tick(reset + minutes(5));
+    assert.deepEqual(s.c.sent.map(x => x.id), ['msg_orch_1_spec_lens_1', 'msg_orch_1_resume_lim1']);
+    return s;
+  };
+  const ok = await limited();
+  ok.lens.add(answerEntry('fine\nLENS-RESULT ready', reset + minutes(6))); ok.lens.stop();
+  await ok.c.tick(reset + minutes(10));
+  assert.match(ok.f.comments.get(1)!.at(-1)!.body, /^orch-spec-lens\nround: 1\nresult: ready/);
+  const silent = await limited();
+  silent.lens.add(answerEntry('no marker', reset + minutes(6))); silent.lens.stop();
+  await silent.c.tick(reset + minutes(10));
+  assert.equal(silent.c.sent.at(-1)!.id, 'msg_orch_1_spec_lens_1_2');
+  silent.lens.add(answerEntry('still none', reset + minutes(11))); silent.lens.stop();
+  await silent.c.tick(reset + minutes(15));
+  assert.match(silent.f.comments.get(1)!.at(-1)!.body, /reason: lens produced no result/);
+});
+test('a limited Claude orchestrator gets the resume before the deferred notice, and no failure wake for the limited turn', async () => {
+  const f = fixture(0), c = claudeOrchestrator(f);
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'architect';
+  f.issues.set(9, { number: 9, state: 'open', body: issueBody, labels: [{ name: 'orch:ready' }] });
+  const entries = c.transcripts.get(c.backend.path)!.entries;
+  entries[0].timestamp = new Date(epoch - minutes(10)).toISOString();
+  const reset = epoch + minutes(21);
+  entries.push(limitEntry('lim1', epoch - minutes(1), reset));
+  const failed = (at: number) => ({ __REALTIME_TIMESTAMP: String(at * 1000), SYSLOG_IDENTIFIER: 'systemd', MESSAGE: "orch-claude: Failed with result 'exit-code'." });
+  // One failure before the limit entry, for another reason, and the limited turn, in one window.
+  c.state.journal.push(failed(epoch - minutes(4)), failed(epoch - minutes(1) + 1000));
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(c.deliveries().length, 0);
+  assert.match(f.output.join('\n'), /#0 deferred: orchestrator busy msg_orch_0_queue_/);
+  assert.match(f.output.join('\n'), new RegExp(`usage limit \\(rate_limit\\); limit resets ${new Date(reset).toISOString()}`));
+  assert.deepEqual(architectSends(f).map(x => x.args.at(-1)), [`orch-notify #0 orchestrator-failed ${(epoch - minutes(4)) * 1000} orch-claude: Failed with result 'exit-code'.`]);
+  // Any tick after the reset resumes, a non-scheduled one too.
+  assert.equal(await f.runner.tick(false, reset), true);
+  assert.equal(c.deliveries().length, 1);
+  assert.match(c.deliveries()[0].args.at(-1)!, /^orch-msg: msg_orch_0_resume_lim1\n/);
+  c.state.journal.length = 0;
+  assert.equal(await f.runner.tick(false, epoch + minutes(25)), true);
+  assert.equal(c.deliveries().length, 1);
+  c.state.active = false;
+  c.transcripts.get(c.backend.path)!.entries.push(answerEntry('done', epoch + minutes(26)));
+  assert.equal(await f.runner.tick(false, epoch + minutes(30)), true);
+  assert.equal(c.deliveries().length, 2);
+  assert.match(c.deliveries()[1].args.at(-1)!, /orch-notify #0 queue/);
+});
+test('a limited Claude review posts nothing and sends no outage notice until a later tick; a longer limit still notifies', async () => {
+  for (const spec of [false, true]) for (const wait of [minutes(30), 7 * minutes(60)]) {
+    const { f, runs, posted, outages } = scriptedReviewer(spec, true, [new Error('claude exited 1')]);
+    let path = '';
+    const run = f.runner.run;
+    f.runner.run = async (file, args, cwd, input) => {
+      if (file === 'claude') path = transcriptPath(undefined, cwd!, args[args.indexOf('--session-id') + 1]);
+      return run(file, args, cwd, input);
+    };
+    f.runner.readTranscript = async p => p === path ? { entries: [limitEntry('lim1', epoch, epoch + wait)], mtime: epoch } : undefined;
+    const label = `${spec ? 'spec' : 'PR'} ${wait}`, waited = wait === minutes(30);
+    await f.runner.tick(false, epoch);
+    assert.equal(posted().length, 0, label);
+    assert.equal(outages().length, waited ? 0 : 1, label);
+    assert.equal(/limit resets/.test(f.output.join('\n')), waited, label);
+    await f.runner.tick(false, epoch + minutes(5));
+    assert.equal(runs.length, 2, label);
+  }
 });
