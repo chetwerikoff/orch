@@ -8,9 +8,12 @@ import type { Session, Request, Failure } from './decide.ts';
 import type { Run } from './runtime.ts';
 import type { WorkerModel } from './models.ts';
 
+export type Wait = (ms: number) => Promise<unknown>;
 export interface WorkerBackend {
   create(model: WorkerModel): Promise<void>;
   prompt(id: string, text: string): Promise<void>;
+  // Like `prompt`, but reaches a worker that is in the middle of a turn.
+  promptNow(id: string, text: string, wait?: Wait): Promise<void>;
   state(): Promise<Session>;
   pendingRequests(): Promise<Request[]>;
   hasMessage(id: string): Promise<boolean>;
@@ -64,9 +67,11 @@ export class V2Backend implements WorkerBackend {
     if (await this.api('session.message.get', { sessionID: this.name, messageID: id }, undefined, ['MessageNotFoundError'])) return true;
     return (await this.api('session.inbox.list', { sessionID: this.name })).data.some((m: any) => m.id === id);
   }
-  async prompt(id: string, text: string) {
-    if (!await this.hasMessage(id)) await this.api('session.prompt', { sessionID: this.name }, { id, text, delivery: 'queue' });
+  // `queue` waits for the end of the turn; `steer` lands before the next model call.
+  async prompt(id: string, text: string, delivery: 'queue' | 'steer' = 'queue') {
+    if (!await this.hasMessage(id)) await this.api('session.prompt', { sessionID: this.name }, { id, text, delivery });
   }
+  async promptNow(id: string, text: string) { await this.prompt(id, text, 'steer'); }
   // The session record, or undefined when the session does not exist.
   async get() { return (await this.api('session.get', { sessionID: this.name }, undefined, ['SessionNotFoundError']))?.data; }
   // An orchestrator that never received its start instructions: no start message
@@ -96,6 +101,20 @@ export class V2Backend implements WorkerBackend {
       cursor = page.data.length === 100 ? page.cursor?.next : undefined;
     } while (cursor);
     return false;
+  }
+}
+
+const STOP_POLL_MS = 2000;
+const STOP_TIMEOUT_MS = 2 * 60_000;
+// Stop one worker unit and wait until it is gone. `is-active` already fails
+// while a unit is `deactivating`, so only ActiveState proves the writer exited.
+export async function stopUnit(run: Run, unit: string, wait: Wait = delay) {
+  await run('systemctl', ['--user', 'stop', '--no-block', unit]);
+  for (let elapsed = 0; ; elapsed += STOP_POLL_MS) {
+    const state = (await run('systemctl', ['--user', 'show', '--property=ActiveState', '--value', unit])).trim();
+    if (state === 'inactive' || state === 'failed') return;
+    if (elapsed >= STOP_TIMEOUT_MS) throw new Error(`Timed out waiting 2 minutes for ${unit} to stop; nothing was sent.`);
+    await wait(STOP_POLL_MS);
   }
 }
 
@@ -192,5 +211,9 @@ export class ClaudeBackend implements WorkerBackend {
     await this.run('systemd-run', ['--user', '--unit', this.unit, '--collect', '--expand-environment=no', '--setenv=PATH', '--working-directory', this.directory,
       'claude', '-p', t ? '--resume' : '--session-id', this.uuid, '--model', model.id, ...(model.variant ? ['--effort', model.variant] : []),
       '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose', `orch-msg: ${id}\n${instructions}${text}`], this.directory);
+  }
+  async promptNow(id: string, text: string, wait?: Wait) {
+    if (await this.active()) await stopUnit(this.run, this.unit, wait);
+    await this.prompt(id, text);
   }
 }

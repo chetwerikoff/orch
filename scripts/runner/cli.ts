@@ -22,6 +22,8 @@ export function loadOrchEnv(home = homedir(), load: (path: string) => void = pro
   }
 }
 
+const isIssueNumber = (value: string) => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+
 export async function cli(argv: string[], runner = new Runner(process.cwd(), process.env), error = console.error) {
   try {
     if (Number(process.versions.node.split('.')[0]) !== 24) throw new Error('Runner requires Node 24.');
@@ -36,10 +38,13 @@ export async function cli(argv: string[], runner = new Runner(process.cwd(), pro
       const { number, model } = parseStartArgs(args, runner.env);
       await runner.start(number, model);
     }
-    else if (command === 'say' && args.length === 2 && (args[0] === 'orchestrator' || (/^[1-9]\d*$/.test(args[0]) && Number.isSafeInteger(Number(args[0]))))) {
+    else if (command === 'say' && args.length === 2 && args[1] !== '--now' && (args[0] === 'orchestrator' || isIssueNumber(args[0]))) {
       await runner.say(args[0] === 'orchestrator' ? args[0] : Number(args[0]), args[1]);
     }
-    else throw new Error('Usage: node scripts/runner/cli.ts tick [--dry-run] | orchestrator-start | orchestrator-chat | bootstrap <target checkout> | start <Issue number> [--model <providerID>/<modelID>[#<variant>]] | say <Issue number> "<text>" | say orchestrator "<text>"');
+    else if (command === 'say' && args.length === 3 && args[1] === '--now' && isIssueNumber(args[0])) {
+      await runner.say(Number(args[0]), args[2], undefined, undefined, true);
+    }
+    else throw new Error('Usage: node scripts/runner/cli.ts tick [--dry-run] | orchestrator-start | orchestrator-chat | bootstrap <target checkout> | start <Issue number> [--model <providerID>/<modelID>[#<variant>]] | say <Issue number> [--now] "<text>" | say orchestrator "<text>"');
     return 0;
   } catch (cause: any) {
     error(`runner: ${cause.message}`);

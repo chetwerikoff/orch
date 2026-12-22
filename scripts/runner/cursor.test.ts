@@ -17,6 +17,7 @@ function fixture() {
   const transcripts = new Map<string, Transcript>();
   const calls: { file: string; args: string[]; cwd?: string }[] = [];
   const units = new Set<string>();
+  const stuck = new Set<string>();
   const v2: any[] = [];
   const read = async (path: string) => transcripts.get(path);
   const list = async (path: string) => [...transcripts.keys()].filter(p => p.startsWith(path + '/')).map(p => p.slice(path.length + 1).split('/')[0]);
@@ -25,6 +26,8 @@ function fixture() {
     if (args[0] === '--version') return 'test version';
     if (file === 'cursor-agent' && args[0] === 'create-chat') return uuid + '\n';
     if (file === 'systemctl') {
+      if (args[1] === 'stop') { if (!stuck.has(args.at(-1)!)) units.delete(args.at(-1)!); return ''; }
+      if (args[1] === 'show') return units.has(args.at(-1)!) ? 'deactivating\n' : 'inactive\n';
       if (units.has(args.at(-1)!)) return 'active\n';
       throw Object.assign(new Error('inactive'), { code: 3 });
     }
@@ -56,7 +59,7 @@ function fixture() {
   const backend = (n = name) => new CursorBackend(n, 'orch', directory, run, read, '/home/test', list);
   const save = (id = uuid, entries = [initial()]) => transcripts.set(`${backend().project}/${id}/${id}.jsonl`, { entries, mtime: 12345, birthtime: 1000 });
   const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read, list);
-  return { backend, save, runtime, calls, units, v2 };
+  return { backend, save, runtime, calls, units, stuck, v2 };
 }
 
 test('Cursor model selection, variant rejection, create-chat and journal terminal', async () => {
@@ -167,6 +170,28 @@ test('runner defers ordinary Cursor prompts until the unit exits', async () => {
   f.units.clear();
   await r.execute(facts, decision, {}, undefined, directory);
   assert.equal(f.calls.filter(c => c.file === 'systemd-run').length, 1);
+});
+
+test('say --now stops an active Cursor unit, then resumes it once with the text', async () => {
+  const f = fixture(), unit = `orch-cursor-${uuid}`; f.save(); f.units.add(unit);
+  await f.runtime().say(1, 'push now', 123, undefined, true);
+  const effects = f.calls.filter(c => c.file === 'systemd-run' || c.args[1] === 'stop');
+  assert.deepEqual(effects.map(c => c.file), ['systemctl', 'systemd-run']);
+  assert.deepEqual(effects[0].args, ['--user', 'stop', '--no-block', unit]);
+  assert.equal(effects[1].args.at(-1), 'orch-msg: msg_orch_1_say_123\npush now');
+});
+
+test('say --now does not stop an inactive Cursor unit', async () => {
+  const f = fixture(); f.save();
+  await f.runtime().say(1, 'reply', 123, undefined, true);
+  assert.ok(!f.calls.some(c => c.args[1] === 'stop'));
+  assert.equal(f.calls.filter(c => c.file === 'systemd-run').length, 1);
+});
+
+test('say --now names the Cursor unit on stop timeout and sends nothing', async () => {
+  const f = fixture(), unit = `orch-cursor-${uuid}`; f.save(); f.units.add(unit); f.stuck.add(unit);
+  await assert.rejects(f.runtime().say(1, 'reply', 123, async () => {}, true), new RegExp(`Timed out.*${unit}`));
+  assert.ok(!f.calls.some(c => c.file === 'systemd-run'));
 });
 
 test('Cursor user-bus failures never authorize a writer', async () => {

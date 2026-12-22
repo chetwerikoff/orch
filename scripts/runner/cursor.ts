@@ -1,8 +1,8 @@
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readTranscript } from './backends.ts';
-import type { ReadTranscript, Transcript, WorkerBackend } from './backends.ts';
+import { readTranscript, stopUnit } from './backends.ts';
+import type { ReadTranscript, Transcript, Wait, WorkerBackend } from './backends.ts';
 import { chatPattern } from './project.ts';
 import { isSmokeStart } from './decide.ts';
 import type { Run } from './runtime.ts';
@@ -102,5 +102,9 @@ export class CursorBackend implements WorkerBackend {
     const instructions = chat ? '' : `orch-worker: ${this.name}\norch-worker-model: cursor/${model}\n`;
     await this.run('systemd-run', ['--user', '--collect', '--unit', await this.unit(), '--expand-environment=no', '--setenv=PATH', '--working-directory', this.directory,
       'cursor-agent', '-p', '--resume', chat?.id ?? this.bootstrap!, '--model', model, '--force', '--trust', '--output-format', 'text', `orch-msg: ${id}\n${instructions}${body}`], this.directory);
+  }
+  async promptNow(id: string, body: string, wait?: Wait) {
+    if (await this.active()) await stopUnit(this.run, await this.unit(), wait);
+    await this.prompt(id, body);
   }
 }

@@ -52,9 +52,8 @@ rules do not settle go to the architect (duty 4).
    - `no-progress` at 40 minutes or more: "it is working" is not an answer. Send
      one order per head: commit the present state and push it to the draft PR now,
      then name the blocker and the remaining steps in a PR comment. Plain `say`
-     waits for the end of the turn, so interrupt first: V2 `opencode2 api POST
-     /api/session/<id>/interrupt`, Claude `systemctl --user stop orch-claude-<uuid>`,
-     then `say <N>`. No new head at the next notice: escalate. The notice counts
+     waits for the end of the turn, so send the order with `say <N> --now`. No new
+     head at the next notice: escalate. The notice counts
      from the last commit; when the runner gave the worker its current step later,
      count from that prompt. Clean worktree and a test or smoke command still
      running: let it finish.
@@ -91,7 +90,8 @@ rules do not settle go to the architect (duty 4).
 The runner queues notices into this session; nothing else wakes you. Send work
 with `opencode2 api POST /api/session/<id>/prompt --data
 '{"text":"...","delivery":"queue"}'`. For Claude and Cursor workers use
-`node scripts/runner/cli.ts say <N> "<text>"` (fails while the worker unit is active).
+`node scripts/runner/cli.ts say <N> "<text>"` (fails while the worker unit is
+active; `say <N> --now "<text>"` reaches a busy worker).
 
 ## Never
 
