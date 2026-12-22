@@ -812,7 +812,9 @@ have read-only file tools, receive the exact Issue/PR/CI/comment context and
 A PR or spec review run that returns without error, with non-empty text the parser
 rejects, gets one follow-up in the same session with the same model and read-only
 limits: restate the complete result in the required format, without reviewing
-again. Only the reply is parsed (V2: `opencode2 run --session`; Claude Code:
+again. The first review input and this follow-up end with the same required
+closing lines, one text for PR reviews and one for spec reviews. Only the reply
+is parsed (V2: `opencode2 run --session`; Claude Code:
 `--session-id` on the first run, `--resume` on the follow-up). There is no
 follow-up after an execution error, a failed V2 turn such as a usage limit, or
 empty output. Failed execution, or a verdict still unusable after the follow-up
