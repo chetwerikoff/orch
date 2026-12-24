@@ -59,7 +59,10 @@ rules do not settle go to the architect (duty 4).
    - Two steps you gave for the same problem without effect: escalate, no third
      attempt.
 3. **Model limit.** A `stopped` notice that names a usage limit also names the
-   command `start <N> --model <fallback>`. Without a reset time, run that command
+   command `start <N> --model <fallback>`. Operator rule: a worker that stopped on
+   `opencode-go/deepseek-v4.1-flash` goes first to the same model and effort on
+   Command Code, `commandcode/deepseek/deepseek-v4.1-flash#<effort>`; use the named
+   fallback when Command Code is limited too. Without a reset time, run the command
    and log the switch. With one (`limit resets <time>`), choose: run it when the
    wait would cost more than a new worker, otherwise send nothing — the runner
    resumes the worker after the reset, and waiting is its step. The
