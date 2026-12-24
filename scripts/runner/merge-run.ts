@@ -110,6 +110,8 @@ export async function mergeRun(r: Runner, target: MergeTarget, head: string, io:
   r.configureOrchestrator(r.cwd);
   const run = new MergeRun(r, io);
   try {
+    const agent = await r.activeMergeAgent();
+    if (agent) throw new RunEnds(`${agent} is active`);
     if ('issue' in target) await run.issue(target.issue, head);
     else await run.train(target.train, head);
     r.print(`merge run ${targetName(target)} complete: ${run.done.join(', ')}`);
