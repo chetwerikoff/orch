@@ -47,11 +47,17 @@ test('a plain term_* handle is returned unchanged without listing terminals', as
 });
 
 test('title: resolves the single terminal in the project checkout with that exact title', async () => {
-  const run = listing(
+  const calls: string[][] = [];
+  const list = listing(
     terminal('term_other_path', '/home/u/Projects/orch', title),
     terminal('term_other_title', project, `${title} 2`),
     terminal('term_match', project, title));
+  const run: Run = async (file, args, cwd) => {
+    calls.push(args);
+    return list(file, args, cwd);
+  };
   assert.equal(await resolve(`title:${title}`, run), 'term_match');
+  assert.deepEqual(calls, [['terminal', 'list', '--json']]);
 });
 
 test('title: with no match errors naming the title', async () => {
