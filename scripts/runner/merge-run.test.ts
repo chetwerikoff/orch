@@ -89,6 +89,7 @@ function world(count = 1, { steps = true } = {}) {
         case 'session.get': return json({ data: sessions.find(s => s.id === id) ?? fail('SessionNotFoundError') });
         case 'session.create': if (sessions.some(s => s.id === data.id)) throw new Error('duplicate session'); sessions.push({ ...data, time: { created: now } }); return json({ data });
         case 'session.message.get': return prompts.get(id)?.some(m => m.id === at('messageID')) ? json({ data: { id: at('messageID') } }) : fail('MessageNotFoundError');
+        case 'session.update': { const s = sessions.find(s => s.id === id); if (s && data?.metadata !== undefined) s.metadata = data.metadata; return ''; }
         case 'session.message.list': return json({ data: at('limit') === '1' && !at('type') && idle.has(id) ? [idle.get(id)] : [], cursor: {} });
         case 'session.prompt': prompts.set(id, [...prompts.get(id) ?? [], data]); if (id !== 'ses_orchestrator') live[id] = { type: 'running' }; return json({ data });
         default: return json({ data: [] });
@@ -140,6 +141,21 @@ function world(count = 1, { steps = true } = {}) {
     const r = new Runner(operator, env, run, line => output.push(line), async () => undefined, async () => []);
     r.project = { owner: 'chetwerikoff', repo: 'orch', key: 'orch' };
     r.listViewers = async () => [];
+    r.probeService = async () => true;
+    r.serviceGeneration = async () => 'none';
+    r.v2Api = async (operation, params = {}, body) => {
+      const args = ['api', operation];
+      for (const [k, v] of Object.entries(params)) args.push('--param', `${k}=${v}`);
+      if (body !== undefined) args.push('--data', JSON.stringify(body));
+      const output2 = await r.run('opencode2', args, r.cwd);
+      return output2.trim() ? JSON.parse(output2) : undefined;
+    };
+    r.v2ReviewRun = async (value, input, cwd, session, file, prompt) => {
+      const args = ['run', '--session', session, '-m', value];
+      if (file !== undefined) args.push('--file', file);
+      args.push(prompt);
+      return r.run('opencode2', args, cwd);
+    };
     return r;
   };
   const io: MergeIO = { step: runStep, holders: async () => [], wait: async () => {} };
@@ -464,6 +480,8 @@ scenario('merge run: a train failure starts the adoption agent, and a limit repe
   w.stop(train.session, true); await w.tick(); await w.drive();
   assert.deepEqual(w.agents(), [train.session, `${train.session}_2`]);
   w.stop(`${train.session}_2`); await w.tick();
+  assert.ok(train.branch()); // a V2 adoption stop with no recorded outcome holds one tick
+  await w.tick();
   assert.ok(!train.branch()); assert.equal(w.agents().length, 2);
 }, 2);
 

@@ -7,7 +7,7 @@ export type Stage = 'WORKING' | 'CI' | 'REVIEW' | 'FIXING' | 'SMOKE' | 'SPEC' | 
 // the reset time and the UUID of the limit entry.
 export type LimitReset = { at: number; entry: string };
 export type Failure = { reason: string; limit: boolean; reset?: LimitReset };
-export type Session = { id: string; active: boolean; created: number; idle?: number; failure?: Failure };
+export type Session = { id: string; active: boolean; created: number; idle?: number; outcome?: string; lastMessageId?: string; metadata?: Record<string, any>; stopHeld?: boolean; failure?: Failure };
 export type Request = { id: string; session: string; text: string };
 // One delivered user message to a worker; `at` is missing when its time cannot be read.
 export type WorkerMessage = { id: string; at?: number };
@@ -586,6 +586,9 @@ export function decide(f: Facts): Decision {
       else if (f.merge.active) d = out('READY');
       // A usage limit moves to the next configured merge model; any other stop escalates.
       else if (f.merge.failure?.limit && f.mergeNext) d = out('READY', { kind: 'merge' });
+      // An interrupted V2 turn with no recorded outcome may continue by itself; wait until
+      // the stop has held on two consecutive ticks before escalating.
+      else if (f.merge.stopHeld === false) d = out('READY');
       else d = out('ESCALATED', { kind: 'escalate', reason: `Merge session ${f.merge.id} stopped${f.merge.failure ? ` (failed ${f.merge.failure.reason})` : ''} but PR is not merged; orchestrator must inspect.` });
       // A posted review whose status write was interrupted needs only status repair.
       if (d.stage !== 'REVIEW' && last.some(r => r.head === p.head && f.statuses[`orch-review/${r.reviewer}`] !== reviewStatusFromAnalysis(f, r, analysis).state)) {
