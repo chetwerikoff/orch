@@ -1,5 +1,7 @@
 export type WorkerModel = { providerID: string; id: string; variant?: string };
-export type RunModelList = (file: string, args: string[], cwd?: string) => Promise<string>;
+export type RunModelList = (file: string, args: string[], cwd?: string, timeoutMs?: number) => Promise<string>;
+// A catalog command that hangs must not hold a runner tick forever.
+export const MODEL_LIST_TIMEOUT_MS = 30_000;
 
 // `<providerID>/<modelID>[#<variant>]`. Every anthropic model runs through Claude Code;
 // every cursor model through Cursor Agent; every other provider through OpenCode V2
@@ -64,7 +66,11 @@ export function mergeModels(env: Record<string, string | undefined>): WorkerMode
     const raw = value.trim();
     const model = parseModel(raw);
     if (!model) throw new Error(`${name} entries must be <providerID>/<modelID>[#<variant>]; got "${raw}".`);
-    return validateModelForm(model, name, raw);
+    validateModelForm(model, name, raw);
+    if (model.providerID === 'cursor' && model.id.includes('*')) {
+      throw new Error(`${name}: cursor/ merge patterns are refused because merge agents stay V2; use an exact non-cursor model; got "${raw}".`);
+    }
+    return model;
   });
 }
 
@@ -98,7 +104,7 @@ const compareVersions = (a: string, b: string): number => {
 
 async function listOpenCodeModels(run: RunModelList, cwd: string | undefined, name: string): Promise<string[]> {
   let output: string;
-  try { output = await run('opencode2', ['models'], cwd); }
+  try { output = await run('opencode2', ['models'], cwd, MODEL_LIST_TIMEOUT_MS); }
   catch (error: any) { throw new Error(`${name}: cannot read opencode2 models: ${error?.message ?? String(error)}`); }
   return output.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
     const token = line.split(/\s+/)[0];
@@ -107,7 +113,7 @@ async function listOpenCodeModels(run: RunModelList, cwd: string | undefined, na
 }
 async function listCursorModels(run: RunModelList, cwd: string | undefined, name: string): Promise<string[]> {
   let output: string;
-  try { output = await run('cursor-agent', ['--list-models'], cwd); }
+  try { output = await run('cursor-agent', ['--list-models'], cwd, MODEL_LIST_TIMEOUT_MS); }
   catch (error: any) { throw new Error(`${name}: cannot read cursor-agent --list-models: ${error?.message ?? String(error)}`); }
   return output.split(/\r?\n/).flatMap(line => {
     const match = /^(\S+) - /.exec(line.trim());

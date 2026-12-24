@@ -44,7 +44,9 @@ There is no runner state file.
   The runner resolves a pattern when it launches a session or review run, from
   the provider's live list: `opencode2 models` for OpenCode providers and
   `cursor-agent --list-models` for `cursor/` (one line per model as
-  `<id> - <name>`). `*` matches only a dotted number (`\d+(\.\d+)*`), compared
+  `<id> - <name>`). A catalog command that does not finish within 30 seconds is
+  killed and counts as an unreadable list. `*` matches only a dotted number
+  (`\d+(\.\d+)*`), compared
   number by number (`6.10` is newer than `6.9`, and `6.1` newer than `6`); the
   highest version the CLI lists at launch wins. Variants such as `-fast` never
   match. There is no version list, cache, schedule or forced refresh in orch; a
@@ -61,9 +63,10 @@ There is no runner state file.
   Code, and `*` is refused there; comments and records show those aliases as they
   are, and a resumed Claude session passes the same alias again; `cursor/`
   patterns whose ID starts with `claude-` are refused because Cursor names Claude
-  versions with dashes (`claude-opus-5-6-high`) and need an exact ID. A Cursor
-  family version written without a dot (such as `glm-5p3`) never matches `*`; use
-  an exact ID for such a family.
+  versions with dashes (`claude-opus-5-6-high`) and need an exact ID; `cursor/`
+  patterns are refused in `ORCH_MERGE_MODELS` because merge agents stay V2. A
+  Cursor family version written without a dot (such as `glm-5p3`) never matches
+  `*`; use an exact ID for such a family.
   **Every `anthropic/` model runs through Claude Code on the subscription**
   (`claude -p --model <model> --effort <variant>`), never through OpenCode, which
   has no Anthropic key; every `cursor/` model runs through Cursor Agent; every
@@ -81,7 +84,7 @@ There is no runner state file.
   - `ORCH_MERGE_MODELS`: comma-separated exact IDs or family patterns, tried in
     order for the merge agent and for the merge-train adoption session and
     resolved at each attempt launch; with [merge steps](#merge-run) they start
-    only on a failed step.
+    only on a failed step. `cursor/` patterns are refused.
   - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session;
     an exact ID or a family pattern resolved at review launch.
   - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit; an exact

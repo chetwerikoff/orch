@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { envModel, parseModel, resolveModel, validateModelForm } from './models.ts';
+import { MODEL_LIST_TIMEOUT_MS, envModel, mergeModels, parseModel, resolveModel, validateModelForm } from './models.ts';
 import type { RunModelList } from './models.ts';
 
 const list = (output: string, calls: string[][] = []): RunModelList => async (file, args) => {
@@ -64,6 +64,25 @@ test('unreadable lists and no matches error naming the variable', async () => {
   await assert.rejects(resolveModel(parseModel('cursor/gpt-*-sol-medium')!, 'ORCH_REVIEW_FALLBACK_MODEL', down), /ORCH_REVIEW_FALLBACK_MODEL.*cli down/);
   await assert.rejects(resolveModel(parseModel('openai/gpt-*-sol')!, '--model', list('openai/gpt-6-fast')), /--model.*no model matches/);
   await assert.rejects(resolveModel(parseModel('cursor/gpt-*-sol-medium')!, 'ORCH_REVIEW_THIRD_MODEL', list('gpt-6.2-sol-high - GPT 6.2 High')), /ORCH_REVIEW_THIRD_MODEL.*no model matches/);
+});
+
+test('catalog reads pass a bounded timeout and timeout errors become unreadable-list errors naming the variable', async () => {
+  const calls: any[][] = [];
+  const run: RunModelList = async (file, args, cwd, timeoutMs) => {
+    calls.push([file, args, cwd, timeoutMs]);
+    return 'openai/gpt-6.1-sol';
+  };
+  await resolveModel(parseModel('openai/gpt-*-sol')!, 'ORCH_REVIEW_GPT_MODEL', run);
+  assert.equal(calls[0][3], MODEL_LIST_TIMEOUT_MS);
+  const timeout: RunModelList = async () => { throw new Error('Command timed out after 30000 ms: opencode2 models'); };
+  await assert.rejects(resolveModel(parseModel('openai/gpt-*-sol')!, 'ORCH_REVIEW_GPT_MODEL', timeout), /ORCH_REVIEW_GPT_MODEL: cannot read opencode2 models: Command timed out/);
+  const cursorTimeout: RunModelList = async () => { throw new Error('Command timed out after 30000 ms: cursor-agent --list-models'); };
+  await assert.rejects(resolveModel(parseModel('cursor/gpt-*-sol-medium')!, 'ORCH_REVIEW_FALLBACK_MODEL', cursorTimeout), /ORCH_REVIEW_FALLBACK_MODEL: cannot read cursor-agent --list-models: Command timed out/);
+});
+
+test('cursor merge patterns are refused naming ORCH_MERGE_MODELS', () => {
+  assert.throws(() => mergeModels({ ORCH_MERGE_MODELS: 'openai/gpt-*-luna#medium,cursor/gpt-*-sol-medium' }), /ORCH_MERGE_MODELS.*cursor\/ merge patterns are refused/);
+  assert.doesNotThrow(() => mergeModels({ ORCH_MERGE_MODELS: 'openai/gpt-*-luna#medium' }));
 });
 
 test('anthropic and cursor/claude- patterns are refused naming the variable', () => {

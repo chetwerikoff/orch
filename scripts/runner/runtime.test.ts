@@ -1264,6 +1264,11 @@ test('CLI reports failed ticks with nonzero exit status after fake-backed proces
   await runCommand(process.execPath, ['--input-type=module', '-e', script(true)]);
   await assert.rejects(() => runCommand(process.execPath, ['--input-type=module', '-e', script(false)]), (error: any) => error.code === 1);
 });
+test('runCommand kills a command that exceeds its timeout and reports the timeout', async () => {
+  const started = Date.now();
+  await assert.rejects(runCommand('sleep', ['5'], undefined, undefined, 100), /Command timed out after 100 ms: sleep 5/);
+  assert.ok(Date.now() - started < 2000);
+});
 
 // ---- Merge trains ----
 const green = (id = 1) => [{ id, app: { id: 1 }, name: 'test', status: 'completed', conclusion: 'success' }];
@@ -4204,6 +4209,16 @@ test('start without --reason compares resolved models and a bad pattern fails na
   assert.ok(!noTier.sessions.some(s => s.id.startsWith('ses_orch_1')));
   assert.equal(noTier.comments.get(1), undefined);
 
+  const shared = fixture(); shared.prs.get(1).draft = true; shared.sessions.splice(1); shared.trees.splice(1);
+  shared.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-missing#medium';
+  shared.setOpenCodeModels(['openai/gpt-6.1-sol']);
+  assert.equal(await cli(['start', '1', '--model', 'openai/gpt-*-missing#medium'], shared.runner, line => errors.push(line)), 1);
+  assert.match(errors.at(-1)!, /ORCH_WORKER_MODEL/);
+  assert.equal(shared.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'models').length, 1);
+  assert.ok(!shared.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  assert.ok(!shared.sessions.some(s => s.id.startsWith('ses_orch_1')));
+  assert.equal(shared.comments.get(1), undefined);
+
   const badArg = fixture(); badArg.prs.get(1).draft = true; badArg.sessions.splice(1); badArg.trees.splice(1);
   badArg.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-6.1-sol#medium';
   badArg.setOpenCodeModels(['openai/gpt-6.1-sol']);
@@ -4245,6 +4260,7 @@ test('anthropic and cursor/claude- patterns are refused naming the variable or -
     ['ORCH_REVIEW_FALLBACK_MODEL', 'cursor/claude-opus-*-high'],
     ['ORCH_WORKER_FALLBACK_MODEL', 'anthropic/opus-*#high'],
     ['ORCH_MERGE_MODELS', 'openai/gpt-*,anthropic/claude-*'],
+    ['ORCH_MERGE_MODELS', 'cursor/gpt-*-sol-medium'],
     ['ORCH_ORCHESTRATOR_FALLBACK_MODEL', 'cursor/claude-*-high'],
     ['ORCH_ORCHESTRATOR_MODEL', 'anthropic/claude-*-high'],
   ]) {

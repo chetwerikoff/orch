@@ -46,8 +46,9 @@ export async function resolveStartChoice(tier: Tier, args: StartArgs, env: Recor
     // The reason explains the choice; no comparison needs the tier model resolved.
     return { model: await resolve(argModel, '--model'), tierModel, reason, record: true };
   }
-  const model = await resolve(argModel, '--model');
-  const resolvedTier = sameModel(argModel, tierModel) ? model : await resolve(tierModel, tierName);
+  const shared = sameModel(argModel, tierModel);
+  const model = await resolve(argModel, shared ? tierName : '--model');
+  const resolvedTier = shared ? model : await resolve(tierModel, tierName);
   if (!sameModel(model, resolvedTier)) throw new Error(`A --model that differs from the tier's model needs a nonempty --reason. Usage: ${reasonForm}`);
   return { model, tierModel, record: false };
 }

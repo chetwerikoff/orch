@@ -27,14 +27,20 @@ import { closePanes, listViewers, oneLine } from './panes.ts';
 import type { ListViewers } from './panes.ts';
 import type { ListChats } from './cursor.ts';
 
-export type Run = (file: string, args: string[], cwd?: string, input?: string) => Promise<string>;
+export type Run = (file: string, args: string[], cwd?: string, input?: string, timeoutMs?: number) => Promise<string>;
 // systemd's own unit-failure record, e.g. `orch-claude.service: Failed with result 'exit-code'.`; its `Started …` record can quote the phrase in a prompt.
 const UNIT_FAILED = /^\S+: Failed with result '[^']+'\.?$/;
-export const runCommand: Run = (file, args, cwd, input) => new Promise((resolve, reject) => {
+export const runCommand: Run = (file, args, cwd, input, timeoutMs) => new Promise((resolve, reject) => {
+  let timedOut = false;
+  let timer: NodeJS.Timeout | undefined;
   const child = execFile(file, args, { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
-    if (error) reject(Object.assign(error, { stdout, stderr }));
-    else resolve(stdout);
+    clearTimeout(timer);
+    if (error) {
+      if (timedOut) reject(Object.assign(new Error(`Command timed out after ${timeoutMs} ms: ${file} ${args.join(' ')}`), { stdout, stderr, killed: true }));
+      else reject(Object.assign(error, { stdout, stderr }));
+    } else resolve(stdout);
   });
+  if (timeoutMs) timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
   child.stdin?.end(input);
 });
 export type Worktree = { path: string; branch?: string; head: string };
@@ -113,7 +119,9 @@ export class Runner {
   claude(id: string, directory: string, ask = true) { return new ClaudeBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, ask); }
   cursor(id: string, directory: string) { return new CursorBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, this.listChats, this.env.ORCH_ORCHESTRATOR_SESSION); }
   backend(id: string) { return this.workers.get(id) ?? this.v2(id); }
-  resolveModel(model: WorkerModel, name: string) { return resolveModelWithList(model, name, this.run, this.cwd); }
+  resolveModel(model: WorkerModel, name: string) {
+    return resolveModelWithList(model, name, (file, args, cwd, timeoutMs) => this.run(file, args, cwd, undefined, timeoutMs), this.cwd);
+  }
   // Unset: V2 for tick and say. cursor/<model>: Cursor. anthropic/<model>[#effort]: Claude Code.
   // Any other provider: V2. A pattern keeps its provider until resolved at launch.
   orchestratorModel(): WorkerModel | undefined {
