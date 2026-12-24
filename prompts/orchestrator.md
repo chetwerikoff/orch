@@ -18,7 +18,8 @@ rules do not settle go to the architect (duty 4).
    yet); `start` checks the predecessors and names the blocking one. There is no worker
    limit. Two ready Issues changing the same files: the narrower one first. Active means
    open with `orch:active`; a leftover worktree or branch of a closed Issue is not active
-   work and never holds the queue. Start each with `node scripts/runner/cli.ts start <N>`
+   work and never holds the queue. Start a T3 Issue with
+   `--model "$ORCH_WORKER_T3_MODEL"` from `orch.env`. Start each with `node scripts/runner/cli.ts start <N>`
    once the runner exists.
 2. **Runner notices** (`orch-notify #<N> <kind> <key>`, queued into this session):
    - `escalated`: handle as an escalation (duty 4).
