@@ -19,6 +19,8 @@ import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure, tra
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
 import { resolveArchitectTerminal } from './architect-terminal.ts';
 import { CursorBackend, listChats } from './cursor.ts';
+import { closePanes, listViewers, oneLine } from './panes.ts';
+import type { ListViewers } from './panes.ts';
 import type { ListChats } from './cursor.ts';
 
 export type Run = (file: string, args: string[], cwd?: string, input?: string) => Promise<string>;
@@ -74,6 +76,7 @@ export class Runner {
   print: (line: string) => void;
   workers = new Map<string, WorkerBackend>();
   readTranscript: ReadTranscript;
+  listViewers: ListViewers = listViewers;
   listChats: ListChats;
   project?: Project;
   constructor(cwd: string, env: Record<string, string | undefined>, run: Run = runCommand, print = console.log, read: ReadTranscript = readTranscript, list: ListChats = listChats) {
@@ -335,6 +338,38 @@ export class Runner {
       names.push(name);
     }
   }
+  async closeSessionPanes(sessions: string[], dryRun = false) {
+    try {
+      const targets = await Promise.all(sessions.map(async id => {
+        const backend = this.backend(id);
+        if (backend instanceof V2Backend) return { session: id };
+        return { unit: backend instanceof CursorBackend ? await backend.unit() : (backend as ClaudeBackend).unit };
+      }));
+      await closePanes(targets, { run: this.run, orca: () => this.orca(), print: this.print, cwd: this.cwd, list: this.listViewers }, dryRun);
+    } catch (error) { this.print(`pane lookup failed for ${sessions.join(', ')}: ${oneLine(error)}`); }
+  }
+  // Panes of earlier workers that are not running. Activity is read now: `start` discovers without it.
+  async closeEarlierWorkerPanes(number: number, sessions: string[]) {
+    const idle: string[] = [];
+    try {
+      const active = sessions.some(id => this.backend(id) instanceof V2Backend) ? (await this.api('session.active')).data : {};
+      for (const id of sessions) {
+        const backend = this.backend(id);
+        if (!(backend instanceof V2Backend ? active[id] : await (backend as ClaudeBackend | CursorBackend).active())) idle.push(id);
+      }
+    } catch (error) { return this.print(`#${number} earlier panes left open, worker activity unreadable: ${oneLine(error)}`); }
+    if (idle.length) await this.closeSessionPanes(idle);
+  }
+  // For a merged PR, orch:active means cleanup is still due: it stays while the last merge
+  // attempt runs, then the attempts' panes close and it goes (docs/runner.md#panes).
+  async finish(number: number, mergedHead: string | undefined, operator: string, operatorSessions: any[], dryRun: boolean) {
+    const attempts = mergedHead ? await this.agentAttempts(mergeSession(this.target.key, number, mergedHead), operator, operatorSessions) : [];
+    const last = attempts.at(-1);
+    if (last && (await this.backend(last).state()).active) return this.print(`#${number} keeps orch:active while merge session ${last} runs`);
+    if (attempts.length) await this.closeSessionPanes(attempts, dryRun);
+    if (!dryRun) await this.removeLabel(number, 'orch:active');
+    return true;
+  }
   async tick(dryRun: boolean, now = Date.now()) {
     tickModels(this.env);
     this.orchestratorModel();
@@ -367,14 +402,16 @@ export class Runner {
     const active = scheduled || localTrees.length ? (await this.api('session.active')).data : {};
     const operatorSessions = scheduled || localTrees.length ? (await this.sessions(operator.path)).map(s => ({ ...s, active: Boolean(active[s.id]) })) : [];
     const issues = scheduled ? (await this.pages(`${this.repos}/issues?state=all&labels=orch%3Aactive`)).filter(i => !i.pull_request) : [];
-    // A closed Issue still labelled orch:active only needs the label gone: no local or PR facts are read for it.
+    // A closed Issue still labelled orch:active has only its cleanup left: no local facts are read for it.
     const closed = new Set<number>();
     for (const issue of issues.filter(i => i.state === 'closed')) {
       closed.add(issue.number);
       issues.splice(issues.indexOf(issue), 1);
-      this.print(`#${issue.number} closed: remove orch:active${dryRun ? ' (dry-run)' : ''}`);
-      try { if (!dryRun) await this.removeLabel(issue.number, 'orch:active'); }
-      catch (error) { failIssue(issue.number, error); }
+      try {
+        const pr = await this.branchPR(issue.number);
+        const removed = await this.finish(issue.number, pr?.merged_at ? pr.head.sha : undefined, operator.path, operatorSessions, dryRun);
+        if (removed) this.print(`#${issue.number} closed: remove orch:active${dryRun ? ' (dry-run)' : ''}`);
+      } catch (error) { failIssue(issue.number, error); }
     }
     const locals = new Map<number, Facts>();
     for (const tree of localTrees) {
@@ -481,7 +518,9 @@ export class Runner {
           const n = notice(f.key, f.number, 'escalated', f.pr!.head, `${d.stage}: ${d.action.reason}`);
           if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)');
         }
-        if (!dryRun) await this.execute(f, d, issue, tree, operator.path, context);
+        if (dryRun && d.action.kind === 'merge' && f.merge) await this.closeSessionPanes([f.merge.id], true);
+        if (d.action.kind === 'finish') await this.finish(f.number, f.pr?.merged ? f.pr.head : undefined, operator.path, operatorSessions, dryRun);
+        else if (!dryRun) await this.execute(f, d, issue, tree, operator.path, context);
       } catch (error) { failIssue(f.number, error); }
       if (scheduled && d?.wake) {
         try {
@@ -918,7 +957,10 @@ export class Runner {
       const { msg, text } = await adoption(k);
       return this.promptAgent(session, msg, text);
     }
-    if (state.failure?.limit && k < models.length) return start(k + 1, models[k]);
+    if (state.failure?.limit && k < models.length) {
+      await start(k + 1, models[k]);
+      return this.closeSessionPanes([session], t.dryRun);
+    }
     // Only members still listed with orch:active need a merged read; the rest finished.
     const listed = train.members.filter(n => t.issues.some(i => i.number === n));
     if (listed.some(n => !t.collected.find(c => c.f.number === n)?.f.pr?.merged)) return;
@@ -928,6 +970,8 @@ export class Runner {
       if (t.dryRun) { if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)'); }
       else await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
     }
+    // Every attempt, not only the last: an interrupted tick can have left an earlier pane.
+    await this.closeSessionPanes(attempts, t.dryRun);
     if (t.dryRun) return this.print(`train ${train.name} would delete branch (dry-run)`);
     return this.deleteTrain(train.name, 'landed');
   }
@@ -996,7 +1040,6 @@ export class Runner {
       if (f.worker && (this.backend(f.worker.id) instanceof ClaudeBackend || this.backend(f.worker.id) instanceof CursorBackend) && (await this.backend(f.worker.id).state()).active) return;
       return this.prompt(f.worker?.id, a.id, a.text);
     }
-    if (a.kind === 'finish') return this.removeLabel(f.number, 'orch:active');
     if (a.kind === 'spec-review') return this.specReview(f, a, issue, operator);
     if (a.kind === 'spec-prompt') return this.specPrompt(f, a.stage, a.round, a.attempt, operator);
     if (a.kind === 'spec-resume') return this.prompt(a.session, a.id, a.text);
@@ -1039,7 +1082,9 @@ export class Runner {
       const id = attemptSuffix(mergeSession(f.key, f.number, f.pr!.head), k);
       const text = `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. Merge with a merge commit (\`gh pr merge --merge\`), never squash or rebase. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
       const msg = messageID(f.key, f.number, 'merge', attemptSuffix(f.pr!.head, k));
-      return this.startAgent(id, model, msg, text, operator);
+      await this.startAgent(id, model, msg, text, operator);
+      // The attempt this one replaces stopped on a usage limit.
+      if (f.merge) await this.closeSessionPanes([f.merge.id]);
     }
   }
   // One merge or train-adoption agent in the operator checkout, on the backend its model selects.
@@ -1378,6 +1423,7 @@ export class Runner {
     if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');
     await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
     this.print(`#${number} WORKING ${id} ${tree.path}`);
+    await this.closeEarlierWorkerPanes(number, sessions);
   }
 }
 // Lines of one untracked file, as `git diff --numstat` would count them; 0 for binaries

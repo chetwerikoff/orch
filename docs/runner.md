@@ -845,6 +845,29 @@ train state file: branch names are the state.
 - **REST cost.** Per scheduled tick: one check-runs read per current train,
   plus one close per open landed member; no statuses read for trains.
 
+## Panes
+
+The runner closes the Orca panes of sessions that are finished or replaced
+(`panes.ts`). Only the view closes; the session and its transcript stay.
+
+A pane is found from live processes on this host, with no stored handle and no
+title: a process with `--session <id>` (OpenCode) or a `journalctl` with
+`-u <unit>` (Claude Code, Cursor) as whole argv elements, running as the
+foreground job of its terminal, names the pane in `ORCA_TERMINAL_HANDLE`. No
+other environment variable is read. A viewer that a person opened by hand on a
+finished session matches too.
+
+| When | Panes closed |
+| --- | --- |
+| `start`, after the new worker's pane opens | the Issue's earlier workers that are not active (`session.active` or the unit state, read then; unreadable closes nothing) |
+| next merge or train-adoption attempt opens its pane | the attempt it replaces |
+| merged PR whose Issue still has `orch:active` (closed Issue, or the `finish` action) | every merge attempt for the merged head, once the last has stopped; until then `orch:active` stays |
+| train finished, before its branch is deleted | every adoption attempt |
+
+`tick --dry-run` prints `would close pane ...` and closes nothing. A missing
+pane or a failed lookup or close prints one line, never fails `tick` or `start`,
+is not retried, and does not keep `orch:active`.
+
 ## Outputs and recovery
 
 Review and smoke formats are owned by [flow.md](flow.md#review). Reviewer runs

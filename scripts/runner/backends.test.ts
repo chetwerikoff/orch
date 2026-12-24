@@ -65,7 +65,11 @@ function fixture() {
   };
   const read = async (path: string) => transcripts.get(path);
   const backend = (n = name) => new ClaudeBackend(n, 'orch', directory, run, read, '/home/test');
-  const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read);
+  const runtime = () => {
+    const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read);
+    runner.listViewers = async () => []; // never the host's processes
+    return runner;
+  };
   const save = (entries: any[], n = name, mtime = 12345) => transcripts.set(backend(n).path, { entries, mtime });
   return { transcripts, units, stuck, calls, v2, backend, runtime, save };
 }
