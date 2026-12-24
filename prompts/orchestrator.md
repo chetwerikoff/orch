@@ -102,7 +102,9 @@ notice brings the next step. A step that must follow a merge: name it in the
 `say` to the worker that will do it, or in your last message, and check it at the
 next notice of any Issue.
 
-Send work
+Call OpenCode only as `~/.local/bin/opencode2`: it selects the orch database. The
+binary under `mise/installs` without `OPENCODE_DB` can start the shared service on
+the wrong one. Send work
 with `opencode2 api POST /api/session/<id>/prompt --data
 '{"text":"...","delivery":"queue"}'`. For Claude and Cursor workers use
 `node scripts/runner/cli.ts say <N> "<text>"` (fails while the worker unit is
