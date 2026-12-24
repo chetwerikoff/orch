@@ -87,6 +87,9 @@ function fixture(count = 1, origin = orchOrigin) {
   const steps = { onMain: false }; // main has scripts/orch-merge-steps
   const descriptions = new Map<string, string>();
   let pushFailure: ((args: string[]) => Error | undefined) | undefined;
+  let openCodeModels: string[] = [];
+  let cursorModels: string[] = [];
+  let modelListFailure: string | undefined;
   for (let n = 1; n <= count; n++) {
     issues.set(n, { number: n, state: 'open', body: issueBody, labels: [{ name: 'orch:active' }] });
     trees.push({ path: `${worker}${n}`, branch: `orch/${n}`, head: sha });
@@ -98,6 +101,14 @@ function fixture(count = 1, origin = orchOrigin) {
   const fail = (tag: string) => { throw Object.assign(new Error(tag), { stdout: JSON.stringify({ _tag: tag }) }); };
   const run: Run = async (file, args, cwd, input) => {
     calls.push({ file, args, cwd, input });
+    if (file === 'opencode2' && args[0] === 'models') {
+      if (modelListFailure) throw new Error(modelListFailure);
+      return `${openCodeModels.join('\n')}${openCodeModels.length ? '\n' : ''}`;
+    }
+    if (file === 'cursor-agent' && args[0] === '--list-models') {
+      if (modelListFailure) throw new Error(modelListFailure);
+      return ['Available models', '', ...cursorModels.map(id => `${id} - ${id}`)].join('\n');
+    }
     const json = (value: any) => JSON.stringify(value);
     const resolve = (ref: string): string => {
       if (ref === 'HEAD') return heads.get(cwd ?? '') ?? sha;
@@ -328,7 +339,10 @@ function fixture(count = 1, origin = orchOrigin) {
   runner.listViewers = async () => viewers;
   return { steps, descriptions, project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
     commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; },
-    delayTerminalReset: (polls: number) => { terminalResetPolls = polls; } };
+    delayTerminalReset: (polls: number) => { terminalResetPolls = polls; },
+    setOpenCodeModels: (models: string[]) => { openCodeModels = models; },
+    setCursorModels: (models: string[]) => { cursorModels = models; },
+    failModelLists: (message: string | undefined) => { modelListFailure = message; } };
 }
 
 // A member PR at its own head: CI green, review complete, smoke not-applicable.
@@ -1418,6 +1432,11 @@ test('CLI reports failed ticks with nonzero exit status after fake-backed proces
   const script = (ok: boolean) => `import { Runner } from ${runtime}; Runner.prototype.tick = async () => ${ok}; const { cli } = await import(${cli}); process.exitCode = await cli(['tick']);`;
   await runCommand(process.execPath, ['--input-type=module', '-e', script(true)]);
   await assert.rejects(() => runCommand(process.execPath, ['--input-type=module', '-e', script(false)]), (error: any) => error.code === 1);
+});
+test('runCommand kills a command that exceeds its timeout and reports the timeout', async () => {
+  const started = Date.now();
+  await assert.rejects(runCommand('sleep', ['5'], undefined, undefined, 100), /Command timed out after 100 ms: sleep 5/);
+  assert.ok(Date.now() - started < 2000);
 });
 
 // ---- Merge trains ----
@@ -2632,7 +2651,7 @@ test('a failed provider.chatgpt-limit V2 idle puts the reason and the fallback s
   f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
   f.lastMessages.set('ses_orch_1', limitIdle());
   await f.runner.tick(false, epoch);
-  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.chatgpt-limit; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high --reason "<text>"$/);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.chatgpt-limit; usage limit: relaunch with start 1 --model 'zai-coding-plan\/glm-5\.4#high' --reason "<text>"$/);
   // A non-limit failure names the reason but no relaunch command.
   const g = fixture(); g.prs.get(1)!.draft = true; delete g.live.ses_orch_1; g.sessions[1].time.idle = epoch;
   g.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
@@ -2646,7 +2665,7 @@ test('a failed provider.invalid-request V2 idle with exhausted credits puts the 
   f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
   f.lastMessages.set('ses_orch_1', limitIdle('provider.invalid-request', creditsMessage));
   await f.runner.tick(false, epoch);
-  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.invalid-request; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high --reason "<text>"$/);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.invalid-request; usage limit: relaunch with start 1 --model 'zai-coding-plan\/glm-5\.4#high' --reason "<text>"$/);
 });
 // A failed orchestrator idle inside the window of the tick at `epoch`: [epoch - 5 min, epoch).
 const orchestratorLimit = (type = 'provider.chatgpt-limit') => ({ id: 'orch_limit', type: 'idle', outcome: 'failed', error: { type, message: 'weekly limit reached' }, time: { created: epoch - 60_000 } });
@@ -4337,4 +4356,362 @@ test('train adoption: a limited attempt pane closes on the next, the rest before
   assert.deepEqual(closedPanes(f), ['term_a1', 'term_a1', 'term_a2']);
   const deletion = f.calls.findIndex(c => c.file === 'git' && c.args[0] === 'push' && c.args.includes('--delete'));
   assert.ok(orcaCalls(f, 'close').at(-1)!.at < deletion);
+});
+
+// --- Model family patterns (orch#138) ---
+test('start resolves tier and --model family patterns at launch; --reason skips tier resolution and exact IDs read no list', async () => {
+  const tier = fixture(); tier.prs.get(1).draft = true; tier.sessions.splice(1); tier.trees.splice(1);
+  tier.setOpenCodeModels(['openai/gpt-6-sol', 'openai/gpt-6.1-sol', 'openai/gpt-6.2-sol', 'openai/gpt-6.10-sol', 'openai/gpt-6.11-fast']);
+  tier.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-sol#medium';
+  await tier.runner.start(1);
+  assert.deepEqual(tier.sessions.find(s => s.id === 'ses_orch_1')!.model, { providerID: 'openai', id: 'gpt-6.10-sol', variant: 'medium' });
+  assert.equal(tier.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'models').length, 1);
+
+  const t3 = fixture(); t3.prs.get(1).draft = true; t3.sessions.splice(1); t3.trees.splice(1);
+  t3.issues.get(1)!.body = issueBody.replace('tier: T2', 'tier: T3');
+  t3.setOpenCodeModels(['openai/gpt-6.1-sol', 'openai/gpt-6.10-sol']);
+  t3.runner.env.ORCH_WORKER_T3_MODEL = 'openai/gpt-*-sol#high';
+  await t3.runner.start(1);
+  assert.deepEqual(t3.sessions.find(s => s.id === 'ses_orch_1')!.model, { providerID: 'openai', id: 'gpt-6.10-sol', variant: 'high' });
+  assert.equal(t3.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'models').length, 1);
+
+  const reason = fixture(); reason.prs.get(1).draft = true; reason.sessions.splice(1); reason.trees.splice(1);
+  reason.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-missing#medium';
+  reason.setOpenCodeModels(['zai-coding-plan/glm-5.4', 'zai-coding-plan/glm-5.10']);
+  const errors: string[] = [];
+  assert.equal(await cli(['start', '1', '--model', 'zai-coding-plan/glm-*#high', '--reason', 'family'], reason.runner, line => errors.push(line)), 0, errors.join('\n'));
+  assert.deepEqual(reason.sessions.find(s => s.id === 'ses_orch_1')!.model, { providerID: 'zai-coding-plan', id: 'glm-5.10', variant: 'high' });
+  assert.equal(reason.comments.get(1)!.length, 1);
+  assert.equal(reason.comments.get(1)![0].body,
+    'orch-worker-model\nmodel: zai-coding-plan/glm-5.10#high\ntier-model: openai/gpt-*-missing#medium\nreason: family');
+
+  const exact = fixture(); exact.prs.get(1).draft = true; exact.sessions.splice(1); exact.trees.splice(1);
+  exact.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-sol#medium';
+  exact.failModelLists('must not list');
+  assert.equal(await cli(['start', '1', '--model', 'zai-coding-plan/glm-5.4#high', '--reason', 'pin'], exact.runner, line => errors.push(line)), 0, errors.join('\n'));
+  assert.deepEqual(exact.sessions.find(s => s.id === 'ses_orch_1')!.model, { providerID: 'zai-coding-plan', id: 'glm-5.4', variant: 'high' });
+  assert.ok(!exact.calls.some(c => (c.file === 'opencode2' && c.args[0] === 'models') || (c.file === 'cursor-agent' && c.args[0] === '--list-models')));
+});
+test('start without --reason compares resolved models and a bad pattern fails naming the variable or --model before side effects', async () => {
+  const same = fixture(); same.prs.get(1).draft = true; same.sessions.splice(1); same.trees.splice(1);
+  same.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-sol#medium';
+  same.setOpenCodeModels(['openai/gpt-6.1-sol']);
+  const errors: string[] = [];
+  assert.equal(await cli(['start', '1', '--model', 'openai/gpt-6.1-sol#medium'], same.runner, line => errors.push(line)), 0, errors.join('\n'));
+  assert.equal(same.comments.get(1), undefined);
+  assert.equal(same.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'models').length, 1);
+
+  const differs = fixture(); differs.prs.get(1).draft = true; differs.sessions.splice(1); differs.trees.splice(1);
+  differs.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-sol#medium';
+  differs.setOpenCodeModels(['openai/gpt-6.1-sol']);
+  assert.equal(await cli(['start', '1', '--model', 'openai/gpt-6.2-sol#medium'], differs.runner, line => errors.push(line)), 1);
+  assert.match(errors.at(-1)!, /--reason/);
+  assert.ok(!differs.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  assert.ok(!differs.sessions.some(s => s.id.startsWith('ses_orch_1')));
+  assert.equal(differs.comments.get(1), undefined);
+
+  const noTier = fixture(); noTier.prs.get(1).draft = true; noTier.sessions.splice(1); noTier.trees.splice(1);
+  noTier.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-missing#medium';
+  noTier.setOpenCodeModels(['openai/gpt-6.1-sol']);
+  assert.equal(await cli(['start', '1', '--model', 'openai/gpt-6.1-sol#medium'], noTier.runner, line => errors.push(line)), 1);
+  assert.match(errors.at(-1)!, /ORCH_WORKER_MODEL/);
+  assert.ok(!noTier.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  assert.ok(!noTier.sessions.some(s => s.id.startsWith('ses_orch_1')));
+  assert.equal(noTier.comments.get(1), undefined);
+
+  const shared = fixture(); shared.prs.get(1).draft = true; shared.sessions.splice(1); shared.trees.splice(1);
+  shared.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-missing#medium';
+  shared.setOpenCodeModels(['openai/gpt-6.1-sol']);
+  assert.equal(await cli(['start', '1', '--model', 'openai/gpt-*-missing#medium'], shared.runner, line => errors.push(line)), 1);
+  assert.match(errors.at(-1)!, /ORCH_WORKER_MODEL/);
+  assert.equal(shared.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'models').length, 1);
+  assert.ok(!shared.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  assert.ok(!shared.sessions.some(s => s.id.startsWith('ses_orch_1')));
+  assert.equal(shared.comments.get(1), undefined);
+
+  const badArg = fixture(); badArg.prs.get(1).draft = true; badArg.sessions.splice(1); badArg.trees.splice(1);
+  badArg.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-6.1-sol#medium';
+  badArg.setOpenCodeModels(['openai/gpt-6.1-sol']);
+  assert.equal(await cli(['start', '1', '--model', 'openai/gpt-*-missing', '--reason', 'why'], badArg.runner, line => errors.push(line)), 1);
+  assert.match(errors.at(-1)!, /--model/);
+  assert.ok(!badArg.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  assert.ok(!badArg.sessions.some(s => s.id.startsWith('ses_orch_1')));
+  assert.equal(badArg.comments.get(1), undefined);
+
+  const down = fixture(); down.prs.get(1).draft = true; down.sessions.splice(1); down.trees.splice(1);
+  down.runner.env.ORCH_WORKER_MODEL = 'openai/gpt-*-sol#medium';
+  down.failModelLists('list unavailable');
+  assert.equal(await cli(['start', '1'], down.runner, line => errors.push(line)), 1);
+  assert.match(errors.at(-1)!, /ORCH_WORKER_MODEL.*list unavailable/);
+  assert.ok(!down.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  assert.ok(!down.sessions.some(s => s.id.startsWith('ses_orch_1')));
+  assert.equal(down.comments.get(1), undefined);
+});
+test('tick start check accepts patterns in every model variable without reading a list', async () => {
+  const f = fixture(0);
+  Object.assign(f.runner.env, {
+    ORCH_WORKER_MODEL: 'openai/gpt-*-sol#medium',
+    ORCH_WORKER_T3_MODEL: 'openai/gpt-*-sol#high',
+    ORCH_WORKER_FALLBACK_MODEL: 'zai-coding-plan/glm-*#high',
+    ORCH_MERGE_MODELS: 'openai/gpt-*-luna#medium,zai-coding-plan/glm-*#high',
+    ORCH_REVIEW_GPT_MODEL: 'openai/gpt-*-sol#medium',
+    ORCH_REVIEW_FALLBACK_MODEL: 'cursor/gpt-*-sol-medium',
+    ORCH_REVIEW_THIRD_MODEL: 'commandcode/deepseek/deepseek-v*-flash#max',
+    ORCH_ORCHESTRATOR_MODEL: 'openai/gpt-*-sol#high',
+    ORCH_ORCHESTRATOR_FALLBACK_MODEL: 'zai-coding-plan/glm-*#high',
+  });
+  f.failModelLists('must not list');
+  assert.equal(await f.runner.tick(true, epoch), true);
+  assert.ok(!f.calls.some(c => (c.file === 'opencode2' && c.args[0] === 'models') || (c.file === 'cursor-agent' && c.args[0] === '--list-models')));
+});
+test('anthropic and cursor/claude- patterns are refused naming the variable or --model', async () => {
+  for (const [name, value] of [
+    ['ORCH_REVIEW_GPT_MODEL', 'anthropic/claude-opus-*-high'],
+    ['ORCH_REVIEW_FALLBACK_MODEL', 'cursor/claude-opus-*-high'],
+    ['ORCH_WORKER_FALLBACK_MODEL', 'anthropic/opus-*#high'],
+    ['ORCH_MERGE_MODELS', 'openai/gpt-*,anthropic/claude-*'],
+    ['ORCH_MERGE_MODELS', 'cursor/gpt-*-sol-medium'],
+    ['ORCH_ORCHESTRATOR_FALLBACK_MODEL', 'cursor/claude-*-high'],
+    ['ORCH_ORCHESTRATOR_MODEL', 'anthropic/claude-*-high'],
+  ]) {
+    const f = fixture(0); f.runner.env[name] = value;
+    await assert.rejects(f.runner.tick(true, epoch), new RegExp(name));
+    assert.deepEqual(f.calls, [], name);
+  }
+  const tier = fixture(); tier.prs.get(1).draft = true; tier.sessions.splice(1); tier.trees.splice(1);
+  tier.runner.env.ORCH_WORKER_MODEL = 'anthropic/claude-opus-*-high';
+  const errors: string[] = [];
+  assert.equal(await cli(['start', '1'], tier.runner, line => errors.push(line)), 1);
+  assert.match(errors.at(-1)!, /ORCH_WORKER_MODEL/);
+  assert.ok(!tier.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  for (const value of ['anthropic/claude-opus-*-high', 'cursor/claude-opus-*-high']) {
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+    assert.equal(await cli(['start', '1', '--model', value, '--reason', 'why'], f.runner, line => errors.push(line)), 1);
+    assert.match(errors.at(-1)!, /--model/);
+    assert.ok(!f.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create'));
+  }
+});
+test('stopped notice carries the configured fallback in shell quotes without resolving it', async () => {
+  const f = fixture(); f.prs.get(1)!.draft = true; delete f.live.ses_orch_1; f.sessions[1].time.idle = epoch;
+  f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
+  f.lastMessages.set('ses_orch_1', limitIdle());
+  f.runner.env.ORCH_WORKER_FALLBACK_MODEL = 'openai/gpt-*-sol#medium';
+  f.failModelLists('must not list');
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /--model 'openai\/gpt-\*-sol#medium' --reason "<text>"/);
+  assert.ok(!f.calls.some(c => (c.file === 'opencode2' && c.args[0] === 'models') || (c.file === 'cursor-agent' && c.args[0] === '--list-models')));
+});
+test('merge and train-adoption launches resolve ORCH_MERGE_MODELS patterns; exact IDs read no list; failures name the variable', async () => {
+  const f = fixture(); readyPR(f, 1);
+  f.setOpenCodeModels(['openai/gpt-6-luna', 'openai/gpt-6.10-luna']);
+  f.runner.env.ORCH_MERGE_MODELS = 'openai/gpt-*-luna#medium';
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const mergeCreate = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create' && JSON.parse(c.args[c.args.indexOf('--data') + 1]).id.startsWith('ses_orch_1_merge_'))!;
+  assert.deepEqual(JSON.parse(mergeCreate.args[mergeCreate.args.indexOf('--data') + 1]).model, { providerID: 'openai', id: 'gpt-6.10-luna', variant: 'medium' });
+  assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'models').length, 1);
+
+  const exact = fixture(); readyPR(exact, 1);
+  exact.runner.env.ORCH_MERGE_MODELS = 'openai/gpt-6.1-luna#medium';
+  exact.failModelLists('must not list');
+  assert.equal(await exact.runner.tick(false, epoch), true);
+  const exactCreate = exact.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create' && JSON.parse(c.args[c.args.indexOf('--data') + 1]).id.startsWith('ses_orch_1_merge_'))!;
+  assert.deepEqual(JSON.parse(exactCreate.args[exactCreate.args.indexOf('--data') + 1]).model, { providerID: 'openai', id: 'gpt-6.1-luna', variant: 'medium' });
+
+  const missing = fixture(); readyPR(missing, 1);
+  missing.setOpenCodeModels(['openai/gpt-6.1-luna']);
+  missing.runner.env.ORCH_MERGE_MODELS = 'openai/gpt-*-missing#medium';
+  assert.equal(await missing.runner.tick(false, epoch), false);
+  assert.match(missing.output.join('\n'), /#1 error: ORCH_MERGE_MODELS.*no model matches/);
+  assert.ok(!missing.sessions.some(s => s.id.includes('_merge_')));
+  assert.equal(missing.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'terminal' && c.args[1] === 'create').length, 0);
+
+  const train = fixture(2); readyPR(train, 1); readyPR(train, 2);
+  const t = makeTrain(train, [1, 2]); train.checkRuns.set(t.tip, green());
+  train.setOpenCodeModels(['openai/gpt-6-luna', 'openai/gpt-6.10-luna']);
+  train.runner.env.ORCH_MERGE_MODELS = 'openai/gpt-*-luna#medium';
+  assert.equal(await train.runner.tick(false, epoch), true);
+  const adoptionID = `ses_orch_train_${t.tip.slice(0, 7)}`;
+  const adoptCreate = train.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create' && JSON.parse(c.args[c.args.indexOf('--data') + 1]).id === adoptionID)!;
+  assert.deepEqual(JSON.parse(adoptCreate.args[adoptCreate.args.indexOf('--data') + 1]).model, { providerID: 'openai', id: 'gpt-6.10-luna', variant: 'medium' });
+});
+test('review runs and comments show resolved family models; exact reviewer IDs read no list; failures are outages while other reviewers run', async () => {
+  const f = fixture();
+  f.setOpenCodeModels(['openai/gpt-6-sol', 'openai/gpt-6.10-sol', 'openai/gpt-6.11-fast']);
+  f.runner.env.ORCH_REVIEW_GPT_MODEL = 'openai/gpt-*-sol#medium';
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const run = f.calls.find(c => c.file === 'opencode2' && c.args[0] === 'run')!;
+  assert.equal(run.args[run.args.indexOf('-m') + 1], 'openai/gpt-6.10-sol#medium');
+  const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
+  assert.deepEqual(JSON.parse(create.args[create.args.indexOf('--data') + 1]).model, { providerID: 'openai', id: 'gpt-6.10-sol', variant: 'medium' });
+  assert.match(f.comments.get(101)![0].body, /model: openai\/gpt-6\.10-sol#medium\n/);
+  assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'models').length, 1);
+
+  const exact = fixture();
+  exact.runner.env.ORCH_REVIEW_GPT_MODEL = 'openai/gpt-6.1-sol#medium';
+  exact.failModelLists('must not list');
+  assert.equal(await exact.runner.tick(false, epoch), true);
+  assert.ok(!exact.calls.some(c => (c.file === 'opencode2' && c.args[0] === 'models') || (c.file === 'cursor-agent' && c.args[0] === '--list-models')));
+
+  const fallback = fixture();
+  fallback.runner.env.ORCH_REVIEW_GPT_MODEL = 'openai/gpt-6.1-sol#medium';
+  fallback.runner.env.ORCH_REVIEW_FALLBACK_MODEL = 'cursor/gpt-*-sol-medium';
+  fallback.setCursorModels(['gpt-6-sol-medium', 'gpt-6.2-sol-medium', 'gpt-6.2-sol-medium-fast']);
+  fallback.setOpencodeRun(() => { fallback.lastMessages.set('ses_reviewer', limitIdle()); throw new Error('opencode2 run failed'); });
+  const baseRun = fallback.runner.run;
+  const cursorReviews: string[][] = [];
+  fallback.runner.run = async (file, args, cwd, input) => {
+    if (file === 'cursor-agent' && args[0] !== '--list-models') {
+      cursorReviews.push(args);
+      return JSON.stringify({ is_error: false, result: 'NO_FINDINGS\norch-review-complete', session_id: 'cursor-review-1' });
+    }
+    return baseRun(file, args, cwd, input);
+  };
+  assert.equal(await fallback.runner.tick(false, epoch), true);
+  assert.equal(cursorReviews.length, 1);
+  assert.equal(cursorReviews[0][cursorReviews[0].indexOf('--model') + 1], 'gpt-6.2-sol-medium');
+  assert.match(fallback.comments.get(101)![0].body, /model: cursor\/gpt-6\.2-sol-medium\n/);
+
+  for (const mode of ['no-match', 'unreadable']) for (const spec of [false, true]) {
+    const o = fixture(spec ? 0 : undefined);
+    if (spec) {
+      o.runner.readTranscript = async () => undefined;
+      o.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+      o.runner.env.ORCH_REVIEW_THIRD_MODEL = 'openai/gpt-6.1-sol#high';
+    } else o.issues.get(1)!.body = issueBody.replace('tier: T2', 'tier: T3');
+    o.runner.env.ORCH_REVIEW_GPT_MODEL = 'openai/gpt-*-missing#high';
+    if (mode === 'unreadable') o.failModelLists('list unavailable');
+    else o.setOpenCodeModels(['openai/gpt-6.1-sol']);
+    assert.equal(await o.runner.tick(false, epoch), true, `${mode} ${spec}`);
+    const posted = o.comments.get(spec ? 1 : 101)!;
+    assert.equal(posted.length, spec ? 2 : 1, `${mode} ${spec}`);
+    assert.ok(!posted.some(c => /reviewer: gpt\n/.test(c.body)), `${mode} ${spec}`);
+    assert.ok(posted.some(c => /reviewer: (opus|third)\n/.test(c.body)), `${mode} ${spec}`);
+    const outages = (o.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage'));
+    assert.equal(outages.length, 1, `${mode} ${spec}`);
+    assert.match(outages[0].text, /ORCH_REVIEW_GPT_MODEL/, `${mode} ${spec}`);
+    assert.match(o.output.join('\n'), /Reviewer outage: gpt: .*ORCH_REVIEW_GPT_MODEL/, `${mode} ${spec}`);
+  }
+});
+test('spec review comments show resolved GPT, third and fallback family models', async () => {
+  const s = fixture(0);
+  s.runner.readTranscript = async () => undefined;
+  s.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  s.setOpenCodeModels(['openai/gpt-6.1-sol', 'openai/gpt-6.10-sol', 'commandcode/deepseek/deepseek-v4.1-flash', 'commandcode/deepseek/deepseek-v4.10-flash']);
+  s.runner.env.ORCH_REVIEW_GPT_MODEL = 'openai/gpt-*-sol#high';
+  s.runner.env.ORCH_REVIEW_THIRD_MODEL = 'commandcode/deepseek/deepseek-v*-flash#max';
+  assert.equal(await s.runner.tick(false, epoch), true);
+  const comments = s.comments.get(1)!;
+  assert.equal(comments.length, 3);
+  assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt-6.10-sol#high\n')));
+  assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: third\nround: 1\nmodel: commandcode/deepseek/deepseek-v4.10-flash#max\n')));
+  assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: opus\nround: 1\nmodel: anthropic/opus#high\n')));
+
+  const fb = fixture(0);
+  fb.runner.readTranscript = async () => undefined;
+  fb.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  fb.runner.env.ORCH_REVIEW_FALLBACK_MODEL = 'cursor/gpt-*-sol-medium';
+  fb.setCursorModels(['gpt-6-sol-medium', 'gpt-6.2-sol-medium']);
+  fb.setOpencodeRun(() => { fb.lastMessages.set('ses_reviewer', limitIdle()); throw new Error('opencode2 run failed'); });
+  const run = fb.runner.run;
+  fb.runner.run = async (file, args, cwd, input) => {
+    if (file === 'cursor-agent' && args[0] !== '--list-models') return JSON.stringify({ is_error: false, result: 'NO_FINDINGS', session_id: 'cursor-spec-1' });
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await fb.runner.tick(false, epoch), true);
+  assert.ok(fb.comments.get(1)!.some(c => c.body === 'orch-spec-review\nreviewer: gpt\nround: 1\nmodel: cursor/gpt-6.2-sol-medium\nNO_FINDINGS'));
+});
+test('orchestrator fallback patterns resolve for the switch, and resolution failure leaves the session with the plain notice', async () => {
+  const f = fixture(0);
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-*#high';
+  f.setOpenCodeModels(['zai-coding-plan/glm-5.4', 'zai-coding-plan/glm-5.10']);
+  f.idleMessages.push(orchestratorLimit());
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const sw = v2Calls(f, 'session.switchModel');
+  assert.equal(sw.length, 1);
+  assert.deepEqual(JSON.parse(sw[0].args[sw[0].args.indexOf('--data') + 1]), { model: { providerID: 'zai-coding-plan', id: 'glm-5.10', variant: 'high' } });
+  assert.match(f.output.join('\n'), /switching ses_orchestrator to zai-coding-plan\/glm-5\.10#high/);
+  const say = v2Calls(f, 'session.prompt');
+  assert.equal(say.length, 1);
+  assert.match(JSON.parse(say[0].args[say[0].args.indexOf('--data') + 1]).text, /switched this session to zai-coding-plan\/glm-5\.10#high/);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #0 orchestrator-failed orch_limit weekly limit reached; switched to zai-coding-plan/glm-5.10#high']);
+
+  const exact = fixture(0);
+  exact.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  exact.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-5.4#high';
+  exact.failModelLists('must not list');
+  exact.idleMessages.push(orchestratorLimit());
+  assert.equal(await exact.runner.tick(false, epoch), true);
+  assert.equal(v2Calls(exact, 'session.switchModel').length, 1);
+  assert.ok(!exact.calls.some(c => (c.file === 'opencode2' && c.args[0] === 'models') || (c.file === 'cursor-agent' && c.args[0] === '--list-models')));
+
+  for (const mode of ['no-match', 'unreadable']) {
+    const b = fixture(0);
+    b.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+    b.runner.env.ORCH_ORCHESTRATOR_FALLBACK_MODEL = 'zai-coding-plan/glm-*-missing#high';
+    if (mode === 'unreadable') b.failModelLists('list unavailable');
+    else b.setOpenCodeModels(['zai-coding-plan/glm-5.4']);
+    b.idleMessages.push(orchestratorLimit());
+    assert.equal(await b.runner.tick(false, epoch), false, mode);
+    assert.equal(v2Calls(b, 'session.switchModel').length, 0, mode);
+    assert.equal(v2Calls(b, 'session.prompt').length, 0, mode);
+    assert.match(b.output.join('\n'), /#0 error: ORCH_ORCHESTRATOR_FALLBACK_MODEL/, mode);
+    assert.deepEqual(architectSends(b).map(c => c.args.at(-1)), ['orch-notify #0 orchestrator-failed orch_limit weekly limit reached'], mode);
+    assert.deepEqual(b.sessions[0].model, { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'default' }, mode);
+  }
+});
+test('orchestrator-start resolves ORCH_ORCHESTRATOR_MODEL patterns at launch; tick and say keep the session without lists', async () => {
+  const f = fixture(0);
+  f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_orchestrator_new';
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'openai/gpt-*-sol#high';
+  f.setOpenCodeModels(['openai/gpt-6.1-sol', 'openai/gpt-6.10-sol']);
+  await f.runner.orchestratorStart();
+  const create = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.create')!;
+  const resolved = { providerID: 'openai', id: 'gpt-6.10-sol', variant: 'high' };
+  assert.deepEqual(JSON.parse(create.args[create.args.indexOf('--data') + 1]).model, resolved);
+  const sw = f.calls.find(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel')!;
+  assert.deepEqual(JSON.parse(sw.args[sw.args.indexOf('--data') + 1]).model, resolved);
+
+  const exact = fixture(0);
+  exact.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_orchestrator_new';
+  exact.runner.env.ORCH_ORCHESTRATOR_MODEL = 'opencode-go/deepseek-v4.1-flash#high';
+  exact.failModelLists('must not list');
+  await exact.runner.orchestratorStart();
+  assert.ok(!exact.calls.some(c => (c.file === 'opencode2' && c.args[0] === 'models') || (c.file === 'cursor-agent' && c.args[0] === '--list-models')));
+
+  const idle = fixture(0);
+  idle.runner.env.ORCH_ORCHESTRATOR_MODEL = 'openai/gpt-*-sol#high';
+  idle.failModelLists('must not list');
+  assert.equal(await idle.runner.tick(true, epoch), true);
+  const errors: string[] = [];
+  assert.equal(await cli(['say', 'orchestrator', 'hello'], idle.runner, line => errors.push(line)), 0, errors.join('\n'));
+  assert.ok(!idle.calls.some(c => (c.file === 'opencode2' && c.args[0] === 'models') || (c.file === 'cursor-agent' && c.args[0] === '--list-models')));
+});
+test('a T3 third-reviewer pattern failure is an outage while the other spec reviewers still run', async () => {
+  const f = fixture(0);
+  f.runner.readTranscript = async () => undefined;
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  f.runner.env.ORCH_REVIEW_GPT_MODEL = 'openai/gpt-6.1-sol#high';
+  f.runner.env.ORCH_REVIEW_THIRD_MODEL = 'commandcode/deepseek/deepseek-v*-missing#max';
+  f.setOpenCodeModels(['commandcode/deepseek/deepseek-v4.1-flash']);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  const comments = f.comments.get(1)!;
+  assert.equal(comments.length, 2);
+  assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: gpt\n')));
+  assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: opus\n')));
+  assert.ok(!comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: third\n')));
+  const outages = (f.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage'));
+  assert.equal(outages.length, 1);
+  assert.match(outages[0].text, /third: ORCH_REVIEW_THIRD_MODEL.*no model matches/);
+});
+
+test('orchestrator-start resolves its pattern before any side effect and fails naming the variable', async () => {
+  const f = fixture(0);
+  f.runner.env.ORCH_ORCHESTRATOR_SESSION = 'ses_orch_orchestrator_new';
+  f.runner.env.ORCH_ORCHESTRATOR_MODEL = 'openai/gpt-*-missing#high';
+  f.setOpenCodeModels(['openai/gpt-6.1-sol']);
+  await assert.rejects(f.runner.orchestratorStart(), /ORCH_ORCHESTRATOR_MODEL.*no model matches/);
+  assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[1] === 'session.create'));
+  assert.ok(!f.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'terminal'));
+  assert.ok(!f.calls.some(c => c.file === 'git'));
 });

@@ -427,12 +427,15 @@ class MergeRun {
       const state = await r.backend(last).state();
       if (state.active || !(await r.stoppedSessions([last])).length || !state.failure?.limit) return r.print(`no new agent: ${last} already has this work`);
     }
-    const k = prompted.length + 1, model = mergeModels(r.env)[k - 1], id = attemptSuffix(session, k);
-    if (!model) return r.print(`no new agent: ORCH_MERGE_MODELS has no entry ${k}`);
+    const k = prompted.length + 1, configured = mergeModels(r.env)[k - 1], id = attemptSuffix(session, k);
+    if (!configured) return r.print(`no new agent: ORCH_MERGE_MODELS has no entry ${k}`);
     if (attempts.includes(id)) {
       await r.promptAgent(id, message(k), text); // created by a run that ended before the prompt
       await r.terminal(r.cwd, id);
-    } else await r.startAgent(id, model, message(k), text, r.cwd);
+    } else {
+      const model = await r.resolveModel(configured, 'ORCH_MERGE_MODELS');
+      await r.startAgent(id, model, message(k), text, r.cwd);
+    }
     r.print(`merge run started agent ${id}`);
     if (last) await r.closeSessionPanes([last]); // it stopped on a usage limit
   }

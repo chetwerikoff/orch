@@ -1,18 +1,24 @@
-import { envModel, parseModel, modelText } from './models.ts';
+import { envModel, parseModel, modelText, validateModelForm } from './models.ts';
 import type { WorkerModel } from './models.ts';
 
 export type Tier = 'T1' | 'T2' | 'T3';
 export type StartArgs = { number: number; model?: WorkerModel; reason?: string };
 export type StartChoice = { model: WorkerModel; tierModel: WorkerModel; reason?: string; record: boolean };
+export type ResolveModel = (model: WorkerModel, name: string) => Promise<WorkerModel>;
 
 const usage = 'Usage: start <Issue number> [--model <providerID>/<modelID>[#<variant>] --reason "<text>"]';
 const reasonForm = 'start <N> --model <providerID>/<modelID>[#<variant>] --reason "<why the tier\'s model is not used and what the other model is for>"';
+
+function validateArgModel(model: WorkerModel): WorkerModel {
+  if (model.providerID === 'cursor' && model.variant) throw new Error('Cursor models do not accept #<variant>; put parameters inside the model ID.');
+  return validateModelForm(model, '--model');
+}
 
 function parseModelArg(value: string): WorkerModel {
   const model = parseModel(value);
   if (!model) throw new Error(usage);
   if (model.providerID === 'cursor' && model.variant) throw new Error('Cursor models do not accept #<variant>; put parameters inside the model ID.');
-  return model;
+  return validateModelForm(model, '--model', value);
 }
 
 export function parseStartArgs(args: string[], env?: Record<string, string | undefined>): StartArgs {
@@ -30,13 +36,21 @@ export function parseStartArgs(args: string[], env?: Record<string, string | und
 
 const sameModel = (a: WorkerModel, b: WorkerModel) => a.providerID === b.providerID && a.id === b.id && a.variant === b.variant;
 
-export function resolveStartChoice(tier: Tier, args: StartArgs, env: Record<string, string | undefined>): StartChoice {
-  const tierModel = envModel(env, tier === 'T3' ? 'ORCH_WORKER_T3_MODEL' : 'ORCH_WORKER_MODEL');
-  if (!args.model) return { model: tierModel, tierModel, record: false };
+export async function resolveStartChoice(tier: Tier, args: StartArgs, env: Record<string, string | undefined>, resolve: ResolveModel): Promise<StartChoice> {
+  const tierName = tier === 'T3' ? 'ORCH_WORKER_T3_MODEL' : 'ORCH_WORKER_MODEL';
+  const tierModel = envModel(env, tierName);
+  if (!args.model) return { model: await resolve(tierModel, tierName), tierModel, record: false };
+  const argModel = validateArgModel(args.model);
   const reason = args.reason?.trim();
-  const same = sameModel(args.model, tierModel);
-  if (!same && !reason) throw new Error(`A --model that differs from the tier's model needs a nonempty --reason. Usage: ${reasonForm}`);
-  return { model: args.model, tierModel, ...(reason ? { reason } : {}), record: Boolean(reason) || !same };
+  if (reason) {
+    // The reason explains the choice; no comparison needs the tier model resolved.
+    return { model: await resolve(argModel, '--model'), tierModel, reason, record: true };
+  }
+  const shared = sameModel(argModel, tierModel);
+  const model = await resolve(argModel, shared ? tierName : '--model');
+  const resolvedTier = shared ? model : await resolve(tierModel, tierName);
+  if (!sameModel(model, resolvedTier)) throw new Error(`A --model that differs from the tier's model needs a nonempty --reason. Usage: ${reasonForm}`);
+  return { model, tierModel, record: false };
 }
 
 export function workerModelComment(choice: StartChoice): string {

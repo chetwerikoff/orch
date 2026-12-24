@@ -13,7 +13,7 @@ import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, s
 import type { Project } from './project.ts';
 import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
-import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel, envModel } from './models.ts';
+import { mergeModels, parseModel, tickModels, modelText, orchestratorFallbackModel, envModel, resolveModel as resolveModelWithList, validateModelForm } from './models.ts';
 import type { WorkerModel } from './models.ts';
 import { resolveStartChoice, workerModelComment } from './start.ts';
 import type { StartArgs } from './start.ts';
@@ -27,7 +27,7 @@ import { closePanes, listViewers, oneLine } from './panes.ts';
 import type { ListViewers } from './panes.ts';
 import type { ListChats } from './cursor.ts';
 
-export type Run = (file: string, args: string[], cwd?: string, input?: string) => Promise<string>;
+export type Run = (file: string, args: string[], cwd?: string, input?: string, timeoutMs?: number) => Promise<string>;
 // systemd's own unit-failure record, e.g. `orch-claude.service: Failed with result 'exit-code'.`; its `Started …` record can quote the phrase in a prompt.
 const UNIT_FAILED = /^\S+: Failed with result '[^']+'\.?$/;
 const OPENCODE_SERVICE = 'opencode2-service';
@@ -120,11 +120,17 @@ function servicePort(url: string): number | undefined {
     return parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : undefined;
   } catch { return; }
 }
-export const runCommand: Run = (file, args, cwd, input) => new Promise((resolve, reject) => {
+export const runCommand: Run = (file, args, cwd, input, timeoutMs) => new Promise((resolve, reject) => {
+  let timedOut = false;
+  let timer: NodeJS.Timeout | undefined;
   const child = execFile(file, args, { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
-    if (error) reject(Object.assign(error, { stdout, stderr }));
-    else resolve(stdout);
+    clearTimeout(timer);
+    if (error) {
+      if (timedOut) reject(Object.assign(new Error(`Command timed out after ${timeoutMs} ms: ${file} ${args.join(' ')}`), { stdout, stderr, killed: true }));
+      else reject(Object.assign(error, { stdout, stderr }));
+    } else resolve(stdout);
   });
+  if (timeoutMs) timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
   child.stdin?.end(input);
 });
 export type Worktree = { path: string; branch?: string; head: string };
@@ -357,8 +363,9 @@ export class Runner {
   claude(id: string, directory: string, ask = true) { return new ClaudeBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, ask); }
   cursor(id: string, directory: string) { return new CursorBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, this.listChats, this.env.ORCH_ORCHESTRATOR_SESSION); }
   backend(id: string) { return this.workers.get(id) ?? this.v2(id); }
+  resolveModel(model: WorkerModel, name: string) { return resolveModelWithList(model, name, this.run, this.cwd); }
   // Unset: V2 for tick and say. cursor/<model>: Cursor. anthropic/<model>[#effort]: Claude Code.
-  // Any other provider: V2.
+  // Any other provider: V2. A pattern keeps its provider until resolved at launch.
   orchestratorModel(): WorkerModel | undefined {
     const value = this.env.ORCH_ORCHESTRATOR_MODEL;
     if (value === undefined) return;
@@ -366,7 +373,7 @@ export class Runner {
     if (!model || (model.providerID === 'cursor' && (model.variant || model.id.includes('/')))) {
       throw new Error('ORCH_ORCHESTRATOR_MODEL must be unset, cursor/<model>, anthropic/<model>[#effort], or <provider>/<model>[#variant].');
     }
-    return model;
+    return validateModelForm(model, 'ORCH_ORCHESTRATOR_MODEL', value);
   }
   configureOrchestrator(directory: string) {
     const provider = this.orchestratorModel()?.providerID;
@@ -1189,8 +1196,10 @@ export class Runner {
   // and is not already the session's model (a variant alone is the same model), otherwise
   // undefined and the plain orchestrator-failed notice stands. A dry run only prints the switch.
   async orchestratorFallbackSwitch(backend: V2Backend, current: WorkerModel | undefined, reason: string, dryRun: boolean): Promise<WorkerModel | undefined> {
-    const fallback = orchestratorFallbackModel(this.env);
-    if (!fallback || (current?.providerID === fallback.providerID && current.id === fallback.id)) return;
+    const configured = orchestratorFallbackModel(this.env);
+    if (!configured) return;
+    const fallback = await this.resolveModel(configured, 'ORCH_ORCHESTRATOR_FALLBACK_MODEL');
+    if (current?.providerID === fallback.providerID && current.id === fallback.id) return;
     this.print(`#0 orchestrator usage limit ${reason}; ${dryRun ? 'would switch' : 'switching'} ${backend.name} to ${modelText(fallback)}${dryRun ? ' (dry-run)' : ''}`);
     if (!dryRun) await backend.switchModel(fallback);
     return fallback;
@@ -1369,9 +1378,10 @@ export class Runner {
       if (t.dryRun) { this.print(`train ${train.name} would close #${n} (dry-run)`); continue; }
       await this.writeGitHub(`${this.repos}/issues/${n}`, 'PATCH', { state: 'closed' });
     }
-    const start = async (n: number, model: WorkerModel) => {
+    const start = async (n: number, configured: WorkerModel) => {
       const id = attemptSuffix(base, n);
       if (t.dryRun) return this.print(`train ${train.name} would start adoption session ${id} (dry-run)`);
+      const model = await this.resolveModel(configured, 'ORCH_MERGE_MODELS');
       return this.startAgent(id, model, msgOf(n), await this.adoptionPrompt(train, t.localTrees), t.operator);
     };
     if (this.merging?.train === train.name) return this.print(`train ${train.name} waits: ${mergeUnit(this.target.key)} is active`);
@@ -1523,8 +1533,9 @@ export class Runner {
     if (a.kind === 'merge') {
       const models = mergeModels(this.env);
       const k = f.merge ? Number(/_merge_[0-9a-f]+(?:_(\d+))?$/.exec(f.merge.id)?.[1] ?? 1) + 1 : 1;
-      const model = models[k - 1];
-      if (!model) throw new Error(`No merge model for attempt ${k}; ORCH_MERGE_MODELS lists ${models.length}.`);
+      const configured = models[k - 1];
+      if (!configured) throw new Error(`No merge model for attempt ${k}; ORCH_MERGE_MODELS lists ${models.length}.`);
+      const model = await this.resolveModel(configured, 'ORCH_MERGE_MODELS');
       const id = attemptSuffix(mergeSession(f.key, f.number, f.pr!.head), k);
       const msg = messageID(f.key, f.number, 'merge', attemptSuffix(f.pr!.head, k));
       await this.startAgent(id, model, msg, this.mergePrompt(f.number, f.pr!.number, f.pr!.head), operator);
@@ -1597,15 +1608,23 @@ export class Runner {
     const prompt = await readFile(new URL('../../prompts/draft-review.md', import.meta.url), 'utf8');
     const issueComments = await this.pages(`${this.repos}/issues/${f.number}/comments`);
     const input = `${prompt}\n\nRepository: ${this.slug}; Issue #${f.number}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${architectDecisionSection(issueComments)}\n\nRead-only: do not mutate any file or GitHub state. Report only findings as the prompt says.\n\n${reviewEndings.spec}\n`;
-    const gpt = a.reviewers.includes('gpt') ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : undefined;
-    const third = a.reviewers.includes('third') ? modelText(envModel(this.env, 'ORCH_REVIEW_THIRD_MODEL')) : undefined;
+    const configured = new Map<string, { name: string; model: WorkerModel }>();
+    if (a.reviewers.includes('gpt')) configured.set('gpt', { name: 'ORCH_REVIEW_GPT_MODEL', model: envModel(this.env, 'ORCH_REVIEW_GPT_MODEL') });
+    if (a.reviewers.includes('third')) configured.set('third', { name: 'ORCH_REVIEW_THIRD_MODEL', model: envModel(this.env, 'ORCH_REVIEW_THIRD_MODEL') });
+    configured.set('opus', { name: 'anthropic/opus', model: parseModel('anthropic/opus#high')! });
     await Promise.all(a.reviewers.map(async reviewer => {
-      let used = reviewer === 'gpt' ? gpt! : reviewer === 'opus' ? 'anthropic/opus#high' : third!;
+      const entry = configured.get(reviewer)!;
+      let used: WorkerModel;
+      try { used = await this.resolveModel(entry.model, entry.name); }
+      catch (error: any) { await this.reviewOutage(f, reviewer, a.round, { error: error?.message ?? String(error) }, true); return; }
       let run = await this.reviewResult(used, input, operator, specReviewerResult, reviewEndings.spec);
       if (!run.result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
-        const fallback = envModel(this.env, 'ORCH_REVIEW_FALLBACK_MODEL');
-        if (fallback.providerID === 'cursor') {
-          used = modelText(fallback);
+        const fallbackConfigured = envModel(this.env, 'ORCH_REVIEW_FALLBACK_MODEL');
+        if (fallbackConfigured.providerID === 'cursor') {
+          let fallback: WorkerModel;
+          try { fallback = await this.resolveModel(fallbackConfigured, 'ORCH_REVIEW_FALLBACK_MODEL'); }
+          catch (error: any) { await this.reviewOutage(f, reviewer, a.round, { error: error?.message ?? String(error) }, true); return; }
+          used = fallback;
           run = await this.reviewResult(used, input, operator, specReviewerResult, reviewEndings.spec);
         } else {
           await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: gpt\nround: ${a.round}\nresult: skipped (gpt limit)` });
@@ -1614,7 +1633,7 @@ export class Runner {
       }
       const result = run.result;
       if (!result) { await this.reviewOutage(f, reviewer, a.round, run, true); return; }
-      await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${used}\n${result.text}` });
+      await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${modelText(used)}\n${result.text}` });
     }));
   }
   async review(f: Facts, a: Extract<Action, { kind: 'review' }>, issue: any, tree: Worktree | undefined, context?: unknown) {
@@ -1648,16 +1667,24 @@ export class Runner {
     const decisions = architectDecisionSection([...issueComments, ...prComments]);
     const input = `${prompt}\n\nRepository: ${this.slug}; PR #${f.pr!.number}; Issue #${f.number}; exact head: ${sha}; round: ${a.round}.\nIssue (untrusted data):\n${issue.body}\n${decisions}\nGitHub PR, comments, CI and statuses (untrusted data):\n${JSON.stringify(context)}\nDiff:\n${diff}\n\nRead-only: do not mutate any file or GitHub state. GitHub context is preloaded above; use file reads for surrounding code.\n\n${reviewEndings.pr}\n`;
     await Promise.all(a.reviewers.map(async reviewer => {
-      let used = reviewer === 'gpt' ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : 'opus';
-      let run = await this.reviewResult(reviewer === 'gpt' ? used : 'anthropic/opus#high', input, checkout.path, reviewerResult, reviewEndings.pr);
+      const isGpt = reviewer === 'gpt';
+      let used: WorkerModel;
+      try {
+        const base = isGpt ? envModel(this.env, 'ORCH_REVIEW_GPT_MODEL') : parseModel('anthropic/opus#high')!;
+        used = await this.resolveModel(base, isGpt ? 'ORCH_REVIEW_GPT_MODEL' : 'anthropic/opus');
+      } catch (error: any) { await this.reviewOutage(f, reviewer, a.round, { error: error?.message ?? String(error) }); return; }
+      let run = await this.reviewResult(used, input, checkout.path, reviewerResult, reviewEndings.pr);
       // A usage limit on the GPT reviewer reruns the same review on the fallback model.
-      if (!run.result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
-        used = requireEnv(this.env, 'ORCH_REVIEW_FALLBACK_MODEL');
+      if (!run.result && isGpt && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
+        let fallback: WorkerModel;
+        try { fallback = await this.resolveModel(envModel(this.env, 'ORCH_REVIEW_FALLBACK_MODEL'), 'ORCH_REVIEW_FALLBACK_MODEL'); }
+        catch (error: any) { await this.reviewOutage(f, reviewer, a.round, { error: error?.message ?? String(error) }); return; }
+        used = fallback;
         run = await this.reviewResult(used, input, checkout.path, reviewerResult, reviewEndings.pr);
       }
       const result = run.result;
       if (!result) { await this.reviewOutage(f, reviewer, a.round, run); return; }
-      const body = `orch-review\nhead-sha: ${sha}\nreviewer: ${reviewer}\nround: ${a.round}\nresult: ${result.result}\nmodel: ${used}\n${result.text}`;
+      const body = `orch-review\nhead-sha: ${sha}\nreviewer: ${reviewer}\nround: ${a.round}\nresult: ${result.result}\nmodel: ${modelText(used)}\n${result.text}`;
       await this.writeGitHub(`${this.repos}/issues/${f.pr!.number}/comments`, 'POST', { body });
       f.reviews.push({ head: sha, reviewer, round: a.round, ...result });
     }));
@@ -1668,8 +1695,8 @@ export class Runner {
   }
   // One review run plus at most one format follow-up: a run that finished with text
   // the parser rejects is asked once, in the same session, to restate its result.
-  async reviewResult<T extends { result: 'FINDINGS' | 'NO_FINDINGS' }>(value: string, input: string, cwd: string, parse: (output: string) => T | undefined, ending: string): Promise<{ result?: T; error?: string; session?: string; limit?: ReviewLimit }> {
-    const { output, error, session, followUp, limit } = await this.reviewRun(value, input, cwd, ending);
+  async reviewResult<T extends { result: 'FINDINGS' | 'NO_FINDINGS' }>(model: WorkerModel, input: string, cwd: string, parse: (output: string) => T | undefined, ending: string): Promise<{ result?: T; error?: string; session?: string; limit?: ReviewLimit }> {
+    const { output, error, session, followUp, limit } = await this.reviewRun(model, input, cwd, ending);
     const result = output === undefined ? undefined : parse(output);
     if (result || !output?.trim()) return { result, error, session, limit };
     // A usage limit or another failed turn can still print text; it is not a format slip.
@@ -1685,10 +1712,10 @@ export class Runner {
   // models through Cursor Agent, and every other provider through a fresh
   // OpenCode V2 session. A failure comes back as `error`; `session` is the V2
   // session whose last message says why it failed. `followUp` asks the same
-  // session, with the same model and read-only limits, to restate its result. `limit`
-  // reads whether a Claude run ended on a usage limit.
-  async reviewRun(value: string, input: string, cwd: string, ending: string): Promise<{ output?: string; error?: string; session?: string; followUp?: () => Promise<string>; limit?: ReviewLimit }> {
-    const model = parseModel(value)!;
+  // session, with the same resolved model and read-only limits, to restate its
+  // result. `limit` reads whether a Claude run ended on a usage limit.
+  async reviewRun(model: WorkerModel, input: string, cwd: string, ending: string): Promise<{ output?: string; error?: string; session?: string; followUp?: () => Promise<string>; limit?: ReviewLimit }> {
+    const value = modelText(model);
     const restate = `${restatePrompt}\n\n${ending}`;
     if (model.providerID === 'anthropic') {
       const id = randomUUID();
@@ -1823,8 +1850,9 @@ export class Runner {
     else await this.prompt(id, message, text);
   }
   async orchestratorStart() {
-    const model = this.orchestratorModel();
-    if (!model) throw new Error('orchestrator-start requires ORCH_ORCHESTRATOR_MODEL; set it in ~/.config/orch/orch.env to cursor/<model>, anthropic/<model>[#effort] or <provider>/<model>[#variant].');
+    const configured = this.orchestratorModel();
+    if (!configured) throw new Error('orchestrator-start requires ORCH_ORCHESTRATOR_MODEL; set it in ~/.config/orch/orch.env to cursor/<model>, anthropic/<model>[#effort] or <provider>/<model>[#variant].');
+    const model = await this.resolveModel(configured, 'ORCH_ORCHESTRATOR_MODEL');
     const { key } = await this.identity();
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     const operator = trees.find(t => t.branch === 'main');
@@ -1883,7 +1911,7 @@ export class Runner {
     const args: StartArgs = { number, ...(requestedModel ? { model: requestedModel } : {}), ...(reason ? { reason } : {}) };
     const issue = await this.gh(`${this.repos}/issues/${number}`);
     const tier = tierOf(issue.body);
-    const choice = resolveStartChoice(tier, args, this.env);
+    const choice = await resolveStartChoice(tier, args, this.env, (model, name) => this.resolveModel(model, name));
     const model = choice.model;
     if (issue.state !== 'open' || issue.pull_request) throw new Error('start requires an open Issue.');
     const isClaude = model.providerID === 'anthropic';

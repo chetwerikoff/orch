@@ -38,26 +38,66 @@ There is no runner state file.
   (`ORCH_WORKER_MODEL="provider/model#high"`), because an unquoted `#` starts a
   comment and truncates the value. `loadOrchEnv` refuses such an `orch.env`, naming
   the key.
+  **Family patterns.** A model ID may use one `*` for its version (for example
+  `openai/gpt-*-sol#medium`, `cursor/gpt-*-sol-medium`,
+  `commandcode/deepseek/deepseek-v*-flash#max` or `zai-coding-plan/glm-*#high`).
+  The runner resolves a pattern when it launches a session or review run, from
+  the provider's live list: `opencode2 models` for OpenCode providers and
+  `cursor-agent --list-models` for `cursor/` (one line per model as
+  `<id> - <name>`). A catalog command that does not finish within 30 seconds is
+  killed and counts as an unreadable list. `*` matches only a dotted number
+  (`\d+(\.\d+)*`), compared
+  number by number (`6.10` is newer than `6.9`, and `6.1` newer than `6`); the
+  highest version the CLI lists at launch wins. Variants such as `-fast` never
+  match. There is no version list, cache, schedule or forced refresh in orch; a
+  delay in the CLI's own catalog is accepted. An exact model ID launches
+  unchanged and reads no list, and pins a version when a new one misbehaves. A
+  tick that launches nothing reads no list: its start check validates only the
+  form of the configured values. An unreadable list or no match fails naming the
+  variable (or `--model`) and launches nothing for that role; for a reviewer it is
+  a `review-outage` and the other reviewers of the round still run. Comments,
+  records and notices about a launched run or switch show the resolved model,
+  not the pattern. Patterns keep each role's present provider limits and are
+  refused where a family alias or spelling cannot be matched: `anthropic/` keeps
+  its exact IDs and the `opus`, `sonnet` and `haiku` aliases resolved by Claude
+  Code, and `*` is refused there; comments and records show those aliases as they
+  are, and a resumed Claude session passes the same alias again; `cursor/`
+  patterns whose ID starts with `claude-` are refused because Cursor names Claude
+  versions with dashes (`claude-opus-5-6-high`) and need an exact ID; `cursor/`
+  patterns are refused in `ORCH_MERGE_MODELS` because merge agents stay V2. A
+  Cursor family version written without a dot (such as `glm-5p3`) never matches
+  `*`; use an exact ID for such a family.
   **Every `anthropic/` model runs through Claude Code on the subscription**
   (`claude -p --model <model> --effort <variant>`), never through OpenCode, which
   has no Anthropic key; every `cursor/` model runs through Cursor Agent; every
   other provider runs through OpenCode V2. This holds for workers, merge agents,
   and reviewers.
-  - `ORCH_WORKER_MODEL`: the `start` model for T1 and T2 Issues.
-  - `ORCH_WORKER_T3_MODEL`: the `start` model for T3 Issues; unset fails a T3
-    `start` naming it, with no fallback to `ORCH_WORKER_MODEL`.
+  - `ORCH_WORKER_MODEL`: the `start` model for T1 and T2 Issues; an exact ID or a
+    family pattern.
+  - `ORCH_WORKER_T3_MODEL`: the `start` model for T3 Issues; an exact ID or a
+    family pattern. Unset fails a T3 `start` naming it, with no fallback to
+    `ORCH_WORKER_MODEL`.
   - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
-    failed on a usage limit; the orchestrator relaunches with it and a `--reason`.
-  - `ORCH_MERGE_MODELS`: comma-separated, tried in order for the merge agent and
-    for the merge-train adoption session; with [merge steps](#merge-run) they start only on a failed step.
-  - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
-  - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit.
-  - `ORCH_REVIEW_THIRD_MODEL`: the third T3 spec reviewer; read only when a T3
-    spec review runs (the retired private T3 script used
-    `opencode-go/deepseek-v4.1-flash#high`).
-  - `ORCH_ORCHESTRATOR_FALLBACK_MODEL`: optional; a V2 model (not `anthropic/` or
-    `cursor/`) the runner switches the orchestrator session to after a usage limit
-    ([Architect wakes](#architect-wakes)). Unset: no switch.
+  - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
+    failed on a usage limit, as configured in shell quotes without resolving it;
+    the orchestrator relaunches with it and a `--reason`; `start` resolves it.
+  - `ORCH_MERGE_MODELS`: comma-separated exact IDs or family patterns, tried in
+    order for the merge agent and for the merge-train adoption session and
+    resolved at each attempt launch; with [merge steps](#merge-run) they start
+    only on a failed step. `cursor/` patterns are refused.
+  - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session;
+    an exact ID or a family pattern resolved at review launch.
+  - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit; an exact
+    ID or a family pattern resolved when the fallback launches.
+  - `ORCH_REVIEW_THIRD_MODEL`: the third T3 spec reviewer; an exact ID or a family
+    pattern resolved at spec review launch; read only when a T3 spec review runs
+    (the retired private T3 script used `opencode-go/deepseek-v4.1-flash#high`).
+  - `ORCH_ORCHESTRATOR_FALLBACK_MODEL`: optional; a V2 exact model or pattern (not
+    `anthropic/` or `cursor/`) the runner switches the orchestrator session to
+    after a usage limit ([Architect wakes](#architect-wakes)). It is resolved just
+    before that comparison; if resolution fails the session is not switched, the
+    error names the variable, and the plain `orchestrator-failed` notice still
+    goes out. Unset: no switch.
   The Claude Code Opus roles (architect, Opus reviewer, lens, editor) use `opus`,
   which no variable owns.
 - `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID,
@@ -68,8 +108,9 @@ There is no runner state file.
   `~/.config/orch/<project>.env`; no orchestrator model literal lives in code).
   Every reader (`tick`, `say orchestrator`, `orchestrator-start`) applies one contract:
   - unset: V2 for `tick` and `say`; `orchestrator-start` fails and asks to set it;
-  - `cursor/<model>`: Cursor Agent. Cursor uses its saved `orch-worker-model:` on
-    later prompts; changing the variable does not change an existing chat's model;
+  - `cursor/<model>`: Cursor Agent; a family pattern resolves at `orchestrator-start`.
+    Cursor uses its saved `orch-worker-model:` on later prompts; changing the
+    variable does not change an existing chat's model;
   - `anthropic/<model>[#effort]`: Claude Code, as for Anthropic workers: a stable
     Claude session named `ORCH_ORCHESTRATOR_SESSION` in the operator checkout on
     `main`, each prompt a Claude Code run resuming it. Only `orchestrator-start`
@@ -77,12 +118,14 @@ There is no runner state file.
     Claude orchestrator without a transcript fails (`Missing orch-worker-model`).
     The transcript pins the model, as for Claude workers: changing the variable
     does not change an existing session. To change the orchestrator model, set a
-    new `ORCH_ORCHESTRATOR_SESSION` and run `orchestrator-start`;
+    new `ORCH_ORCHESTRATOR_SESSION` and run `orchestrator-start`; `*` is refused;
   - any other `<provider>/<model>[#variant]` (a malformed value is a configuration
-    error everywhere, `tick` included): V2 for `tick`, `say` and
-    `orchestrator-start`. It sets the model only when `orchestrator-start` creates
-    the session; an existing session keeps its own model, except for the usage-limit
-    switch to `ORCH_ORCHESTRATOR_FALLBACK_MODEL` ([Architect wakes](#architect-wakes));
+    error everywhere, `tick` included; a pattern is resolved only by
+    `orchestrator-start` and its form is checked by every reader): V2 for `tick`,
+    `say` and `orchestrator-start`. It sets the model only when `orchestrator-start`
+    creates the session; an existing session keeps its own model, except for the
+    usage-limit switch to `ORCH_ORCHESTRATOR_FALLBACK_MODEL`
+    ([Architect wakes](#architect-wakes)); `tick` and `say` read no model list;
   - `orchestrator-chat` stays Cursor-only.
 - `ORCH_ARCHITECT_TERMINAL`: the architect's Orca terminal for the project, in
   `~/.config/orch/<project>.env` (loaded by the runner template): a `term_*`
@@ -175,7 +218,8 @@ node <orch root>/scripts/runner/cli.ts orchestrator-start
 
 ```sh
 node scripts/runner/cli.ts start 12
-node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high --reason "<why the tier's model is not used and what the other model is for>"
+node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>[#<variant>] --reason "<why the tier's model is not used and what the other model is for>"
+node scripts/runner/cli.ts start 12 --model 'openai/gpt-*-sol#medium' --reason "<why the tier's model is not used and what the other model is for>"
 node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]' --reason "<why the tier's model is not used and what the other model is for>"
 node scripts/runner/cli.ts say 12 "Continue with the Issue's specified option."
 node scripts/runner/cli.ts say 12 --now "Commit and push the present state."
@@ -206,10 +250,18 @@ stage it prints the stage (`#<N> <STAGE>[ with a pending worker ask]: not READY,
 and starts a worker as before.
 Without `--model`, the model is `ORCH_WORKER_T3_MODEL` for a T3 Issue and
 `ORCH_WORKER_MODEL` for T1 and T2. An explicit `--model` applies to both the first
-start and relaunch; without `#variant`, no variant is sent. A `--model` that differs
-from the tier's model needs a nonempty `--reason` and fails before any side effect
-with the correct form when it is missing or blank; a `--model` equal to the tier's
-model needs no reason. The runner records an explicit model choice as one Issue
+start and relaunch; without `#variant`, no variant is sent. Each value may be an
+exact ID or a family pattern ([Requirements](#requirements)); `start` resolves
+the model before any side effect, and an unreadable list or no match fails naming
+the variable or `--model`, creating no worktree, session or comment. A `--model`
+that differs from the tier's model needs a nonempty `--reason` and fails before
+any side effect with the correct form when it is missing or blank; a `--model`
+equal to the tier's model needs no reason. With `--reason`, the tier's variable
+is not resolved: the comment shows the resolved model used and the tier's value
+as configured. Without `--reason`, the comparison uses resolved models and a tier
+pattern that cannot be resolved is an error naming the tier's variable. An exact
+ID reads no list; an exact `--model` with `--reason` reads no list even when the
+tier's variable is a pattern. The runner records an explicit model choice as one Issue
 comment with the model used, the tier's model, and the reason; the comment is a
 record only and no transition reads it. The runner does not judge the reason text;
 in a public repository it must hold no private data. If that comment POST fails
@@ -217,16 +269,19 @@ after the worker starts, `start` still reports the live worker and prints the
 comment body with a direct `gh issue comment` recovery command. For V2,
 after opening the pane, `start` (first start and relaunch) and `orchestrator-start`
 wait for OpenCode 2.5.1 to reset the variant to `default` as the TUI attaches, then
-re-apply the configured model and variant with `session.switchModel` so they stay.
+re-apply the resolved model and variant with `session.switchModel` so they stay.
 After a provider usage limit, the `stopped` notice carries the failure reason (a
 failed V2 idle's `error.type`, such as `provider.chatgpt-limit`, or the Claude
 transcript's `rate_limit` API error) and the command
-`start <N> --model <ORCH_WORKER_FALLBACK_MODEL> --reason "<text>"`; the orchestrator
+`start <N> --model <shell-quoted ORCH_WORKER_FALLBACK_MODEL> --reason "<text>"`;
+the notice launches nothing and shows the configured fallback in shell quotes
+without reading a list, and `start` resolves it. The orchestrator
 decides whether to run it. There is no model auto-detection or automatic relaunch. A Claude limit
 that the runner waits out also names its reset time
 ([Claude usage limits](#claude-usage-limits)).
 
-`orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL` (contract above) and a new
+`orchestrator-start` requires `ORCH_ORCHESTRATOR_MODEL` (contract above; a family
+pattern is resolved before any side effect) and a new
 `ORCH_ORCHESTRATOR_SESSION`; it works for V2, Cursor and Claude Code. It always sends the start
 message `msg_<key>_orchestrator_start` (read the orchestrator instructions, wait
 for runner notices) and opens an Orca terminal titled `orch orchestrator` in the
@@ -399,6 +454,9 @@ write one session.
 `start <N> --model cursor/<model> --reason "<text>"` selects Cursor. Use a model from
 `cursor-agent --list-models`; quote IDs containing bracket parameters. A
 `#<variant>` suffix is a usage error: Cursor parameters belong inside the model ID.
+A `cursor/` family pattern resolves from `cursor-agent --list-models` at launch
+and keeps the version spelling in the ID; use an exact ID for a family whose
+version has no dot, such as `glm-5p3`, because `*` matches only dotted numbers.
 Start checks `cursor-agent --version` and `systemd-run --version`. Cursor is used
 for workers and reviewers; merge agents stay V2.
 
@@ -614,18 +672,22 @@ stays V2-only: any other Anthropic limit is an ordinary `orchestrator-failed`.
 
 A V2 failed idle that is a usage limit (see [Outputs and recovery](#outputs-and-recovery))
 also moves the orchestrator. When
-`ORCH_ORCHESTRATOR_FALLBACK_MODEL` is set and names another model than the
-session's current one (provider and model ID; a variant alone is the same
-model), the runner runs `session.switchModel` to the fallback with its variant,
+`ORCH_ORCHESTRATOR_FALLBACK_MODEL` is set, the runner resolves it just before
+comparing it with the session's current model (provider and model ID; a variant
+alone is the same model). If it names another model, the runner runs
+`session.switchModel` to the resolved fallback with its variant,
 then `say orchestrator` with one line naming the limit and asking it to redo the
-pending runner notices, and appends `; switched to <fallback>` to that
+pending runner notices, and appends `; switched to <resolved fallback>` to that
 `orchestrator-failed` notice. Already on the fallback, or with the variable
-unset, a limit is an ordinary `orchestrator-failed`. The switch happens on the
+unset, a limit is an ordinary `orchestrator-failed`. If resolving the fallback
+fails, the session is not switched, the error names
+`ORCH_ORCHESTRATOR_FALLBACK_MODEL`, and the plain `orchestrator-failed` notice is
+still sent. The switch happens on the
 one tick whose window holds the failed idle, and several limit failures in one
 window switch and wake once (the later ones keep the plain notice). A failed
 switch or wake is a `#0` error, and the notice names the fallback only once the
 session is on it. The journal line is `#0 orchestrator usage limit <reason>;
-switching <session> to <fallback>`. Nothing switches back automatically.
+switching <session> to <resolved fallback>`. Nothing switches back automatically.
 
 Orchestrator health wakes (scheduled ticks only, configured backend only) are
 checked on the same scan; `missing` runs before the failure scan. All are stateless time windows over facts the
@@ -1010,17 +1072,23 @@ no reviewer runs, nothing is posted, no round is used, the tick prints
 `#<N> review waits: …` and succeeds, and a later tick derives the review again.
 With the turn not running, the tick fails.
 
-Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When the V2 review run fails
+Each GPT review run reads `ORCH_REVIEW_GPT_MODEL` and resolves its family pattern
+at review launch. A reviewer pattern that cannot be resolved (unreadable list or
+no match) is a reviewer outage naming the variable, and the other reviewers of
+the round still run. When the V2 review run fails
 or returns unusable output (after any follow-up), the runner reads the review
 session's last message; a failed V2 idle is a usage limit when its `error.type`
 starts with `provider.` and contains `limit` or is `provider.quota`, or its
 `error.type` starts with `provider.` and its error message contains `insufficient
 credits` (case-insensitive). On a usage limit it reruns the same review in the
-same tick with `ORCH_REVIEW_FALLBACK_MODEL`. Pull reviews rerun on any configured fallback;
+same tick with `ORCH_REVIEW_FALLBACK_MODEL` (a pattern resolves at that launch;
+resolution failure is a reviewer outage naming the variable). Pull reviews rerun
+on any configured fallback;
 spec reviews do so when the fallback is `cursor/<model>`, otherwise keeping the
 `skipped (gpt limit)` marker ([spec-review.md](spec-review.md)). The runner still
 publishes the review comment and `orch-review/gpt` status under the `gpt` slot; the
-first body line after `result:` is `model: <value>`, the model actually used. Any
+first body line after `result:` is `model: <value>`, the resolved model actually
+used. Any
 other outage, or a failing fallback, is a reviewer outage as above.
 
 A merge agent that stopped on a usage limit is replaced for the same head by the
@@ -1057,7 +1125,8 @@ is due.
   predecessor ([flow](flow.md#dependent-issues)). Computed only on scheduled ticks as above; the
   orchestrator decides admission. There is no separate `merged` notice.
 - `review-outage`: emitted inside the review run for empty, truncated, or failed
-  reviewer output; key = `<reviewer>_<round>_<head sha7>`; facts = reviewer and
+  reviewer output or an unresolvable reviewer model pattern; key =
+  `<reviewer>_<round>_<head sha7>`; facts = reviewer and
   error, or `unusable output`. Sent once per key, without changing review retry
   scheduling. There is no second reminder: the orchestrator inspects the cause
   and escalates when it will not clear by itself. Runner errors remain failures,

@@ -53,6 +53,7 @@ function world(count = 1, { steps = true } = {}) {
   const live: Record<string, any> = {}, idle = new Map<string, any>();
   const panes = new Map<string, string[]>(), closed: string[] = [], merges: string[] = [], output: string[] = [];
   const units = new Map<string, { description: string; args: string[] }>();
+  let openCodeModels: string[] = [];
   const hooks: { mergeRefused?: () => void; beforeMerge?: () => void; kill?: (file: string, args: string[]) => boolean; noMergedAt?: boolean } = {};
   let killed = false;
   const mergeOnOrigin = (n: number, first?: string, text = '') => {
@@ -81,6 +82,7 @@ function world(count = 1, { steps = true } = {}) {
       return '';
     }
     if (file === 'opencode2') {
+      if (args[0] === 'models') return openCodeModels.join('\n');
       const at = (k: string) => args.find(a => a.startsWith(`${k}=`))?.slice(k.length + 1) ?? '';
       const data = args.includes('--data') ? JSON.parse(args.at(-1)!) : undefined, id = at('sessionID');
       switch (args[1]) {
@@ -170,6 +172,7 @@ function world(count = 1, { steps = true } = {}) {
   const tick = async (dryRun = false) => { time += 5 * 60_000; assert.equal(await runner().tick(dryRun, time), true, output.join('\n')); };
   const has = (cwd: string, ref: string) => { try { return git(cwd, 'rev-parse', '-q', '--verify', ref); } catch { return undefined; } };
   return { root, origin, operator, base, git, commit, issues, prs, trees, sessions, prompts, live, idle, panes, closed, merges, output, units, hooks, env, io, runner, run, unit, drive, tick, mergeOnOrigin,
+    setOpenCodeModels: (models: string[]) => { openCodeModels = models; },
     head: (n = 1) => prs.get(n)!.head.sha as string,
     main: () => git(origin, 'rev-parse', 'main'),
     local: (n = 1) => has(operator, `refs/heads/orch/${n}`), remote: (n = 1) => has(origin, `refs/heads/orch/${n}`),
@@ -484,6 +487,24 @@ scenario('merge run: a train failure starts the adoption agent, and a limit repe
   await w.tick();
   assert.ok(!train.branch()); assert.equal(w.agents().length, 2);
 }, 2);
+
+scenario('merge run: a failed step resolves ORCH_MERGE_MODELS patterns and a no-match launches no agent', async w => {
+  w.env.ORCH_MERGE_MODELS = 'openai/gpt-*-luna#medium';
+  w.setOpenCodeModels(['openai/gpt-6-luna', 'openai/gpt-6.10-luna']);
+  w.stepFails('pre-merge');
+  await w.tick(); await w.drive();
+  assert.deepEqual(w.agents(), [session(w)]);
+  assert.deepEqual(w.sessions.find(s => s.id === session(w))!.model, { providerID: 'openai', id: 'gpt-6.10-luna', variant: 'medium' });
+});
+
+scenario('merge run: an unresolvable ORCH_MERGE_MODELS pattern launches no agent and names the variable', async w => {
+  w.env.ORCH_MERGE_MODELS = 'openai/gpt-*-missing#medium';
+  w.setOpenCodeModels(['openai/gpt-6-luna']);
+  w.stepFails('pre-merge');
+  await w.tick();
+  await assert.rejects(w.drive(), /ORCH_MERGE_MODELS.*no model matches/);
+  assert.deepEqual(w.agents(), []);
+});
 
 scenario('merge run: a member pushed after landing keeps its worktree and branches', async w => {
   const train = land(w);
