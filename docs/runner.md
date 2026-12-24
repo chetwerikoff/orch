@@ -10,7 +10,7 @@ There is no runner state file.
 - Node **24** (native TypeScript), `git`, authenticated `gh`, `opencode2`,
   Claude Code (`claude`, for Claude workers and T3 reviews), and the running Orca
   desktop/CLI.
-  Cursor workers require `cursor-agent`. Claude and Cursor workers also require
+  Cursor models (workers and reviewers) require `cursor-agent`. Claude and Cursor workers also require
   user systemd (`systemd-run`, `systemctl`, `journalctl`). Claude worker panes
   also require `jq`.
 - A local operator checkout on `main` in the target repository's git worktree
@@ -40,8 +40,9 @@ There is no runner state file.
   the key.
   **Every `anthropic/` model runs through Claude Code on the subscription**
   (`claude -p --model <model> --effort <variant>`), never through OpenCode, which
-  has no Anthropic key; every other provider runs through OpenCode V2. This holds
-  for workers, merge agents, and reviewers.
+  has no Anthropic key; every `cursor/` model runs through Cursor Agent; every
+  other provider runs through OpenCode V2. This holds for workers, merge agents,
+  and reviewers.
   - `ORCH_WORKER_MODEL`: the `start` model when `--model` is absent.
   - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
     failed on a usage limit; the orchestrator relaunches with it.
@@ -358,8 +359,8 @@ write one session.
 `start <N> --model cursor/<model>` selects Cursor. Use a model from
 `cursor-agent --list-models`; quote IDs containing bracket parameters. A
 `#<variant>` suffix is a usage error: Cursor parameters belong inside the model ID.
-Start checks `cursor-agent --version` and `systemd-run --version`. Cursor is only
-a worker backend; merge agents and reviewers are unchanged.
+Start checks `cursor-agent --version` and `systemd-run --version`. Cursor is used
+for workers and reviewers; merge agents stay V2.
 
 Start runs `cursor-agent create-chat` (no workspace option), which returns a bare
 UUID. The first prompt starts with `orch-msg: <message-id>`, then
@@ -855,9 +856,13 @@ limits: restate the complete result in the required format, without reviewing
 again. The first review input and this follow-up end with the same required
 closing lines, one text for PR reviews and one for spec reviews. Only the reply
 is parsed (V2: `opencode2 run --session`; Claude Code:
-`--session-id` on the first run, `--resume` on the follow-up). There is no
-follow-up after an execution error, a failed V2 turn such as a usage limit, or
-empty output. Failed execution, or a verdict still unusable after the follow-up
+`--session-id` on the first run, `--resume` on the follow-up; Cursor Agent:
+`cursor-agent -p --mode ask --trust --model <model> --output-format json` with
+the review input on stdin and `result` as the reply text, then `--resume
+<session_id>` with the same `--mode ask` for the follow-up). Cursor review
+commands never pass `--force` or `--yolo`. A non-zero exit, `is_error: true`, or
+output that is not that JSON is an execution error. There is no follow-up after
+an execution error, a failed V2 turn such as a usage limit, or empty output. Failed execution, or a verdict still unusable after the follow-up
 (including `NO_FINDINGS` when the first text has a `### F<n>` heading), is an
 outage: no review comment is posted, and the next tick refreshing the Issue from
 GitHub retries without consuming a round. Review comments bind the runner's SHA, not anything the reviewer printed. A lost status write is repaired from the
@@ -870,7 +875,10 @@ With the turn not running, the tick fails.
 Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When `opencode2 run` fails or
 returns unusable output (after any follow-up), the runner reads the review
 session's last message; on a usage limit (`error.type` starting `provider.` and
-containing `limit`) it reruns the same review in the same tick with `ORCH_REVIEW_FALLBACK_MODEL`. The runner still
+containing `limit`) it reruns the same review in the same tick with
+`ORCH_REVIEW_FALLBACK_MODEL`. Pull reviews rerun on any configured fallback;
+spec reviews do so when the fallback is `cursor/<model>`, otherwise keeping the
+`skipped (gpt limit)` marker ([spec-review.md](spec-review.md)). The runner still
 publishes the review comment and `orch-review/gpt` status under the `gpt` slot; the
 first body line after `result:` is `model: <value>`, the model actually used. Any
 other outage, or a failing fallback, is a reviewer outage as above.
