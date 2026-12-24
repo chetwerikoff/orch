@@ -241,13 +241,12 @@ export class Runner {
     return f;
   }
   async githubFacts(f: Facts, issue: any, operatorSessions: any[], operator = this.cwd) {
-    const { owner } = await this.identity();
+    await this.identity();
     f.tier = tierOf(issue.body);
     f.smokeNotApplicable = smokeNotApplicable(issue.body);
     f.escalated = issue.labels.some((l: any) => l.name === 'orch:escalated');
     f.mergeGate = issue.labels.some((l: any) => l.name === 'orch:merge-gate');
-    const prs = await this.pages(`${this.repos}/pulls?state=all&head=${owner}:orch/${f.number}`);
-    const candidate = prs.find(p => p.state === 'open') ?? prs.find(p => p.merged_at);
+    const candidate = await this.branchPR(f.number);
     if (!candidate) return;
     const p = await this.gh(`${this.repos}/pulls/${candidate.number}`);
     f.pr = { number: p.number, head: p.head.sha, draft: p.draft, merged: Boolean(p.merged_at), behind: p.mergeable_state === 'behind', conflict: p.mergeable === false };
@@ -314,6 +313,11 @@ export class Runner {
       f.spec = { ...spec, unit };
     } else f.spec = spec;
     return f;
+  }
+  // The PR of an Issue's worker branch: the open one, else the merged one.
+  async branchPR(number: number) {
+    const prs = await this.pages(`${this.repos}/pulls?state=all&head=${this.target.owner}:orch/${number}`);
+    return prs.find(p => p.state === 'open') ?? prs.find(p => p.merged_at);
   }
   // Attempts of one merge or train-adoption agent, oldest first: `<session>`, then `<session>_<k>`
   // (k >= 2), each on the backend its model selected.
@@ -887,8 +891,8 @@ export class Runner {
       const members = await Promise.all(train.members.map(async member => {
         let pr: { number: number; head: string } | undefined = t.collected.find(c => c.f.number === member)?.f.pr;
         if (!pr) {
-          const merged = (await this.pages(`${this.repos}/pulls?state=all&head=${this.target.owner}:orch/${member}`)).find(p => p.merged_at);
-          pr = merged && { number: merged.number, head: merged.head.sha };
+          const found = await this.branchPR(member);
+          pr = found && { number: found.number, head: found.head.sha };
         }
         const tree = t.localTrees.find(w => w.branch === `orch/${member}`);
         return `Issue #${member}: PR #${pr?.number} head ${pr?.head}${tree ? ` worktree ${tree.path}` : ' (no local worktree)'}`;

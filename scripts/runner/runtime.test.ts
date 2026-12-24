@@ -1916,6 +1916,15 @@ test('train: a usage limit moves adoption to the next model; exhaustion notices 
   assert.equal(units().length, 1);
   assert.ok(!branch());
 });
+test('train: a later attempt names member PRs that GitHub has not yet marked merged', async () => {
+  const { f, session } = landedFixture();
+  for (const n of [1, 2]) { f.prs.get(n)!.merged_at = null; f.prs.get(n)!.state = 'open'; }
+  await f.runner.tick(false, epoch);
+  f.lastMessages.set(session, limitIdle());
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  const text = f.inboxes.get(`${session}_2`)![0].text;
+  for (const n of [1, 2]) assert.match(text, new RegExp(`Issue #${n}: PR #${100 + n} head ${f.prs.get(n)!.head.sha} worktree`));
+});
 test('train: a non-limit adoption stop notices once and does not try another model', async () => {
   const { f, session, branch, created, notices } = landedFixture();
   await f.runner.tick(false, epoch);
