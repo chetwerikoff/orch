@@ -177,7 +177,7 @@ export function progressWakeText(f: Facts, p: ProgressFacts): string {
     `dependent Issues ${dependents}`,
     `choose continue, narrow, split, change model or relaunch`,
     `to steer: ${p.cli} say ${f.number} --now "<text>"`,
-    `to relaunch or change model: ${known(p.stop)} first, then ${p.cli} start ${f.number} --model <model>`,
+    `to relaunch or change model: ${known(p.stop)} first, then ${p.cli} start ${f.number} --model <model> --reason "<text>"`,
   ].join('; ').replace(/[\r\n]+/g, ' ');
 }
 
@@ -188,7 +188,7 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
   const w = f.worker;
   if (w && !w.active && w.idle !== undefined) {
     const failed = w.failure ? `; failed ${w.failure.reason}` : '';
-    const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback}` : '';
+    const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback} --reason "<text>"` : '';
     const resets = w.failure?.reset ? `; limit resets ${new Date(w.failure.reset.at).toISOString()}` : '';
     notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}${resets}` });
   }

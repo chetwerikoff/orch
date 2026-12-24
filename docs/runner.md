@@ -32,8 +32,8 @@ There is no runner state file.
   variable, before any side effect: `tick` (including `--dry-run`) checks the
   tick variables at its start, plus a set `ORCH_ORCHESTRATOR_FALLBACK_MODEL`;
   `ORCH_REVIEW_THIRD_MODEL` is read only when a T3 spec review runs;
-  `start` checks `ORCH_WORKER_MODEL` only when
-  `--model` is absent. Values are `<providerID>/<modelID>[#<variant>]`; in an env
+  `start` checks `ORCH_WORKER_T3_MODEL` for a T3 Issue and `ORCH_WORKER_MODEL` for
+  T1 and T2 before any side effect. Values are `<providerID>/<modelID>[#<variant>]`; in an env
   file a value with `#<variant>` must be double-quoted
   (`ORCH_WORKER_MODEL="provider/model#high"`), because an unquoted `#` starts a
   comment and truncates the value. `loadOrchEnv` refuses such an `orch.env`, naming
@@ -43,9 +43,11 @@ There is no runner state file.
   has no Anthropic key; every `cursor/` model runs through Cursor Agent; every
   other provider runs through OpenCode V2. This holds for workers, merge agents,
   and reviewers.
-  - `ORCH_WORKER_MODEL`: the `start` model when `--model` is absent.
+  - `ORCH_WORKER_MODEL`: the `start` model for T1 and T2 Issues.
+  - `ORCH_WORKER_T3_MODEL`: the `start` model for T3 Issues; unset fails a T3
+    `start` naming it, with no fallback to `ORCH_WORKER_MODEL`.
   - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
-    failed on a usage limit; the orchestrator relaunches with it.
+    failed on a usage limit; the orchestrator relaunches with it and a `--reason`.
   - `ORCH_MERGE_MODELS`: comma-separated, tried in order for the merge agent and
     for the merge-train adoption session; with [merge steps](#merge-run) they start only on a failed step.
   - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
@@ -173,8 +175,8 @@ node <orch root>/scripts/runner/cli.ts orchestrator-start
 
 ```sh
 node scripts/runner/cli.ts start 12
-node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high
-node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]'
+node scripts/runner/cli.ts start 12 --model <providerID>/<modelID>#high --reason "<why the tier's model is not used and what the other model is for>"
+node scripts/runner/cli.ts start 12 --model 'cursor/claude-opus-4-8[effort=high]' --reason "<why the tier's model is not used and what the other model is for>"
 node scripts/runner/cli.ts say 12 "Continue with the Issue's specified option."
 node scripts/runner/cli.ts say 12 --now "Commit and push the present state."
 node scripts/runner/cli.ts tick --dry-run
@@ -185,7 +187,7 @@ node scripts/runner/cli.ts bootstrap /path/to/target-checkout
 node --test scripts/runner
 ```
 
-`start <N> [--model <providerID>/<modelID>[#<variant>]]` admits an open Issue:
+`start <N> [--model <providerID>/<modelID>[#<variant>] --reason "<text>"]` admits an open Issue:
 it creates the Orca worktree with `--no-parent` if absent (never inheriting the
 calling terminal's worktree lineage; base and refusal per
 [dependent Issues](flow.md#dependent-issues)), verifies
@@ -202,16 +204,25 @@ When the Issue's PR is open and non-draft and `decide` on the same facts as a ti
 `READY: the runner starts the merge on the next tick`, and starts no worker. For any other
 stage it prints the stage (`#<N> <STAGE>[ with a pending worker ask]: not READY, starting a worker`)
 and starts a worker as before.
-Without `--model`, the model is `ORCH_WORKER_MODEL`. An explicit `--model` applies to
-both the first start and relaunch; without `#variant`, no variant is sent. For V2,
+Without `--model`, the model is `ORCH_WORKER_T3_MODEL` for a T3 Issue and
+`ORCH_WORKER_MODEL` for T1 and T2. An explicit `--model` applies to both the first
+start and relaunch; without `#variant`, no variant is sent. A `--model` that differs
+from the tier's model needs a nonempty `--reason` and fails before any side effect
+with the correct form when it is missing or blank; a `--model` equal to the tier's
+model needs no reason. The runner records an explicit model choice as one Issue
+comment with the model used, the tier's model, and the reason; the comment is a
+record only and no transition reads it. The runner does not judge the reason text;
+in a public repository it must hold no private data. If that comment POST fails
+after the worker starts, `start` still reports the live worker and prints the
+comment body with a direct `gh issue comment` recovery command. For V2,
 after opening the pane, `start` (first start and relaunch) and `orchestrator-start`
 wait for OpenCode 2.5.1 to reset the variant to `default` as the TUI attaches, then
 re-apply the configured model and variant with `session.switchModel` so they stay.
 After a provider usage limit, the `stopped` notice carries the failure reason (a
 failed V2 idle's `error.type`, such as `provider.chatgpt-limit`, or the Claude
 transcript's `rate_limit` API error) and the command
-`start <N> --model <ORCH_WORKER_FALLBACK_MODEL>`; the orchestrator decides whether
-to run it. There is no model auto-detection or automatic relaunch. A Claude limit
+`start <N> --model <ORCH_WORKER_FALLBACK_MODEL> --reason "<text>"`; the orchestrator
+decides whether to run it. There is no model auto-detection or automatic relaunch. A Claude limit
 that the runner waits out also names its reset time
 ([Claude usage limits](#claude-usage-limits)).
 
@@ -351,13 +362,13 @@ systemd noise is hidden except a failed unit. Formatting is local and costs no
 tokens. Raw events stay in the journal.
 Interrupt a hung worker and send its next step with `say <N> --now`, or stop it
 with `systemctl --user stop orch-claude-<uuid>` and explicitly relaunch with
-`start --model anthropic/...`.
+`start <N> --model anthropic/... --reason "<text>"`.
 Never open interactive `claude --resume` on a worker: two processes must not
 write one session.
 
 ### Cursor Agent workers
 
-`start <N> --model cursor/<model>` selects Cursor. Use a model from
+`start <N> --model cursor/<model> --reason "<text>"` selects Cursor. Use a model from
 `cursor-agent --list-models`; quote IDs containing bracket parameters. A
 `#<variant>` suffix is a usage error: Cursor parameters belong inside the model ID.
 Start checks `cursor-agent --version` and `systemd-run --version`. Cursor is used
@@ -398,7 +409,7 @@ question as `asks` on a stopped notice.
 The visible Orca terminal follows `journalctl --user -f -u orch-cursor-<chat-id>`.
 Read the transcript for last messages. Interrupt and send the next step with
 `say <N> --now`, or stop with `systemctl --user stop orch-cursor-<chat-id>` and
-relaunch with `start <N> --model cursor/<model>`.
+relaunch with `start <N> --model cursor/<model> --reason "<text>"`.
 Print-mode transcripts and `--resume` continuation were confirmed on
 cursor-agent 2026.10.22. If an installed version stops supporting either, stop
 and report it in the PR; do not add a store.
@@ -521,7 +532,7 @@ highest is sent. It is one line starting `orch-notify #<N> progress`: tier, stag
 worker session and model, both clocks, step start, uncommitted lines and last edit,
 commits since step start, the other messages since step start, open Issues that say
 `depends on #<N>`, and the commands (`say <N> --now`; to relaunch, the backend's
-stop command first, then `start <N> --model`, because `start` does not stop a
+stop command first, then `start <N> --model <model> --reason "<text>"`, because `start` does not stop a
 running worker). It carries no worker text; an unreadable fact prints `unknown`. It
 runs beside the Issue's action and any orchestrator notice.
 

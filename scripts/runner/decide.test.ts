@@ -836,7 +836,7 @@ test('a usage-limited worker holds runner prompts, then is resumed only where it
   const red = facts({ worker, ci: 'failure', workerFallback: 'openai/gpt' });
   const stopped = decide(red).action;
   assert.equal(stopped.kind, 'notify');
-  assert.match((stopped as any).text, /usage limit: relaunch with start 4 --model openai\/gpt; limit resets 1970-01-01T01:00:00\.000Z/);
+  assert.match((stopped as any).text, /usage limit: relaunch with start 4 --model openai\/gpt --reason "<text>"; limit resets 1970-01-01T01:00:00\.000Z/);
   // Once the notice is seen nothing goes out: the CI prompt stays held.
   assert.deepEqual(decide({ ...red, seen: [(stopped as any).id] }).action, { kind: 'none' });
   const after = { ...red, now: reset.at };
