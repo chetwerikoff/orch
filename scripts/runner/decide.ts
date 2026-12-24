@@ -177,7 +177,7 @@ export function progressWakeText(f: Facts, p: ProgressFacts): string {
     `dependent Issues ${dependents}`,
     `choose continue, narrow, split, change model or relaunch`,
     `to steer: ${p.cli} say ${f.number} --now "<text>"`,
-    `to relaunch or change model: ${known(p.stop)} first, then ${p.cli} start ${f.number} --model <model>`,
+    `to relaunch or change model: ${known(p.stop)} first, then ${p.cli} start ${f.number} --model <model> --reason "<text>"`,
   ].join('; ').replace(/[\r\n]+/g, ' ');
 }
 
@@ -188,7 +188,7 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
   const w = f.worker;
   if (w && !w.active && w.idle !== undefined) {
     const failed = w.failure ? `; failed ${w.failure.reason}` : '';
-    const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback}` : '';
+    const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${f.workerFallback} --reason "<text>"` : '';
     const resets = w.failure?.reset ? `; limit resets ${new Date(w.failure.reset.at).toISOString()}` : '';
     notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}${resets}` });
   }
@@ -614,12 +614,13 @@ export function decide(f: Facts): Decision {
   return withWake(d);
 }
 
-// A merge-train candidate: the pre-notice decision would be `merge` if the PR were
-// neither behind nor conflicting. Marking every notice ID seen suppresses the notice
-// override (no-progress and stopped never remove a candidate), while a pending asks
-// request still blocks merge itself.
+// The pre-notice decision is `merge`. Marking every notice ID seen suppresses the notice override
+// (no-progress and stopped never block a merge), while a pending asks request still does.
+export function readyToMerge(f: Facts): boolean {
+  return decide({ ...f, seen: [...f.seen, ...noticeCandidates(f).map(n => n.id)] }).action.kind === 'merge';
+}
+
+// A merge-train candidate would be ready to merge if the PR were neither behind nor conflicting.
 export function trainCandidate(f: Facts): boolean {
-  if (!f.pr) return false;
-  const d = decide({ ...f, seen: [...f.seen, ...noticeCandidates(f).map(n => n.id)], pr: { ...f.pr, behind: false, conflict: false } });
-  return d.action.kind === 'merge';
+  return Boolean(f.pr) && readyToMerge({ ...f, pr: { ...f.pr!, behind: false, conflict: false } });
 }

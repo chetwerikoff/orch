@@ -15,10 +15,14 @@ import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
 import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel, envModel } from './models.ts';
 import type { WorkerModel } from './models.ts';
+import { resolveStartChoice, workerModelComment } from './start.ts';
+import type { StartArgs } from './start.ts';
 import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure, transcriptPath, transcriptLimit, unitStopped } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
 import { resolveArchitectTerminal } from './architect-terminal.ts';
 import { CursorBackend, listChats } from './cursor.ts';
+import { MERGE_STEPS, activeRun, mergeUnit, targetName, unitDescription } from './merge-run.ts';
+import type { MergeTarget } from './merge-run.ts';
 import { closePanes, listViewers, oneLine } from './panes.ts';
 import type { ListViewers } from './panes.ts';
 import type { ListChats } from './cursor.ts';
@@ -123,7 +127,7 @@ export const runCommand: Run = (file, args, cwd, input) => new Promise((resolve,
   });
   child.stdin?.end(input);
 });
-type Worktree = { path: string; branch?: string; head: string };
+export type Worktree = { path: string; branch?: string; head: string };
 class OrchestratorBusy extends Error {
   constructor(noticeID: string) { super(`orchestrator busy ${noticeID}`); }
 }
@@ -152,6 +156,7 @@ type TrainTick = {
   dryRun: boolean; now: number; refs: TrainRefs; issues: any[]; localTrees: Worktree[];
   collected: IssuePlan[]; failedIssues: Set<number>; operator: string; operatorSessions: any[];
 };
+type FinishTick = { dryRun: boolean; scheduled: boolean; refs?: TrainRefs; localTrees: Worktree[]; operator: string; operatorSessions: any[] };
 export function parseWorktrees(text: string): Worktree[] {
   return text.trim().split('\n\n').filter(Boolean).map(block => {
     const value = (key: string) => block.split('\n').find(l => l.startsWith(`${key} `))?.slice(key.length + 1);
@@ -177,6 +182,11 @@ export class Runner {
   servicePromise?: Promise<void>;
   serviceDryRun = false;
   apiTimeoutMs = V2_CALL_TIMEOUT_MS;
+  // Per tick: the project's active merge run, and whether main has the merge steps.
+  merging?: { issue?: number; train?: string };
+  steps?: Promise<boolean>;
+  main?: string; // origin's main as this tick listed it
+  dryRun = false;
   constructor(cwd: string, env: Record<string, string | undefined>, run: Run = runCommand, print = console.log, read: ReadTranscript = readTranscript, list: ListChats = listChats) {
     this.cwd = cwd; this.env = env; this.run = run; this.print = print;
     this.readTranscript = read;
@@ -543,8 +553,10 @@ export class Runner {
     const p = await this.gh(`${this.repos}/pulls/${candidate.number}`);
     f.pr = { number: p.number, head: p.head.sha, draft: p.draft, merged: Boolean(p.merged_at), behind: p.mergeable_state === 'behind', conflict: p.mergeable === false };
     if (!f.pr.draft && !f.pr.merged) f.unlanded = await this.unlandedPredecessors(issue.body);
-    const attempts = await this.agentAttempts(mergeSession(f.key, f.number, p.head.sha), operator, operatorSessions);
-    if (attempts.length) {
+    let attempts = await this.agentAttempts(mergeSession(f.key, f.number, p.head.sha), operator, operatorSessions);
+    if (attempts.length && await this.mergeSteps()) attempts = await this.promptedAttempts(attempts, k => messageID(f.key, f.number, 'merge', attemptSuffix(p.head.sha, k)));
+    if (this.merging?.issue === f.number && !f.pr.merged) f.merge = { id: mergeUnit(f.key), active: true, created: f.now };
+    else if (attempts.length) {
       const backend = this.backend(attempts.at(-1)!);
       f.merge = await backend.state();
       f.mergeNext = Boolean(f.merge.failure?.limit) && attempts.length < mergeModels(this.env).length;
@@ -631,6 +643,95 @@ export class Runner {
       names.push(name);
     }
   }
+  // Without a last attempt that was created but never prompted (a crash between the two).
+  async promptedAttempts(attempts: string[], message: (k: number) => string): Promise<string[]> {
+    const last = attempts.at(-1);
+    if (!last || await this.hasMessage(last, message(attempts.length)) || !(await this.stoppedSessions([last])).length) return attempts;
+    return attempts.slice(0, -1);
+  }
+  async operatorSessions(operator: string): Promise<{ active: Record<string, any>; sessions: any[] }> {
+    const active = (await this.api('session.active')).data;
+    return { active, sessions: (await this.sessions(operator)).map(s => ({ ...s, active: Boolean(active[s.id]) })) };
+  }
+  // A project opts in to the scripted merge with this executable on main (docs/runner.md#merge-run).
+  // Read at the live main: a stale tracking ref would choose the agent for a project that opted in.
+  mergeSteps(): Promise<boolean> {
+    return this.steps ??= (async () => {
+      this.main ??= parseTrains(await this.git(['ls-remote', 'origin', 'refs/heads/main'])).main;
+      if (!this.main) throw new Error('git ls-remote listed no refs/heads/main; inspect the remote before a merge.');
+      let main = this.main;
+      if (!await this.git(['cat-file', '-e', `${main}^{commit}`]).then(() => true, () => false)) {
+        if (this.dryRun) {
+          this.print(`merge steps unverified: main ${main} is not local; reading the last fetched main (dry-run)`);
+          main = 'refs/remotes/origin/main';
+        } else await this.git(['fetch', 'origin', 'main']);
+      }
+      return (await this.git(['ls-tree', '--full-tree', main, '--', MERGE_STEPS])).startsWith('100755 blob ');
+    })();
+  }
+  // A running merge or train-adoption agent of this project. A Claude unit's description holds its prompt.
+  async activeMergeAgent(): Promise<string | undefined> {
+    const { key } = this.target;
+    const session = new RegExp(`^ses_${key}_(?:\\d+_merge|train)_[0-9a-f]{7}(?:_\\d+)?$`);
+    const v2 = Object.keys((await this.api('session.active')).data).find(id => session.test(id));
+    if (v2) return v2;
+    const message = new RegExp(`^msg_${key}_(?:\\d+_merge|0_train)_`);
+    const units = await this.run('systemctl', ['--user', 'show', '--property=Id', '--property=ActiveState', '--property=Description', 'orch-claude-*']);
+    for (const unit of units.split('\n\n')) {
+      if (/^ActiveState=(?:inactive|failed)$/m.test(unit)) continue;
+      const id = /orch-msg: ([A-Za-z0-9_]+)/.exec(unit)?.[1]; // the first one is the prompt's own line
+      if (id && message.test(id)) return /^Id=(.*)$/m.exec(unit)?.[1] ?? id;
+    }
+  }
+  // One run per project: its unit name is fixed, so systemd refuses a second one.
+  async startMergeRun(target: MergeTarget, head: string, operator: string, dryRun: boolean) {
+    const name = targetName(target), unit = mergeUnit(this.target.key);
+    const busy = this.merging ? unit : await this.activeMergeAgent();
+    if (busy) return this.print(`${name} merge run waits: ${busy} is active`);
+    if (dryRun) return this.print(`${name} would start the merge run (dry-run)`);
+    // cli.ts fills what is unset from orch.env, so the project's own values go along, by name only.
+    const env = Object.keys(this.env).filter(k => this.env[k] !== undefined && (['PATH', 'ORCA_CLI_COMMAND', 'OPENCODE_DB'].includes(k) || k.startsWith('ORCH_')));
+    try {
+      await this.run('systemd-run', ['--user', '--unit', unit, '--collect', '--expand-environment=no', '--description', unitDescription(target), ...env.map(k => `--setenv=${k}`), '--working-directory', operator,
+        process.execPath, orchCli(), 'merge-run', 'issue' in target ? String(target.issue) : target.train, head], this.cwd);
+    } catch (error) {
+      this.merging = await activeRun(this.run, this.target.key);
+      if (!this.merging) throw error;
+      return this.print(`${name} merge run waits: ${unit} is active`);
+    }
+    this.merging = target;
+    this.print(`${name} merge run started: ${unit}`);
+  }
+  // Where the worker branch is now, locally and on origin.
+  async branchHeads(number: number): Promise<{ local?: string; remote?: string }> {
+    const ref = `refs/heads/orch/${number}`;
+    const local = await this.git(['for-each-ref', '--format=%(objectname)', ref]);
+    const remote = (await this.git(['ls-remote', 'origin', ref])).split('\n').map(line => line.split('\t')).find(([, name]) => name === ref)?.[0];
+    return { ...(local ? { local } : {}), ...(remote ? { remote } : {}) };
+  }
+  // Something of a merged Issue is left to clean up. A branch that moved off the landed head is
+  // preserved and does not count; with an unknown landed head every branch counts.
+  async cleanupLeft(number: number, landed: string | undefined, trees: Worktree[]): Promise<boolean> {
+    if (trees.some(t => t.branch === `orch/${number}`)) return true;
+    const heads = Object.entries(await this.branchHeads(number));
+    for (const [where, sha] of heads) if (landed && sha !== landed) this.print(`${where} branch orch/${number} preserved: it is at ${sha}, not at the landed head ${landed}`);
+    return heads.some(([, sha]) => !landed || sha === landed);
+  }
+  // The second parent of the PR's merge commit; read from GitHub, because the commit may not be local.
+  async landedHead(pr: any): Promise<string | undefined> {
+    if (!pr.merge_commit_sha) return;
+    const { parents } = await this.gh(`${this.repos}/commits/${pr.merge_commit_sha}`);
+    return parents.length === 2 ? parents[1].sha : undefined;
+  }
+  async inLandedTrain(number: number, t: FinishTick): Promise<boolean> {
+    for (const train of t.refs?.trains.filter(train => train.members.includes(number)) ?? []) {
+      if (train.sha === t.refs!.main) return true;
+      if (!t.dryRun) await this.git(['fetch', 'origin', 'main', `+refs/heads/${train.name}:refs/remotes/origin/${train.name}`]);
+      try { if (await this.isAncestor(train.sha, t.refs!.main!)) return true; }
+      catch (error) { if (!t.dryRun) throw error; return true; } // objects not local
+    }
+    return false;
+  }
   // The sessions whose process is certainly gone, read now. A stopping unit still runs.
   async stoppedSessions(sessions: string[]): Promise<string[]> {
     let running: Record<string, any> | undefined;
@@ -655,17 +756,35 @@ export class Runner {
       if (targets.length) await closePanes(targets, { run: this.run, orca: () => this.orca(), print: this.print, cwd: this.cwd, list: this.listViewers }, dryRun);
     } catch (error) { this.print(`panes left open, activity of ${sessions.join(', ')} unreadable: ${oneLine(error)}`); }
   }
-  // For a merged PR, orch:active means cleanup is still due: it stays while the last merge
-  // attempt runs, then the attempts' panes close and it goes (docs/runner.md#panes).
-  async finish(number: number, mergedHead: string | undefined, operator: string, operatorSessions: any[], dryRun: boolean) {
-    const attempts = mergedHead ? await this.agentAttempts(mergeSession(this.target.key, number, mergedHead), operator, operatorSessions) : [];
+  // For a merged PR, orch:active means cleanup is still due: it stays while a merge run or the last
+  // merge attempt runs, and with merge steps until nothing is left or an agent has stopped. Then the
+  // attempts' panes close and it goes (docs/runner.md#panes).
+  async finish(number: number, merged: any | undefined, t: FinishTick) {
+    const { key } = this.target;
+    if (merged && this.merging?.issue === number) return this.print(`#${number} keeps orch:active while ${mergeUnit(key)} runs`);
+    const attempts = merged ? await this.agentAttempts(mergeSession(key, number, merged.head.sha), t.operator, t.operatorSessions) : [];
     const last = attempts.at(-1);
     if (last && !(await this.stoppedSessions([last])).length) return this.print(`#${number} keeps orch:active while merge session ${last} runs`);
-    if (attempts.length) await this.closeSessionPanes(attempts, dryRun);
-    if (!dryRun) await this.removeLabel(number, 'orch:active');
+    if (merged && await this.mergeSteps() && !await this.inLandedTrain(number, t)) {
+      const prompted = await this.promptedAttempts(attempts, k => messageID(key, number, 'merge', attemptSuffix(merged.head.sha, k)));
+      if (await this.runDue(prompted) && await this.cleanupLeft(number, await this.landedHead(merged), t.localTrees)) {
+        if (t.scheduled) return this.startMergeRun({ issue: number }, merged.head.sha, t.operator, t.dryRun);
+        return this.print(`#${number} keeps orch:active until a scheduled tick starts its merge run`);
+      }
+    }
+    if (attempts.length) await this.closeSessionPanes(attempts, t.dryRun);
+    if (!t.dryRun) await this.removeLabel(number, 'orch:active');
     return true;
   }
+  // With merge steps a stopped agent has the last word, unless a usage limit stopped it and
+  // ORCH_MERGE_MODELS has a next entry.
+  async runDue(prompted: string[]): Promise<boolean> {
+    if (!prompted.length) return true;
+    const { failure } = await this.backend(prompted.at(-1)!).state();
+    return Boolean(failure?.limit) && prompted.length < mergeModels(this.env).length;
+  }
   async tick(dryRun: boolean, now = Date.now()) {
+    this.dryRun = dryRun;
     tickModels(this.env);
     this.orchestratorModel();
     this.serviceChecked = false;
@@ -698,9 +817,19 @@ export class Runner {
       try { await this.wakeOrchestrator(now, dryRun, error => failIssue(0, error)); }
       catch (error) { failIssue(0, error); }
     }
-    const active = scheduled || localTrees.length ? (await this.api('session.active')).data : {};
-    const operatorSessions = scheduled || localTrees.length ? (await this.sessions(operator.path)).map(s => ({ ...s, active: Boolean(active[s.id]) })) : [];
+    // The run is read before the facts it changes: once it reads inactive, they show all it did.
+    this.steps = undefined; this.main = undefined;
+    this.merging = scheduled || localTrees.length ? await activeRun(this.run, key) : undefined;
+    const { active, sessions: operatorSessions } = scheduled || localTrees.length ? await this.operatorSessions(operator.path) : { active: {}, sessions: [] };
     const issues = scheduled ? (await this.pages(`${this.repos}/issues?state=all&labels=orch%3Aactive`)).filter(i => !i.pull_request) : [];
+    // Train branch names are the only train state; read them before any Issue refresh.
+    const readRefs = async () => {
+      const found = parseTrains(await this.run('git', ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/orch/train/*'], this.cwd));
+      this.main = found.main;
+      return found;
+    };
+    let refs = scheduled ? await readRefs() : undefined;
+    const finishTick = (): FinishTick => ({ dryRun, scheduled, refs, localTrees, operator: operator.path, operatorSessions });
     // A closed Issue still labelled orch:active has only its cleanup left: no local facts are read for it.
     const closed = new Set<number>();
     for (const issue of issues.filter(i => i.state === 'closed')) {
@@ -708,7 +837,7 @@ export class Runner {
       issues.splice(issues.indexOf(issue), 1);
       try {
         const pr = await this.branchPR(issue.number);
-        const removed = await this.finish(issue.number, pr?.merged_at ? pr.head.sha : undefined, operator.path, operatorSessions, dryRun);
+        const removed = await this.finish(issue.number, pr?.merged_at ? pr : undefined, finishTick());
         if (removed) this.print(`#${issue.number} closed: remove orch:active${dryRun ? ' (dry-run)' : ''}`);
       } catch (error) { failIssue(issue.number, error); }
     }
@@ -720,10 +849,7 @@ export class Runner {
       catch (error) { failIssue(number, error); }
     }
     const urgent = !scheduled ? [...locals.values()].filter(f => shouldReadGitHub(f)) : [];
-    // Train branch names are the only train state; read them before any Issue refresh.
-    const refs = scheduled || urgent.length
-      ? parseTrains(await this.run('git', ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/orch/train/*'], this.cwd))
-      : undefined;
+    if (urgent.length) refs = await readRefs();
     if (scheduled) {
       try {
         const activeCount = issues.filter(i => i.state === 'open').length;
@@ -817,8 +943,14 @@ export class Runner {
           const n = notice(f.key, f.number, 'escalated', f.pr!.head, `${d.stage}: ${d.action.reason}`);
           if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)');
         }
-        if (dryRun && d.action.kind === 'merge' && f.merge) await this.closeSessionPanes([f.merge.id], true);
-        if (d.action.kind === 'finish') await this.finish(f.number, f.pr?.merged ? f.pr.head : undefined, operator.path, operatorSessions, dryRun);
+        if (d.action.kind === 'finish') await this.finish(f.number, f.pr?.merged ? (context as any).pr : undefined, finishTick());
+        else if (d.action.kind === 'merge' && await this.mergeSteps()) {
+          if (scheduled) await this.startMergeRun({ issue: f.number }, f.pr!.head, operator.path, dryRun);
+          else this.print(`#${f.number} merge run waits for a scheduled tick`);
+        } else if (dryRun && d.action.kind === 'merge') {
+          this.print(`#${f.number} would start the merge agent (dry-run)`);
+          if (f.merge) await this.closeSessionPanes([f.merge.id], true);
+        }
         else if (!dryRun) await this.execute(f, d, issue, tree, operator.path, context);
       } catch (error) { failIssue(f.number, error); }
       if (scheduled && d?.wake) {
@@ -1210,7 +1342,10 @@ export class Runner {
   // the last attempt.
   async landedTrain(train: TrainRef, t: TrainTick) {
     const base = trainSession(this.target.key, train.sha);
-    const attempts = await this.agentAttempts(base, t.operator, t.operatorSessions);
+    const msgOf = (n: number) => messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), n));
+    let attempts = await this.agentAttempts(base, t.operator, t.operatorSessions);
+    const steps = await this.mergeSteps();
+    if (steps) attempts = await this.promptedAttempts(attempts, msgOf);
     const k = attempts.length;
     const session = attempts.at(-1);
     const sessionID = session ?? base;
@@ -1234,41 +1369,34 @@ export class Runner {
       if (t.dryRun) { this.print(`train ${train.name} would close #${n} (dry-run)`); continue; }
       await this.writeGitHub(`${this.repos}/issues/${n}`, 'PATCH', { state: 'closed' });
     }
-    // Attempt n's prompt. A member that already finished is no longer collected, so its PR is read.
-    const adoption = async (n: number) => {
-      const members = await Promise.all(train.members.map(async member => {
-        let pr: { number: number; head: string } | undefined = t.collected.find(c => c.f.number === member)?.f.pr;
-        if (!pr) {
-          const found = await this.branchPR(member);
-          pr = found && { number: found.number, head: found.head.sha };
-        }
-        const tree = t.localTrees.find(w => w.branch === `orch/${member}`);
-        return `Issue #${member}: PR #${pr?.number} head ${pr?.head}${tree ? ` worktree ${tree.path}` : ' (no local worktree)'}`;
-      }));
-      const msg = messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), n));
-      const text = `The runner landed merge train ${train.name} on ${this.slug} by fast-forwarding main to MERGE_SHA=${train.sha}. Nothing is left to merge.\nMembers:\n${members.join('\n')}\nAdopt main at MERGE_SHA in this operator checkout (fetch and fast-forward, then local adoption steps), and clean up every member worktree and branch by merge-with-local-adoption. Report GitHub state, local adoption, and each worktree cleanup separately and truthfully. Do not merge anything.`;
-      return { msg, text };
-    };
     const start = async (n: number, model: WorkerModel) => {
       const id = attemptSuffix(base, n);
       if (t.dryRun) return this.print(`train ${train.name} would start adoption session ${id} (dry-run)`);
-      const { msg, text } = await adoption(n);
-      return this.startAgent(id, model, msg, text, t.operator);
+      return this.startAgent(id, model, msgOf(n), await this.adoptionPrompt(train, t.localTrees), t.operator);
     };
-    if (!session) return start(1, models[0]);
-    if (!stopped) return;
+    if (this.merging?.train === train.name) return this.print(`train ${train.name} waits: ${mergeUnit(this.target.key)} is active`);
+    if (!session && !steps) return start(1, models[0]);
+    if (session && !stopped) return;
+    if (session && !proceed) return;
+    if (steps) {
+      const heads = (await this.trainChain(train))?.heads;
+      if (await this.runDue(attempts)) {
+        // Not adopted yet; a train SHA git cannot find here is not adopted either.
+        let left = !await this.isAncestor(train.sha, 'refs/heads/main').catch(() => false);
+        for (const n of train.members) left = await this.cleanupLeft(n, heads?.get(n), t.localTrees) || left;
+        if (left) return this.startMergeRun({ train: train.name }, train.sha, t.operator, t.dryRun);
+      }
+    }
     // A session that exists but was never prompted (a crash between create and
     // prompt) resumes here instead of being treated as finished adoption.
-    if (!prompted) {
+    else if (!prompted) {
       if (t.dryRun) return this.print(`train ${train.name} would re-prompt adoption session ${session} (dry-run)`);
-      const { msg, text } = await adoption(k);
-      return this.promptAgent(session, msg, text);
+      return this.promptAgent(session!, msgOf(k), await this.adoptionPrompt(train, t.localTrees));
     }
-    if (state!.failure?.limit && k < models.length) {
+    else if (state!.failure?.limit && k < models.length) {
       await start(k + 1, models[k]);
-      return this.closeSessionPanes([session], t.dryRun);
+      return this.closeSessionPanes([session!], t.dryRun);
     }
-    if (!proceed) return;
     // Only members still listed with orch:active need a merged read; the rest finished.
     const listed = train.members.filter(n => t.issues.some(i => i.number === n));
     if (listed.some(n => !t.collected.find(c => c.f.number === n)?.f.pr?.merged)) return;
@@ -1282,6 +1410,16 @@ export class Runner {
     await this.closeSessionPanes(attempts, t.dryRun);
     if (t.dryRun) return this.print(`train ${train.name} would delete branch (dry-run)`);
     return this.deleteTrain(train.name, 'landed');
+  }
+
+  // The train-adoption agent's prompt. A member's PR is read, because a finished one is not collected.
+  async adoptionPrompt(train: Pick<TrainRef, 'name' | 'sha' | 'members'>, trees: Worktree[]): Promise<string> {
+    const members = await Promise.all(train.members.map(async member => {
+      const pr = await this.branchPR(member);
+      const tree = trees.find(w => w.branch === `orch/${member}`);
+      return `Issue #${member}: PR #${pr?.number} head ${pr?.head.sha}${tree ? ` worktree ${tree.path}` : ' (no local worktree)'}`;
+    }));
+    return `The runner landed merge train ${train.name} on ${this.slug} by fast-forwarding main to MERGE_SHA=${train.sha}. Nothing is left to merge.\nMembers:\n${members.join('\n')}\nAdopt main at MERGE_SHA in this operator checkout (fetch and fast-forward, then local adoption steps), and clean up every member worktree and branch by merge-with-local-adoption. Report GitHub state, local adoption, and each worktree cleanup separately and truthfully. Do not merge anything.`;
   }
 
   async buildTrain(t: TrainTick, suppressed: Set<number>) {
@@ -1388,12 +1526,14 @@ export class Runner {
       const model = models[k - 1];
       if (!model) throw new Error(`No merge model for attempt ${k}; ORCH_MERGE_MODELS lists ${models.length}.`);
       const id = attemptSuffix(mergeSession(f.key, f.number, f.pr!.head), k);
-      const text = `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. Merge with a merge commit (\`gh pr merge --merge\`), never squash or rebase. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
       const msg = messageID(f.key, f.number, 'merge', attemptSuffix(f.pr!.head, k));
-      await this.startAgent(id, model, msg, text, operator);
+      await this.startAgent(id, model, msg, this.mergePrompt(f.number, f.pr!.number, f.pr!.head), operator);
       // The attempt this one replaces stopped on a usage limit.
       if (f.merge) await this.closeSessionPanes([f.merge.id]);
     }
+  }
+  mergePrompt(number: number, pr: number | undefined, head: string) {
+    return `Merge ${this.slug} PR #${pr ?? '(unread)'} at exact head ${head}. Issue #${number}. Merge with a merge commit (\`gh pr merge --merge\`), never squash or rebase. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
   }
   // One merge or train-adoption agent in the operator checkout, on the backend its model selects.
   async startAgent(id: string, model: WorkerModel, msg: string, text: string, operator: string) {
@@ -1734,17 +1874,24 @@ export class Runner {
     await this.githubFacts(f, issue, operatorSessions, operator.path);
     return { stage: decide(f).stage, asks: f.requests.length > 0 };
   }
-  async start(number: number, model: WorkerModel) {
+  async start(number: number, request?: StartArgs | WorkerModel, reasonArg?: string) {
     const { owner, key } = await this.identity();
-    await this.run(this.orca(), ['--version'], this.cwd);
+    const isModel = Boolean(request && 'providerID' in request);
+    const requestArgs = request && !isModel ? request as StartArgs : undefined;
+    const requestedModel = isModel ? request as WorkerModel : requestArgs?.model;
+    const reason = (isModel ? reasonArg : requestArgs?.reason)?.trim();
+    const args: StartArgs = { number, ...(requestedModel ? { model: requestedModel } : {}), ...(reason ? { reason } : {}) };
+    const issue = await this.gh(`${this.repos}/issues/${number}`);
+    const tier = tierOf(issue.body);
+    const choice = resolveStartChoice(tier, args, this.env);
+    const model = choice.model;
+    if (issue.state !== 'open' || issue.pull_request) throw new Error('start requires an open Issue.');
     const isClaude = model.providerID === 'anthropic';
     const isCursor = model.providerID === 'cursor';
     if (isCursor && model.variant) throw new Error('Cursor models do not accept #<variant>');
+    await this.run(this.orca(), ['--version'], this.cwd);
     await this.run(isCursor ? 'cursor-agent' : isClaude ? 'claude' : 'opencode2', ['--version'], this.cwd);
     if (isClaude || isCursor) await this.run('systemd-run', ['--version'], this.cwd);
-    const issue = await this.gh(`${this.repos}/issues/${number}`);
-    tierOf(issue.body);
-    if (issue.state !== 'open' || issue.pull_request) throw new Error('start requires an open Issue.');
     // A READY PR needs the runner's merge, not a worker: re-add the label and stop. READY is the
     // decision a tick would take from the same facts, with the escalation about to be cleared.
     const open = (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
@@ -1790,6 +1937,14 @@ export class Runner {
     if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');
     await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
     this.print(`#${number} WORKING ${id} ${tree.path}`);
+    if (choice.record) {
+      const body = workerModelComment(choice);
+      try {
+        await this.writeGitHub(`${this.repos}/issues/${number}/comments`, 'POST', { body });
+      } catch (error: any) {
+        this.print(`#${number} model comment failed for live worker ${id}: ${oneLine(error?.message ?? String(error))}; post it directly: gh issue comment ${number} --repo ${this.slug} --body ${shellWord(body)}`);
+      }
+    }
     await this.closeSessionPanes(sessions);
   }
 }

@@ -50,6 +50,7 @@ function fixture() {
       const path = args[args.indexOf('--method') + 2];
       if (path.endsWith('/issues/1')) return JSON.stringify({ state: 'open', body: '```complexity-tier\ntier: T2\nbecause: test\n```', labels: [] });
       if (path.includes('/pulls?') || path.endsWith('/labels')) return '[]';
+      if (path.endsWith('/comments')) return JSON.stringify({});
     }
     if (file === '/orca-cli') {
       if (args[0] === 'worktree') return '{"ok":true,"result":{"worktree":{"id":"native","identity":{"key":"exact"}}}}';
@@ -60,7 +61,7 @@ function fixture() {
   const backend = (n = name) => new CursorBackend(n, 'orch', directory, run, read, '/home/test', list);
   const save = (id = uuid, entries = [initial()]) => transcripts.set(`${backend().project}/${id}/${id}.jsonl`, { entries, mtime: 12345, birthtime: 1000 });
   const runtime = () => {
-    const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read, list);
+    const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli', ORCH_WORKER_MODEL: `cursor/${model.id}` }, run, () => {}, read, list);
     runner.probeService = async () => true;
     runner.serviceGeneration = async () => 'none';
     runner.v2Api = async (operation, params = {}, body) => {
@@ -82,8 +83,8 @@ function fixture() {
 }
 
 test('Cursor model selection, variant rejection, create-chat and journal terminal', async () => {
-  assert.deepEqual(parseStartArgs(['1', '--model', `cursor/${model.id}`], {}).model, model);
-  assert.throws(() => parseStartArgs(['1', '--model', 'cursor/opus#high'], {}), /do not accept/);
+  assert.deepEqual(parseStartArgs(['1', '--model', `cursor/${model.id}`]).model, model);
+  assert.throws(() => parseStartArgs(['1', '--model', 'cursor/opus#high']), /do not accept/);
   const f = fixture();
   const r = f.runtime();
   await r.start(1, model);
@@ -173,7 +174,7 @@ test('latest suffix and allocation are shared between Cursor and V2, even past g
   assert.deepEqual(await r.discover(1, directory), [`${name}_3`, name]);
   await r.say(1, 'answer', 123);
   assert.equal(f.calls.find(c => c.file === 'systemd-run')!.args.at(-1), 'orch-msg: msg_orch_1_say_123\nanswer');
-  await f.runtime().start(1, { providerID: 'openai', id: 'model' });
+  await f.runtime().start(1, { providerID: 'openai', id: 'model' }, 'test');
   assert.equal(f.v2.at(-1).id, `${name}_4`);
   f.v2.push({ id: `${name}_7` });
   assert.equal((await f.runtime().discover(1, directory))[0], `${name}_7`);

@@ -2,6 +2,7 @@ import { Runner } from './runtime.ts';
 import { parseStartArgs } from './start.ts';
 import { orchestratorChat } from './chat.ts';
 import { bootstrap } from './bootstrap.ts';
+import { mergeRun } from './merge-run.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
@@ -34,9 +35,13 @@ export async function cli(argv: string[], runner = new Runner(process.cwd(), pro
     else if (command === 'orchestrator-start' && args.length === 0) await runner.orchestratorStart();
     else if (command === 'orchestrator-chat' && args.length === 0) await orchestratorChat(runner);
     else if (command === 'bootstrap' && args.length === 1) bootstrap(args[0]);
+    // The body of the merge unit; the tick starts it, not a person.
+    else if (command === 'merge-run' && args.length === 2 && /^[0-9a-f]{40}$/.test(args[1]) && (isIssueNumber(args[0]) || /^orch\/train\/[0-9a-f]{7}\/[1-9]\d*(?:-[1-9]\d*)+$/.test(args[0]))) {
+      await mergeRun(runner, isIssueNumber(args[0]) ? { issue: Number(args[0]) } : { train: args[0] }, args[1]);
+    }
     else if (command === 'start') {
-      const { number, model } = parseStartArgs(args, runner.env);
-      await runner.start(number, model);
+      const parsed = parseStartArgs(args);
+      await runner.start(parsed.number, parsed);
     }
     else if (command === 'say' && args.length === 2 && args[1] !== '--now' && (args[0] === 'orchestrator' || isIssueNumber(args[0]))) {
       await runner.say(args[0] === 'orchestrator' ? args[0] : Number(args[0]), args[1]);
@@ -44,7 +49,7 @@ export async function cli(argv: string[], runner = new Runner(process.cwd(), pro
     else if (command === 'say' && args.length === 3 && args[1] === '--now' && isIssueNumber(args[0])) {
       await runner.say(Number(args[0]), args[2], undefined, undefined, true);
     }
-    else throw new Error('Usage: node scripts/runner/cli.ts tick [--dry-run] | orchestrator-start | orchestrator-chat | bootstrap <target checkout> | start <Issue number> [--model <providerID>/<modelID>[#<variant>]] | say <Issue number> [--now] "<text>" | say orchestrator "<text>"');
+    else throw new Error('Usage: node scripts/runner/cli.ts tick [--dry-run] | orchestrator-start | orchestrator-chat | bootstrap <target checkout> | start <Issue number> [--model <providerID>/<modelID>[#<variant>] --reason "<text>"] | say <Issue number> [--now] "<text>" | say orchestrator "<text>"');
     return 0;
   } catch (cause: any) {
     error(`runner: ${cause.message}`);
