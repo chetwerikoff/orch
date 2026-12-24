@@ -1433,8 +1433,15 @@ export class Runner {
     if (backend instanceof V2Backend) await backend.switchModelAfterAttach(model);
     if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');
     await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
-    if (choice.record) await this.writeGitHub(`${this.repos}/issues/${number}/comments`, 'POST', { body: workerModelComment(choice) });
     this.print(`#${number} WORKING ${id} ${tree.path}`);
+    if (choice.record) {
+      const body = workerModelComment(choice);
+      try {
+        await this.writeGitHub(`${this.repos}/issues/${number}/comments`, 'POST', { body });
+      } catch (error: any) {
+        this.print(`#${number} model comment failed for live worker ${id}: ${oneLine(error?.message ?? String(error))}; post it directly: gh issue comment ${number} --repo ${this.slug} --body ${shellWord(body)}`);
+      }
+    }
     await this.closeSessionPanes(sessions);
   }
 }

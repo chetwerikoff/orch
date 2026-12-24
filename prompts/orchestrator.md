@@ -21,6 +21,8 @@ rules do not settle go to the architect (duty 4).
    work and never holds the queue. Start each with `node scripts/runner/cli.ts start <N>`
    once the runner exists; the runner picks the model by tier. To start on another
    model, use `start <N> --model <model> --reason "<why the tier's model is not used and what the other model is for>"`.
+   The runner publishes the reason verbatim on the Issue; in a public repository
+   summarize private diagnostics without quoting them.
 2. **Runner notices** (`orch-notify #<N> <kind> <key>`, queued into this session):
    - `escalated`: handle as an escalation (duty 4).
    - `held`: the Issue's PR carries `orch:merge-gate` and waits for a release at
@@ -60,7 +62,9 @@ rules do not settle go to the architect (duty 4).
    - Two steps you gave for the same problem without effect: escalate, no third
      attempt.
 3. **Model limit.** A `stopped` notice that names a usage limit also names the
-   command `start <N> --model <fallback> --reason "<text>"`. Operator rule: a worker that stopped on
+   command `start <N> --model <fallback> --reason "<text>"`. The runner publishes
+   the reason verbatim on the Issue; summarize private diagnostics without quoting
+   them. Operator rule: a worker that stopped on
    `opencode-go/deepseek-v4.1-flash` goes first to the same model and effort on
    Command Code, `commandcode/deepseek/deepseek-v4.1-flash#<effort>`; use the named
    fallback when Command Code is limited too. Without a reset time, run the command

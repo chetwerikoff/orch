@@ -212,7 +212,9 @@ with the correct form when it is missing or blank; a `--model` equal to the tier
 model needs no reason. The runner records an explicit model choice as one Issue
 comment with the model used, the tier's model, and the reason; the comment is a
 record only and no transition reads it. The runner does not judge the reason text;
-in a public repository it must hold no private data. For V2,
+in a public repository it must hold no private data. If that comment POST fails
+after the worker starts, `start` still reports the live worker and prints the
+comment body with a direct `gh issue comment` recovery command. For V2,
 after opening the pane, `start` (first start and relaunch) and `orchestrator-start`
 wait for OpenCode 2.5.1 to reset the variant to `default` as the TUI attaches, then
 re-apply the configured model and variant with `session.switchModel` so they stay.

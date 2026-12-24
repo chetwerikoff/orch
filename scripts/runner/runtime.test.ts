@@ -2340,6 +2340,23 @@ test('start --model X --reason launches X on every tier and records one Issue co
     assert.ok(body.includes('tier model is unavailable'), body);
   }
 });
+test('a failed model comment POST still reports the live worker and gives direct comment recovery', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+  f.runner.env.ORCH_WORKER_MODEL = 'openai/tier-model#medium';
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'gh' && args.includes('POST') && args.some(a => a.startsWith('body=orch-worker-model'))) throw new Error('comment unavailable');
+    return run(file, args, cwd, input);
+  };
+  const errors: string[] = [];
+  assert.equal(await cli(['start', '1', '--model', 'zai-coding-plan/glm-5.4#high', '--reason', 'tier model is unavailable'], f.runner, line => errors.push(line)), 0, errors.join('\n'));
+  assert.ok(f.sessions.some(s => s.id === 'ses_orch_1'));
+  assert.equal(f.comments.get(1), undefined);
+  const output = f.output.join('\n');
+  assert.match(output, /#1 WORKING ses_orch_1 /);
+  assert.match(output, /#1 model comment failed for live worker ses_orch_1: comment unavailable; post it directly: gh issue comment 1 --repo chetwerikoff\/orch --body /);
+  assert.ok(output.includes('tier model is unavailable'));
+});
 test('start --model X without a nonempty reason fails with the correct form before any side effect when X differs from the tier model', async () => {
   for (const reasonArgs of [[], ['--reason', ''], ['--reason', '   ']]) {
     const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
