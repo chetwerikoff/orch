@@ -119,9 +119,7 @@ export class Runner {
   claude(id: string, directory: string, ask = true) { return new ClaudeBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, ask); }
   cursor(id: string, directory: string) { return new CursorBackend(id, this.target.key, directory, this.run, this.readTranscript, this.env.HOME, this.listChats, this.env.ORCH_ORCHESTRATOR_SESSION); }
   backend(id: string) { return this.workers.get(id) ?? this.v2(id); }
-  resolveModel(model: WorkerModel, name: string) {
-    return resolveModelWithList(model, name, (file, args, cwd, timeoutMs) => this.run(file, args, cwd, undefined, timeoutMs), this.cwd);
-  }
+  resolveModel(model: WorkerModel, name: string) { return resolveModelWithList(model, name, this.run, this.cwd); }
   // Unset: V2 for tick and say. cursor/<model>: Cursor. anthropic/<model>[#effort]: Claude Code.
   // Any other provider: V2. A pattern keeps its provider until resolved at launch.
   orchestratorModel(): WorkerModel | undefined {

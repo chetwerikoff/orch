@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MODEL_LIST_TIMEOUT_MS, envModel, mergeModels, parseModel, resolveModel, validateModelForm } from './models.ts';
 import type { RunModelList } from './models.ts';
+import { runCommand } from './runtime.ts';
 
 const list = (output: string, calls: string[][] = []): RunModelList => async (file, args) => {
   calls.push([file, ...args]);
@@ -68,16 +72,32 @@ test('unreadable lists and no matches error naming the variable', async () => {
 
 test('catalog reads pass a bounded timeout and timeout errors become unreadable-list errors naming the variable', async () => {
   const calls: any[][] = [];
-  const run: RunModelList = async (file, args, cwd, timeoutMs) => {
-    calls.push([file, args, cwd, timeoutMs]);
+  const run: RunModelList = async (file, args, cwd, input, timeoutMs) => {
+    calls.push([file, args, cwd, input, timeoutMs]);
     return 'openai/gpt-6.1-sol';
   };
   await resolveModel(parseModel('openai/gpt-*-sol')!, 'ORCH_REVIEW_GPT_MODEL', run);
-  assert.equal(calls[0][3], MODEL_LIST_TIMEOUT_MS);
+  assert.equal(calls[0][4], MODEL_LIST_TIMEOUT_MS);
   const timeout: RunModelList = async () => { throw new Error('Command timed out after 30000 ms: opencode2 models'); };
   await assert.rejects(resolveModel(parseModel('openai/gpt-*-sol')!, 'ORCH_REVIEW_GPT_MODEL', timeout), /ORCH_REVIEW_GPT_MODEL: cannot read opencode2 models: Command timed out/);
   const cursorTimeout: RunModelList = async () => { throw new Error('Command timed out after 30000 ms: cursor-agent --list-models'); };
   await assert.rejects(resolveModel(parseModel('cursor/gpt-*-sol-medium')!, 'ORCH_REVIEW_FALLBACK_MODEL', cursorTimeout), /ORCH_REVIEW_FALLBACK_MODEL: cannot read cursor-agent --list-models: Command timed out/);
+});
+
+test('resolveModel works directly with runCommand', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-model-list-'));
+  const oldPath = process.env.PATH;
+  try {
+    writeFileSync(join(dir, 'opencode2'), '#!/bin/sh\necho openai/gpt-6.1-sol\n');
+    chmodSync(join(dir, 'opencode2'), 0o755);
+    process.env.PATH = `${dir}:${oldPath ?? ''}`;
+    assert.deepEqual(await resolveModel(parseModel('openai/gpt-*-sol')!, 'ORCH_REVIEW_GPT_MODEL', runCommand, process.cwd()), {
+      providerID: 'openai', id: 'gpt-6.1-sol',
+    });
+  } finally {
+    process.env.PATH = oldPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('cursor merge patterns are refused naming ORCH_MERGE_MODELS', () => {

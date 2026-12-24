@@ -1,5 +1,5 @@
 export type WorkerModel = { providerID: string; id: string; variant?: string };
-export type RunModelList = (file: string, args: string[], cwd?: string, timeoutMs?: number) => Promise<string>;
+export type RunModelList = (file: string, args: string[], cwd?: string, input?: string, timeoutMs?: number) => Promise<string>;
 // A catalog command that hangs must not hold a runner tick forever.
 export const MODEL_LIST_TIMEOUT_MS = 30_000;
 
@@ -104,7 +104,7 @@ const compareVersions = (a: string, b: string): number => {
 
 async function listOpenCodeModels(run: RunModelList, cwd: string | undefined, name: string): Promise<string[]> {
   let output: string;
-  try { output = await run('opencode2', ['models'], cwd, MODEL_LIST_TIMEOUT_MS); }
+  try { output = await run('opencode2', ['models'], cwd, undefined, MODEL_LIST_TIMEOUT_MS); }
   catch (error: any) { throw new Error(`${name}: cannot read opencode2 models: ${error?.message ?? String(error)}`); }
   return output.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
     const token = line.split(/\s+/)[0];
@@ -113,7 +113,7 @@ async function listOpenCodeModels(run: RunModelList, cwd: string | undefined, na
 }
 async function listCursorModels(run: RunModelList, cwd: string | undefined, name: string): Promise<string[]> {
   let output: string;
-  try { output = await run('cursor-agent', ['--list-models'], cwd, MODEL_LIST_TIMEOUT_MS); }
+  try { output = await run('cursor-agent', ['--list-models'], cwd, undefined, MODEL_LIST_TIMEOUT_MS); }
   catch (error: any) { throw new Error(`${name}: cannot read cursor-agent --list-models: ${error?.message ?? String(error)}`); }
   return output.split(/\r?\n/).flatMap(line => {
     const match = /^(\S+) - /.exec(line.trim());
