@@ -571,8 +571,8 @@ limit the runner waits out ([Claude usage limits](#claude-usage-limits)) wakes
 nobody; the runner prints it with the reset time. The usage-limit fallback below
 stays V2-only: any other Anthropic limit is an ordinary `orchestrator-failed`.
 
-A V2 failed idle whose error type is a usage limit (`provider.<...>limit...`,
-the worker classification) also moves the orchestrator. When
+A V2 failed idle that is a usage limit (see [Outputs and recovery](#outputs-and-recovery))
+also moves the orchestrator. When
 `ORCH_ORCHESTRATOR_FALLBACK_MODEL` is set and names another model than the
 session's current one (provider and model ID; a variant alone is the same
 model), the runner runs `session.switchModel` to the fallback with its variant,
@@ -903,9 +903,11 @@ With the turn not running, the tick fails.
 
 Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When `opencode2 run` fails or
 returns unusable output (after any follow-up), the runner reads the review
-session's last message; on a usage limit (`error.type` starting `provider.` and
-containing `limit`) it reruns the same review in the same tick with
-`ORCH_REVIEW_FALLBACK_MODEL`. Pull reviews rerun on any configured fallback;
+session's last message; a failed V2 idle is a usage limit when its `error.type`
+starts with `provider.` and contains `limit` or is `provider.quota`, or its
+`error.type` starts with `provider.` and its error message contains `insufficient
+credits` (case-insensitive). On a usage limit it reruns the same review in the
+same tick with `ORCH_REVIEW_FALLBACK_MODEL`. Pull reviews rerun on any configured fallback;
 spec reviews do so when the fallback is `cursor/<model>`, otherwise keeping the
 `skipped (gpt limit)` marker ([spec-review.md](spec-review.md)). The runner still
 publishes the review comment and `orch-review/gpt` status under the `gpt` slot; the

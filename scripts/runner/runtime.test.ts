@@ -2279,7 +2279,8 @@ test('merge gate: a held PR joins no new train and deletes a train that holds it
 });
 
 // --- ORCH_* model environment contract (orch#46) ---
-const limitIdle = (type = 'provider.chatgpt-limit') => ({ id: 'idle_1', type: 'idle', outcome: 'failed', error: { type, message: 'limit' }, time: { created: epoch } });
+const creditsMessage = 'You have insufficient credits to make this request. Please purchase more credits to continue using the service.';
+const limitIdle = (type = 'provider.chatgpt-limit', message = 'limit') => ({ id: 'idle_1', type: 'idle', outcome: 'failed', error: { type, message }, time: { created: epoch } });
 // V2 message IDs are global primary keys: a prompt whose ID another session already holds is HTTP 409.
 const globalMessageIDs = (f: ReturnType<typeof fixture>) => {
   const run = f.runner.run;
@@ -2327,6 +2328,13 @@ test('a failed provider.chatgpt-limit V2 idle puts the reason and the fallback s
   await g.runner.tick(false, epoch);
   const text = g.inboxes.get('ses_orchestrator')![0].text;
   assert.match(text, /failed provider\.timeout/); assert.doesNotMatch(text, /relaunch/);
+});
+test('a failed provider.invalid-request V2 idle with exhausted credits puts the reason and fallback start command in the stopped notice', async () => {
+  const f = fixture(); f.prs.get(1)!.draft = true; delete f.live.ses_orch_1; f.sessions[1].time.idle = epoch;
+  f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
+  f.lastMessages.set('ses_orch_1', limitIdle('provider.invalid-request', creditsMessage));
+  await f.runner.tick(false, epoch);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.invalid-request; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high$/);
 });
 // A failed orchestrator idle inside the window of the tick at `epoch`: [epoch - 5 min, epoch).
 const orchestratorLimit = (type = 'provider.chatgpt-limit') => ({ id: 'orch_limit', type: 'idle', outcome: 'failed', error: { type, message: 'weekly limit reached' }, time: { created: epoch - 60_000 } });
@@ -2512,6 +2520,16 @@ test('merge session failed on a limit moves to the next model; non-limit failure
   assert.deepEqual(merges(g), [`ses_orch_1_merge_${g7}`]);
   assert.ok(g.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
 });
+test('merge session stopped on exhausted provider credits moves to the next ORCH_MERGE_MODELS entry', async () => {
+  const f = fixture(); const h = readyPR(f, 1), h7 = h.slice(0, 7);
+  const create = (id: string) => f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').map(c => JSON.parse(c.args[c.args.indexOf('--data') + 1])).find(b => b.id === id);
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(merges(f), [`ses_orch_1_merge_${h7}`]);
+  f.lastMessages.set(`ses_orch_1_merge_${h7}`, limitIdle('provider.invalid-request', creditsMessage));
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(merges(f), [`ses_orch_1_merge_${h7}`, `ses_orch_1_merge_${h7}_2`]);
+  assert.deepEqual(create(`ses_orch_1_merge_${h7}_2`).model, { providerID: 'zai-coding-plan', id: 'glm-5.3-flash', variant: 'high' });
+});
 test('GPT reviewer usage limit reruns the review once on the fallback model through Claude Code', async () => {
   const f = fixture();
   f.setOpencodeRun(() => { f.lastMessages.set('ses_reviewer', limitIdle()); throw new Error('opencode2 run failed'); });
@@ -2537,6 +2555,16 @@ test('GPT reviewer usage limit reruns the review once on the fallback model thro
   // The primary model's own review carries its model line.
   const h = fixture(); await h.runner.tick(false, epoch);
   assert.match(h.comments.get(101)![0].body, /result: NO_FINDINGS\nmodel: openai\/gpt-6\.1-sol#medium\n/);
+});
+test('GPT reviewer exhausted provider credits reruns the review once on ORCH_REVIEW_FALLBACK_MODEL', async () => {
+  const f = fixture();
+  f.setOpencodeRun(() => { f.lastMessages.set('ses_reviewer', limitIdle('provider.invalid-request', creditsMessage)); throw new Error('opencode2 run failed'); });
+  await f.runner.tick(false, epoch);
+  const claude = f.calls.filter(c => c.file === 'claude');
+  assert.equal(claude.length, 1);
+  assert.deepEqual(claude[0].args.slice(0, 5), ['-p', '--model', 'claude-opus-5-5', '--effort', 'medium']);
+  assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[0] === 'run').length, 1);
+  assert.match(f.comments.get(101)![0].body, /^orch-review\nhead-sha: [a-f0-9]+\nreviewer: gpt\nround: 1\nresult: NO_FINDINGS\nmodel: anthropic\/claude-opus-5-5#medium\n/);
 });
 test('a non-limit GPT reviewer failure keeps the outage behaviour and runs no fallback', async () => {
   const f = fixture();
