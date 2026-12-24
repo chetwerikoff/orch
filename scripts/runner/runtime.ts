@@ -252,7 +252,7 @@ export class Runner {
     const p = await this.gh(`${this.repos}/pulls/${candidate.number}`);
     f.pr = { number: p.number, head: p.head.sha, draft: p.draft, merged: Boolean(p.merged_at), behind: p.mergeable_state === 'behind', conflict: p.mergeable === false };
     if (!f.pr.draft && !f.pr.merged) f.unlanded = await this.unlandedPredecessors(issue.body);
-    const attempts = await this.mergeAttempts(f.key, f.number, p.head.sha, operator, operatorSessions);
+    const attempts = await this.agentAttempts(mergeSession(f.key, f.number, p.head.sha), operator, operatorSessions);
     if (attempts.length) {
       f.merge = await this.backend(attempts.at(-1)!).state();
       f.mergeNext = Boolean(f.merge.failure?.limit) && attempts.length < mergeModels(this.env).length;
@@ -315,12 +315,12 @@ export class Runner {
     } else f.spec = spec;
     return f;
   }
-  // Merge attempts for one head, oldest first: `..._merge_<sha7>`, then `..._<k>` (k >= 2),
-  // each on the backend its model selected.
-  async mergeAttempts(key: string, number: number, head: string, operator: string, operatorSessions: any[]) {
+  // Attempts of one merge or train-adoption agent, oldest first: `<session>`, then `<session>_<k>`
+  // (k >= 2), each on the backend its model selected.
+  async agentAttempts(session: string, operator: string, operatorSessions: any[]) {
     const names: string[] = [];
     for (let k = 1; ; k++) {
-      const name = mergeAttemptID(key, number, head, k);
+      const name = attemptSuffix(session, k);
       const v2 = operatorSessions.find(s => s.id === name);
       if (v2) this.workers.set(name, this.v2(name, operator, Boolean(v2.active)));
       else {
@@ -863,10 +863,15 @@ export class Runner {
   }
 
   // Idempotent landed-train steps in order: close member Issues, start the adoption
-  // session, delete the branch last. A crash at any step resumes from the branch.
+  // session, delete the branch last. A crash at any step resumes from the branch. A usage
+  // limit moves to the next merge model, as for the per-PR merge agent; all later steps read
+  // the last attempt.
   async landedTrain(train: TrainRef, t: TrainTick) {
-    const sessionID = trainSession(this.target.key, train.sha);
-    const session = t.operatorSessions.find(s => s.id === sessionID);
+    const base = trainSession(this.target.key, train.sha);
+    const attempts = await this.agentAttempts(base, t.operator, t.operatorSessions);
+    const k = attempts.length;
+    const session = attempts.at(-1);
+    const sessionID = session ?? base;
     if (session) for (const request of await this.backend(sessionID).pendingRequests()) {
       const n = notice(this.target.key, 0, 'asks', request.id, `${sessionID}: ${request.text}`);
       if (t.dryRun) { if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)'); }
@@ -877,28 +882,39 @@ export class Runner {
       if (t.dryRun) { this.print(`train ${train.name} would close #${n} (dry-run)`); continue; }
       await this.writeGitHub(`${this.repos}/issues/${n}`, 'PATCH', { state: 'closed' });
     }
-    const members = train.members.map(n => {
-      const f = t.collected.find(c => c.f.number === n)?.f;
-      const tree = t.localTrees.find(w => w.branch === `orch/${n}`);
-      return `Issue #${n}: PR #${f?.pr?.number} head ${f?.pr?.head}${tree ? ` worktree ${tree.path}` : ' (no local worktree)'}`;
-    }).join('\n');
-    const promptID = messageID(this.target.key, 0, 'train', train.sha.slice(0, 7));
-    const promptText = `The runner landed merge train ${train.name} on ${this.slug} by fast-forwarding main to MERGE_SHA=${train.sha}. Nothing is left to merge.\nMembers:\n${members}\nAdopt main at MERGE_SHA in this operator checkout (fetch and fast-forward, then local adoption steps), and clean up every member worktree and branch by merge-with-local-adoption. Report GitHub state, local adoption, and each worktree cleanup separately and truthfully. Do not merge anything.`;
-    if (!session) {
-      if (t.dryRun) return this.print(`train ${train.name} would start adoption session ${sessionID} (dry-run)`);
-      await this.run(this.orca(), ['--version'], this.cwd);
-      await this.api('session.create', {}, { id: sessionID, location: { directory: t.operator }, model: mergeModels(this.env)[0] });
-      await this.prompt(sessionID, promptID, promptText, [{ id: 'merge-with-local-adoption' }]);
-      return this.terminal(t.operator, sessionID);
-    }
+    // Attempt n's prompt. A member that already finished is no longer collected, so its PR is read.
+    const adoption = async (n: number) => {
+      const members = await Promise.all(train.members.map(async member => {
+        let pr: { number: number; head: string } | undefined = t.collected.find(c => c.f.number === member)?.f.pr;
+        if (!pr) {
+          const merged = (await this.pages(`${this.repos}/pulls?state=all&head=${this.target.owner}:orch/${member}`)).find(p => p.merged_at);
+          pr = merged && { number: merged.number, head: merged.head.sha };
+        }
+        const tree = t.localTrees.find(w => w.branch === `orch/${member}`);
+        return `Issue #${member}: PR #${pr?.number} head ${pr?.head}${tree ? ` worktree ${tree.path}` : ' (no local worktree)'}`;
+      }));
+      const msg = messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), n));
+      const text = `The runner landed merge train ${train.name} on ${this.slug} by fast-forwarding main to MERGE_SHA=${train.sha}. Nothing is left to merge.\nMembers:\n${members.join('\n')}\nAdopt main at MERGE_SHA in this operator checkout (fetch and fast-forward, then local adoption steps), and clean up every member worktree and branch by merge-with-local-adoption. Report GitHub state, local adoption, and each worktree cleanup separately and truthfully. Do not merge anything.`;
+      return { msg, text };
+    };
+    const start = async (n: number, model: WorkerModel) => {
+      const id = attemptSuffix(base, n);
+      if (t.dryRun) return this.print(`train ${train.name} would start adoption session ${id} (dry-run)`);
+      const { msg, text } = await adoption(n);
+      return this.startAgent(id, model, msg, text, t.operator);
+    };
+    const models = mergeModels(this.env);
+    if (!session) return start(1, models[0]);
+    const state = await this.backend(session).state();
+    if (state.active) return;
     // A session that exists but was never prompted (a crash between create and
     // prompt) resumes here instead of being treated as finished adoption.
-    if (!session.active && !await this.hasMessage(sessionID, promptID)) {
-      if (t.dryRun) return this.print(`train ${train.name} would re-prompt adoption session ${sessionID} (dry-run)`);
-      await this.prompt(sessionID, promptID, promptText, [{ id: 'merge-with-local-adoption' }]);
-      return;
+    if (!await this.hasMessage(session, messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), k)))) {
+      if (t.dryRun) return this.print(`train ${train.name} would re-prompt adoption session ${session} (dry-run)`);
+      const { msg, text } = await adoption(k);
+      return this.promptAgent(session, msg, text);
     }
-    if (session.active) return;
+    if (state.failure?.limit && k < models.length) return start(k + 1, models[k]);
     // Only members still listed with orch:active need a merged read; the rest finished.
     const listed = train.members.filter(n => t.issues.some(i => i.number === n));
     if (listed.some(n => !t.collected.find(c => c.f.number === n)?.f.pr?.merged)) return;
@@ -1012,25 +1028,30 @@ export class Runner {
       return this.review(f, a, issue, tree, context);
     }
     if (a.kind === 'merge') {
-      await this.run(this.orca(), ['--version'], this.cwd);
       const models = mergeModels(this.env);
       const k = f.merge ? Number(/_merge_[0-9a-f]+(?:_(\d+))?$/.exec(f.merge.id)?.[1] ?? 1) + 1 : 1;
       const model = models[k - 1];
       if (!model) throw new Error(`No merge model for attempt ${k}; ORCH_MERGE_MODELS lists ${models.length}.`);
-      const id = mergeAttemptID(f.key, f.number, f.pr!.head, k);
+      const id = attemptSuffix(mergeSession(f.key, f.number, f.pr!.head), k);
       const text = `Merge ${this.slug} PR #${f.pr!.number} at exact head ${f.pr!.head}. Issue #${f.number}. Merge with a merge commit (\`gh pr merge --merge\`), never squash or rebase. The runner started this agent on READY, so review and smoke are settled under docs/flow.md: a review round and smoke PASS on an earlier head of this PR count after a base update. Readiness here is only the exact head, mergeability, and current-head CI; unexpected head/base/readiness drift returns to the runner's flow. Adopt main in this operator checkout, apply local adoption steps, and clean up only the exact worker worktree. Follow merge-with-local-adoption.`;
       const msg = messageID(f.key, f.number, 'merge', attemptSuffix(f.pr!.head, k));
-      if (model.providerID === 'anthropic') {
-        const backend = this.claude(id, operator);
-        this.workers.set(id, backend);
-        await backend.create(model);
-        await this.prompt(id, msg, text);
-      } else {
-        await this.api('session.create', {}, { id, location: { directory: operator }, model });
-        await this.prompt(id, msg, text, [{ id: 'merge-with-local-adoption' }]);
-      }
-      return this.terminal(operator, id);
+      return this.startAgent(id, model, msg, text, operator);
     }
+  }
+  // One merge or train-adoption agent in the operator checkout, on the backend its model selects.
+  async startAgent(id: string, model: WorkerModel, msg: string, text: string, operator: string) {
+    await this.run(this.orca(), ['--version'], this.cwd);
+    if (model.providerID === 'anthropic') {
+      const backend = this.claude(id, operator);
+      this.workers.set(id, backend);
+      await backend.create(model);
+    } else await this.api('session.create', {}, { id, location: { directory: operator }, model });
+    await this.promptAgent(id, msg, text);
+    return this.terminal(operator, id);
+  }
+  // Claude Code takes no skill attachment; the prompt text names the skill.
+  promptAgent(id: string, msg: string, text: string) {
+    return this.prompt(id, msg, text, this.backend(id) instanceof ClaudeBackend ? undefined : [{ id: 'merge-with-local-adoption' }]);
   }
   async removeLabel(number: number, label: string) {
     await this.gh(`${this.repos}/issues/${number}/labels/${encodeURIComponent(label)}`, 'DELETE');
@@ -1365,7 +1386,6 @@ async function untrackedLines(path: string): Promise<number> {
   for (const byte of content) if (byte === 10) lines++;
   return lines;
 }
-const mergeAttemptID = (key: string, number: number, head: string, k: number) => `${mergeSession(key, number, head)}${k === 1 ? '' : `_${k}`}`;
 // The required ending of a review reply. The first input and the format follow-up
 // both end with it.
 const reviewEndings = {
