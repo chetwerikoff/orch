@@ -113,7 +113,8 @@ changing a model is an edit to that file.
 
 To challenge any draft outside the Issue flow (design notes, proposals), run the
 GPT reviewer once on the file with [`prompts/draft-review.md`](prompts/draft-review.md),
-for example `opencode run -m "$ORCH_REVIEW_GPT_MODEL" -f prompts/draft-review.md -f <draft>`.
+for example `opencode run -m 'openai/gpt-6.2-sol#medium' -f prompts/draft-review.md -f <draft>`.
+The model variable may hold a pattern, so pass an exact model ID here.
 Its findings go through the editor dispositions in
 [spec-review](docs/spec-review.md#editor). One pass is enough.
 

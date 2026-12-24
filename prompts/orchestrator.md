@@ -66,7 +66,7 @@ rules do not settle go to the architect (duty 4).
    the reason verbatim on the Issue; summarize private diagnostics without quoting
    them. Operator rule: a worker that stopped on
    `opencode-go/deepseek-v4.1-flash` goes first to the same model and effort on
-   Command Code, `commandcode/deepseek/deepseek-v4.1-flash#<effort>`; use the named
+   Command Code, `'commandcode/deepseek/deepseek-v*-flash#<effort>'`; use the named
    fallback when Command Code is limited too. Without a reset time, run the command
    and log the switch. With one (`limit resets <time>`), choose: run it when the
    wait would cost more than a new worker, otherwise send nothing — the runner
