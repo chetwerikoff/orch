@@ -98,7 +98,7 @@ See [recipes and rationale](docs/coworker-delegation.md).
 | --- | --- | --- |
 | Architect / spec author | Claude Code, Opus medium (T3: high) | Specs, defect classes ([prompt](prompts/architect.md)). |
 | Opus reviewer, lens | Claude Code, Opus high | Separate fresh sessions; spec and PR review. |
-| GPT reviewer | OpenCode V2 (`opencode2`), `ORCH_REVIEW_GPT_MODEL`; after a usage limit `ORCH_REVIEW_FALLBACK_MODEL` | Fresh session per review; spec and PR review. |
+| GPT reviewer | `ORCH_REVIEW_GPT_MODEL`; after a usage limit `ORCH_REVIEW_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent, any other provider on OpenCode V2 (`opencode2`) | Fresh session per review; spec and PR review. |
 | Editor | Claude Code, Opus medium (T3: high) | Fresh session; decides and applies reviewer findings. |
 | Worker | `ORCH_WORKER_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
 | Merge agent | Fresh agent on `main`, models `ORCH_MERGE_MODELS` in order | Merges, adopts locally, removes the worker worktree. |

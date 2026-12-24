@@ -2568,6 +2568,129 @@ test('the usage-limit fallback reviewer gets its own format follow-up', async ()
   assert.deepEqual([runs.length, fallbacks, posted().length, outages().length], [1, 2, 1, 0]);
   assert.match(posted()[0].body, /reviewer: gpt\n[\s\S]*model: anthropic\//);
 });
+test('cursor fallback runs PR and spec GPT reviews through Cursor Agent with the full review input on stdin', async () => {
+  for (const spec of [false, true]) {
+    const f = fixture(spec ? 0 : undefined);
+    if (spec) {
+      f.runner.readTranscript = async () => undefined;
+      f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+    }
+    f.runner.env.ORCH_REVIEW_FALLBACK_MODEL = 'cursor/gpt-6.2-sol-medium';
+    f.setOpencodeRun(() => { f.lastMessages.set('ses_reviewer', limitIdle()); throw new Error('opencode2 run failed'); });
+    const run = f.runner.run;
+    const cursor: { args: string[]; cwd?: string; input?: string }[] = [];
+    let primaryInput = '';
+    f.runner.run = async (file, args, cwd, input) => {
+      if (file === 'opencode2' && args[0] === 'run') primaryInput = readFileSync(args[args.indexOf('--file') + 1], 'utf8');
+      if (file === 'cursor-agent') {
+        cursor.push({ args, cwd, input });
+        return JSON.stringify({ is_error: false, result: spec ? 'NO_FINDINGS' : 'NO_FINDINGS\norch-review-complete', session_id: 'cursor-session-1' });
+      }
+      return run(file, args, cwd, input);
+    };
+    await f.runner.tick(false, epoch);
+    assert.equal(cursor.length, 1);
+    assert.deepEqual(cursor[0].args, ['-p', '--mode', 'ask', '--trust', '--model', 'gpt-6.2-sol-medium', '--output-format', 'json']);
+    assert.equal(cursor[0].cwd, spec ? main : `${worker}1`);
+    assert.equal(cursor[0].input, primaryInput);
+    assert.match(primaryInput, /Read-only:/);
+    assert.ok(!cursor[0].args.includes('--force') && !cursor[0].args.includes('--yolo'));
+    assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 1);
+    const posted = f.comments.get(spec ? 1 : 101);
+    assert.equal(posted?.length, 1);
+    if (spec) assert.equal(posted![0].body, 'orch-spec-review\nreviewer: gpt\nround: 1\nmodel: cursor/gpt-6.2-sol-medium\nNO_FINDINGS');
+    else {
+      assert.match(posted![0].body, /^orch-review\nhead-sha: [a-f0-9]+\nreviewer: gpt\nround: 1\nresult: NO_FINDINGS\nmodel: cursor\/gpt-6\.2-sol-medium\n/);
+      assert.deepEqual(parseComments(posted!).reviews.map(r => [r.reviewer, r.round, r.result]), [['gpt', 1, 'NO_FINDINGS']]);
+    }
+    assert.equal((f.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage')).length, 0);
+  }
+});
+test('a Cursor reviewer format follow-up resumes its session in ask mode and posts the valid reply once', async () => {
+  for (const spec of [false, true]) {
+    const f = fixture(spec ? 0 : undefined);
+    if (spec) {
+      f.runner.readTranscript = async () => undefined;
+      f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+    }
+    f.runner.env.ORCH_REVIEW_GPT_MODEL = 'cursor/gpt-6.2-sol-medium';
+    const run = f.runner.run;
+    const cursor: { args: string[]; cwd?: string; input?: string }[] = [];
+    f.runner.run = async (file, args, cwd, input) => {
+      if (file !== 'cursor-agent') return run(file, args, cwd, input);
+      cursor.push({ args, cwd, input });
+      const result = cursor.length === 1 ? 'No actionable findings.' : (spec ? 'NO_FINDINGS' : 'NO_FINDINGS\norch-review-complete');
+      return JSON.stringify({ is_error: false, result, session_id: 'cursor-session-9' });
+    };
+    await f.runner.tick(false, epoch);
+    const base = ['-p', '--mode', 'ask', '--trust', '--model', 'gpt-6.2-sol-medium', '--output-format', 'json'];
+    assert.equal(cursor.length, 2);
+    assert.deepEqual(cursor[0].args, base);
+    assert.deepEqual(cursor[1].args, [...base, '--resume', 'cursor-session-9']);
+    assert.ok(cursor.every(c => c.args[c.args.indexOf('--mode') + 1] === 'ask' && !c.args.includes('--force') && !c.args.includes('--yolo')));
+    assert.equal(cursor[1].cwd, cursor[0].cwd);
+    assert.match(cursor[1].input!, /Repeat your complete final result/);
+    assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 0);
+    const posted = f.comments.get(spec ? 1 : 101);
+    assert.equal(posted?.length, 1);
+    assert.match(posted![0].body, spec
+      ? /^orch-spec-review\nreviewer: gpt\nround: 1\nmodel: cursor\/gpt-6\.2-sol-medium\nNO_FINDINGS$/
+      : /^orch-review\nhead-sha: [a-f0-9]+\nreviewer: gpt\nround: 1\nresult: NO_FINDINGS\nmodel: cursor\/gpt-6\.2-sol-medium\n/);
+    assert.equal((f.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage')).length, 0);
+  }
+});
+test('cursor reviewer works for the T3 spec third reviewer variable', async () => {
+  const f = fixture(0);
+  f.runner.readTranscript = async () => undefined;
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  f.runner.env.ORCH_REVIEW_THIRD_MODEL = 'cursor/gpt-6.2-sol-medium';
+  const run = f.runner.run;
+  const cursor: { args: string[]; cwd?: string; input?: string }[] = [];
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file !== 'cursor-agent') return run(file, args, cwd, input);
+    cursor.push({ args, cwd, input });
+    return JSON.stringify({ is_error: false, result: 'NO_FINDINGS', session_id: 'cursor-session-third' });
+  };
+  await f.runner.tick(false, epoch);
+  assert.equal(cursor.length, 1);
+  assert.deepEqual(cursor[0].args, ['-p', '--mode', 'ask', '--trust', '--model', 'gpt-6.2-sol-medium', '--output-format', 'json']);
+  assert.equal(cursor[0].cwd, main);
+  const posted = f.comments.get(1)!;
+  assert.equal(posted.length, 3);
+  assert.ok(posted.some(c => c.body === 'orch-spec-review\nreviewer: third\nround: 1\nmodel: cursor/gpt-6.2-sol-medium\nNO_FINDINGS'));
+});
+test('Cursor reviewer execution errors are one outage and post no review', async () => {
+  const cases: [string, () => string, RegExp][] = [
+    ['non-zero exit', () => { throw new Error('cursor-agent exited 1'); }, /cursor-agent exited 1/],
+    ['is_error', () => JSON.stringify({ is_error: true, result: 'quota exhausted', session_id: 'cursor-session-1' }), /is_error: quota exhausted/],
+    ['invalid JSON', () => 'not json', /invalid JSON/],
+    ['missing fields', () => JSON.stringify({ is_error: false, result: 'NO_FINDINGS' }), /lacks result or session_id/],
+  ];
+  for (const spec of [false, true]) {
+    for (const [label, reply, error] of cases) {
+      const f = fixture(spec ? 0 : undefined);
+      if (spec) {
+        f.runner.readTranscript = async () => undefined;
+        f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+      }
+      f.runner.env.ORCH_REVIEW_GPT_MODEL = 'cursor/gpt-6.2-sol-medium';
+      const run = f.runner.run;
+      let attempts = 0;
+      f.runner.run = async (file, args, cwd, input) => {
+        if (file !== 'cursor-agent') return run(file, args, cwd, input);
+        attempts++;
+        return reply();
+      };
+      await f.runner.tick(false, epoch);
+      assert.equal(attempts, 1, label);
+      assert.equal(f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').length, 0, label);
+      assert.equal(f.comments.get(spec ? 1 : 101), undefined, label);
+      const outages = (f.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage'));
+      assert.equal(outages.length, 1, label);
+      assert.match(outages[0].text, error, label);
+    }
+  }
+});
 test('the CLI loads ~/.config/orch/orch.env; a missing file is an error naming it, and existing values win', () => {
   assert.throws(() => loadOrchEnv('/home/test', () => { throw new Error('unreachable'); }), /\/home\/test\/\.config\/orch\/orch\.env/);
   const dir = mkdtempSync(join(tmpdir(), 'orch-env-'));

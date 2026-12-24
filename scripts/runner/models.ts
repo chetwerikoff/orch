@@ -1,7 +1,8 @@
 export type WorkerModel = { providerID: string; id: string; variant?: string };
 
 // `<providerID>/<modelID>[#<variant>]`. Every anthropic model runs through Claude Code;
-// every other provider through OpenCode V2 (docs/runner.md owns the rule).
+// every cursor model through Cursor Agent; every other provider through OpenCode V2
+// (docs/runner.md owns the rule).
 export function parseModel(text: string): WorkerModel | undefined {
   const match = /^([^\s/#]+)\/([^\s#]+)(?:#([^\s/#]+))?$/.exec(text);
   if (!match) return;
