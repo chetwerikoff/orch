@@ -1,0 +1,3 @@
+#!/bin/sh
+# Project steps of the scripted merge (docs/runner.md#merge-run). orch has none.
+exit 0

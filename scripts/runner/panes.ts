@@ -11,9 +11,9 @@ export type PaneTarget = { session: string } | { unit: string };
 
 const HANDLE = 'ORCA_TERMINAL_HANDLE=';
 // The `opencode2` launcher execs `opencode.exe`.
-const OPENCODE = ['opencode.exe', 'opencode2', 'opencode'];
+export const OPENCODE = ['opencode.exe', 'opencode2', 'opencode'];
 // The process exited during the scan, or belongs to another user.
-const UNREADABLE = ['ENOENT', 'ESRCH', 'EACCES', 'EPERM'];
+export const UNREADABLE = ['ENOENT', 'ESRCH', 'EACCES', 'EPERM'];
 
 export async function listViewers(root = '/proc'): Promise<Viewer[]> {
   const viewers: Viewer[] = [];

@@ -8,8 +8,10 @@ description: Carry out an authorized PR merge, adopt the merged default branch i
 [AGENTS.md](../../../AGENTS.md) owns merge authorization and exact native identity;
 [the execution flow](../../../docs/flow.md) owns readiness and runner transitions.
 Workers do not merge merely because implementation is complete. Act only on a
-direct user merge instruction or as the fresh merge agent started by the runner
-on READY. Authorization never makes failed checks pass.
+direct user merge instruction or as the fresh merge agent started by the runner:
+on READY in a project without `scripts/orch-merge-steps`, otherwise by the
+[merge run](../../../docs/runner.md#merge-run) when one of its steps failed. The prompt
+then names that step, the completed steps and the limits on merging. Authorization never makes failed checks pass.
 
 ## 1. Bind the exact target
 
