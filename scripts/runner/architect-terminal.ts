@@ -8,14 +8,27 @@ const TITLE = 'title:';
 
 // ORCH_ARCHITECT_TERMINAL is a `term_*` handle or `title:<exact pane title>`. Orca gives every
 // pane a new handle after a reboot, so the title form is resolved against the live terminal list:
-// the single terminal in the project checkout whose title matches exactly.
+// the single terminal in the project checkout whose title matches exactly. When the list has no
+// match, each project terminal's `terminal show` title is checked too.
 export async function resolveArchitectTerminal(value: string, project: string, orca: string, run: Run): Promise<string> {
   if (!value.startsWith(TITLE)) return value;
   const title = value.slice(TITLE.length);
   const listed = JSON.parse(await run(orca, ['terminal', 'list', '--json'], project));
   const terminals: any[] = listed?.result?.terminals ?? [];
   const path = resolve(project);
-  const matches = terminals.filter(t => t.title === title && typeof t.worktreePath === 'string' && resolve(t.worktreePath) === path);
+  const inProject = (t: any) => typeof t.worktreePath === 'string' && resolve(t.worktreePath) === path;
+  let matches = terminals.filter(t => t.title === title && inProject(t));
+  if (matches.length === 0) {
+    matches = [];
+    for (const terminal of terminals.filter(inProject)) {
+      try {
+        const shown = JSON.parse(await run(orca, ['terminal', 'show', '--terminal', terminal.handle, '--json'], project));
+        if (shown?.result?.terminal?.title === title) matches.push(terminal);
+      } catch {
+        // A terminal can close between list and show; it is not a match.
+      }
+    }
+  }
   if (matches.length !== 1) {
     throw new Error(`ORCH_ARCHITECT_TERMINAL title:${title}: ${matches.length} terminals in ${path} have that title; expected exactly one.`);
   }
