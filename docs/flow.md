@@ -294,8 +294,10 @@ dry-run output, REST cost): [runner.md](runner.md#merge-trains).
   is red on this `main`", queues one `train-red` notice, and every member falls
   back to the per-PR path until a head or `main` change makes the train stale.
   There is no bisection and no automatic retry.
-- **After landing** the runner starts one adoption session
-  (`ses_orch_train_<train sha7>`, merge model) in the operator checkout. Its
+- **After landing** the runner starts an adoption session
+  (`ses_orch_train_<train sha7>`, merge model) in the operator checkout. After a
+  usage limit the next tick starts attempt `_k` on merge model k, while entries
+  remain; the notice, branch deletion and completion check read the last attempt. Its
   prompt binds `MERGE_SHA` to the train SHA and lists every member PR, head,
   Issue, and worktree; it adopts `main` at the train SHA and cleans every
   member worktree by `merge-with-local-adoption`. It merges nothing.

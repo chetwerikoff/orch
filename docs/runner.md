@@ -46,9 +46,8 @@ There is no runner state file.
   - `ORCH_WORKER_MODEL`: the `start` model when `--model` is absent.
   - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
     failed on a usage limit; the orchestrator relaunches with it.
-  - `ORCH_MERGE_MODELS`: comma-separated, tried in order for the merge agent. The
-    merge-train adoption session uses the first entry with no fallback and stays
-    OpenCode-only, so `tick` rejects an `anthropic/` first entry.
+  - `ORCH_MERGE_MODELS`: comma-separated, tried in order for the merge agent and
+    for the merge-train adoption session.
   - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
   - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit.
   - `ORCH_REVIEW_THIRD_MODEL`: the third T3 spec reviewer; read only when a T3
@@ -836,7 +835,8 @@ train state file: branch names are the state.
   stays. Landed trains complete idempotently: close open member Issues, start
   `ses_<key>_train_<sha7>` (merge model) with the `merge-with-local-adoption`
   skill and an Orca terminal — re-prompting it if it exists but was never
-  prompted — and delete the branch only after that session
+  prompted, and after a usage limit starting attempt `_k` on merge model k while
+  entries remain — and delete the branch only after the last attempt
   stops and every member still listed with `orch:active` reads `merged_at`.
 - **Push credential.** The landing push uses the credential helper configured
   for the operator checkout (`gh auth git-credential`). A train with a member
