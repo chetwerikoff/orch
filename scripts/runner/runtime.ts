@@ -87,6 +87,8 @@ export class Runner {
   // Per tick: the project's active merge run, and whether main has the merge steps.
   merging?: { issue?: number; train?: string };
   steps?: Promise<boolean>;
+  main?: string; // origin's main as this tick listed it
+  dryRun = false;
   constructor(cwd: string, env: Record<string, string | undefined>, run: Run = runCommand, print = console.log, read: ReadTranscript = readTranscript, list: ListChats = listChats) {
     this.cwd = cwd; this.env = env; this.run = run; this.print = print;
     this.readTranscript = read;
@@ -359,8 +361,20 @@ export class Runner {
     return { active, sessions: (await this.sessions(operator)).map(s => ({ ...s, active: Boolean(active[s.id]) })) };
   }
   // A project opts in to the scripted merge with this executable on main (docs/runner.md#merge-run).
+  // Read at the live main: a stale tracking ref would choose the agent for a project that opted in.
   mergeSteps(): Promise<boolean> {
-    return this.steps ??= this.git(['ls-tree', '--full-tree', 'refs/remotes/origin/main', '--', MERGE_STEPS]).then(entry => entry.startsWith('100755 blob '));
+    return this.steps ??= (async () => {
+      this.main ??= parseTrains(await this.git(['ls-remote', 'origin', 'refs/heads/main'])).main;
+      if (!this.main) throw new Error('git ls-remote listed no refs/heads/main; inspect the remote before a merge.');
+      let main = this.main;
+      if (!await this.git(['cat-file', '-e', `${main}^{commit}`]).then(() => true, () => false)) {
+        if (this.dryRun) {
+          this.print(`merge steps unverified: main ${main} is not local; reading the last fetched main (dry-run)`);
+          main = 'refs/remotes/origin/main';
+        } else await this.git(['fetch', 'origin', 'main']);
+      }
+      return (await this.git(['ls-tree', '--full-tree', main, '--', MERGE_STEPS])).startsWith('100755 blob ');
+    })();
   }
   // A running merge or train-adoption agent of this project. A Claude unit's description holds its prompt.
   async activeMergeAgent(): Promise<string | undefined> {
@@ -477,6 +491,7 @@ export class Runner {
     return Boolean(failure?.limit) && prompted.length < mergeModels(this.env).length;
   }
   async tick(dryRun: boolean, now = Date.now()) {
+    this.dryRun = dryRun;
     tickModels(this.env);
     this.orchestratorModel();
     const { key } = await this.identity();
@@ -506,12 +521,16 @@ export class Runner {
       catch (error) { failIssue(0, error); }
     }
     // The run is read before the facts it changes: once it reads inactive, they show all it did.
-    this.steps = undefined;
+    this.steps = undefined; this.main = undefined;
     this.merging = scheduled || localTrees.length ? await activeRun(this.run, key) : undefined;
     const { active, sessions: operatorSessions } = scheduled || localTrees.length ? await this.operatorSessions(operator.path) : { active: {}, sessions: [] };
     const issues = scheduled ? (await this.pages(`${this.repos}/issues?state=all&labels=orch%3Aactive`)).filter(i => !i.pull_request) : [];
     // Train branch names are the only train state; read them before any Issue refresh.
-    const readRefs = async () => parseTrains(await this.run('git', ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/orch/train/*'], this.cwd));
+    const readRefs = async () => {
+      const found = parseTrains(await this.run('git', ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/orch/train/*'], this.cwd));
+      this.main = found.main;
+      return found;
+    };
     let refs = scheduled ? await readRefs() : undefined;
     const finishTick = (): FinishTick => ({ dryRun, scheduled, refs, localTrees, operator: operator.path, operatorSessions });
     // A closed Issue still labelled orch:active has only its cleanup left: no local facts are read for it.
@@ -1055,8 +1074,11 @@ export class Runner {
     if (session && (state!.active || !(await this.stoppedSessions([session])).length)) return;
     if (steps) {
       const heads = (await this.trainChain(train))?.heads;
-      if (await this.runDue(attempts)) for (const n of train.members) {
-        if (await this.cleanupLeft(n, heads?.get(n), t.localTrees)) return this.startMergeRun({ train: train.name }, train.sha, t.operator, t.dryRun);
+      if (await this.runDue(attempts)) {
+        // Not adopted yet; a train SHA git cannot find here is not adopted either.
+        let left = !await this.isAncestor(train.sha, 'refs/heads/main').catch(() => false);
+        for (const n of train.members) left = await this.cleanupLeft(n, heads?.get(n), t.localTrees) || left;
+        if (left) return this.startMergeRun({ train: train.name }, train.sha, t.operator, t.dryRun);
       }
     }
     // A session that exists but was never prompted (a crash between create and

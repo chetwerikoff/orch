@@ -811,7 +811,9 @@ systemctl --user enable --now orch-architect-weekly@AppliedIn.timer
 ## Merge run
 
 A project opts in to the scripted merge with one tracked executable on `main`,
-`scripts/orch-merge-steps`. Without it the merge agent does the whole merge.
+`scripts/orch-merge-steps`. Without it the merge agent does the whole merge. The tick
+reads it at the live `main` and fetches that commit when it is not local; a dry run
+fetches nothing and prints `merge steps unverified` instead.
 `merge-run.ts` owns the steps; `tick` only starts them:
 
 - **Unit.** `orch-merge-<key>`, a transient user unit in the operator checkout that
@@ -829,24 +831,28 @@ A project opts in to the scripted merge with one tracked executable on `main`,
   with its cwd inside, `cleanup`, `orca worktree rm`, and the local and remote branch
   deleted only at the landed head. The landed head is the second parent of the merge
   commit. Nothing is forced, reset, stashed or cleaned in the operator checkout or a
-  worker worktree.
+  worker worktree, and the fast-forward does not overwrite an ignored file. The merge
+  commit message names the `main` that `pre-merge` checked (`Orch-pre-merge-main`), so
+  a run that finds the PR merged makes the same first-parent check. A train member's PR
+  head and branch are read again before `cleanup` and before each removal.
 - **End without a merge.** A PR that is not ready, or a head or `main` that moved, is
   not a failure: the run ends and a later tick decides again.
 - **Failed step.** The run starts the merge agent (for a train, the adoption agent)
-  with the step, the completed steps and the last 4 KB of output. Before the merge the
+  with the step, its error, the completed steps and the last 4 KB of output. Before the merge the
   prompt forbids merging until `pre-merge` passes for that head and the current `main`.
   After a usage limit of that agent the tick starts a run, and the next
   `ORCH_MERGE_MODELS` entry starts only if a step fails again. A session created
   without its prompt counts as no agent and is prompted by the next failure.
 - **Resume.** Every step may be repeated. A merged PR whose Issue has `orch:active`
   gets another run while its worktree, or its local or remote branch at the landed
-  head, exists; a branch that moved is preserved and named in the journal. When
+  head, exists, and a landed train also while the operator `main` lacks it; a branch that moved is preserved and named in the journal. When
   nothing is left, or the agent stopped without a next model, the label goes. A run
   that cannot start its agent exits nonzero in the unit journal, and a later tick
   starts it again.
 
 `scripts/orch-merge-steps` belongs to the project. It runs in the operator checkout
-with the environment of the run:
+with the environment of the run. When the operator has a local edit of the file, the
+edit stays and the committed version runs from a temporary checkout:
 
 | Call | When | Version |
 | --- | --- | --- |

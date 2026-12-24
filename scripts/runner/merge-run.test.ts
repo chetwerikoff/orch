@@ -55,10 +55,10 @@ function world(count = 1, { steps = true } = {}) {
   const units = new Map<string, { description: string; args: string[] }>();
   const hooks: { mergeRefused?: () => void; beforeMerge?: () => void; kill?: (file: string, args: string[]) => boolean; noMergedAt?: boolean } = {};
   let killed = false;
-  const mergeOnOrigin = (n: number, first?: string) => {
+  const mergeOnOrigin = (n: number, first?: string, text = '') => {
     const head = prs.get(n)!.head.sha, main = first ?? git(origin, 'rev-parse', 'main');
     const tree = git(operator, 'merge-tree', '--write-tree', main, head).split('\n')[0];
-    const sha = git(operator, 'commit-tree', tree, '-p', main, '-p', head, '-m', `Merge ${n}`);
+    const sha = git(operator, 'commit-tree', tree, '-p', main, '-p', head, '-m', `Merge ${n}`, '-m', text);
     return sha;
   };
   const fail = (tag: string): never => { throw Object.assign(new Error(tag), { stdout: JSON.stringify({ _tag: tag }) }); };
@@ -109,10 +109,10 @@ function world(count = 1, { steps = true } = {}) {
     }
     if (file === 'gh' && args[0] === 'pr') {
       const n = Number(args[2]) - 100, pr = prs.get(n)!;
-      assert.deepEqual(args.slice(3), ['--repo', 'chetwerikoff/orch', '--merge', '--match-head-commit', pr.head.sha]);
+      assert.deepEqual(args.slice(3, -1), ['--repo', 'chetwerikoff/orch', '--merge', '--match-head-commit', pr.head.sha, '--body']);
       hooks.beforeMerge?.();
       if (hooks.mergeRefused) { hooks.mergeRefused(); throw new Error('GraphQL: refused by a ruleset'); }
-      const sha = mergeOnOrigin(n);
+      const sha = mergeOnOrigin(n, undefined, args.at(-1));
       git(operator, 'push', '-q', 'origin', `${sha}:refs/heads/main`);
       Object.assign(pr, { merged_at: '2026-12-24T00:00:00Z', merge_commit_sha: sha, state: 'closed' });
       merges.push(sha);
@@ -247,17 +247,15 @@ for (const [step, last, merged, arrange] of failures) scenario(`merge run: a fai
   assert.deepEqual(w.agents(), [session(w)]); kept(w); assert.ok(w.labelled());
   // A usage limit: a run repeats the steps, and the next model gets the current failure.
   w.stop(session(w), true);
-  if (step !== 'merge read-back') {
-    await w.tick(); assert.ok(w.unit(), w.output.join('\n')); assert.equal(w.agents().length, 1);
-    await w.drive();
-    assert.deepEqual(w.agents(), [session(w), session(w, 2)]);
-    assert.ok(w.text(session(w, 2)).includes(`stopped at the step "${step}"`));
-    assert.equal(/Do not merge until `pre-merge` passes/.test(w.text(session(w, 2))), !merged);
-    assert.equal(w.merges.length, merged ? 1 : 0); kept(w);
-    // The list is exhausted: a merged Issue finishes as today, with its work preserved.
-    w.stop(session(w, 2), true);
-    if (merged) { await w.tick(); assert.ok(!w.labelled()); assert.equal(w.unit(), undefined); kept(w); }
-  }
+  await w.tick(); assert.ok(w.unit(), w.output.join('\n')); assert.equal(w.agents().length, 1);
+  await w.drive();
+  assert.deepEqual(w.agents(), [session(w), session(w, 2)]);
+  assert.ok(w.text(session(w, 2)).includes(`stopped at the step "${step}"`));
+  assert.equal(/Do not merge until `pre-merge` passes/.test(w.text(session(w, 2))), !merged);
+  assert.equal(w.merges.length, merged ? 1 : 0); kept(w);
+  // The list is exhausted: a merged Issue finishes as today, with its work preserved.
+  w.stop(session(w, 2), true);
+  if (merged) { await w.tick(); assert.ok(!w.labelled()); assert.equal(w.unit(), undefined); kept(w); }
 });
 
 scenario('merge run: the agent of a failed pre-merge gets the last 4 KB of output', async w => {
@@ -274,6 +272,48 @@ scenario('merge run: pre-merge comes from main, adopt from the merged main', asy
   await w.tick(); await w.drive();
   assert.deepEqual(w.steps().map(s => s.slice(0, 2).join(' ')), ['v1 pre-merge', 'v2 adopt', 'v2 cleanup']);
 });
+
+scenario('merge run: an ignored operator file in the way survives and is a failed step', async w => {
+  const tree = w.trees.get(1)!;
+  w.prs.get(1)!.head.sha = w.commit(tree, 'local.env', 'from the PR\n'); w.git(tree, 'push', '-q', 'origin', 'orch/1');
+  writeFileSync(join(w.operator, '.git', 'info', 'exclude'), 'local.env\n');
+  writeFileSync(join(w.operator, 'local.env'), 'operator\n');
+  await w.tick(); await w.drive();
+  assert.equal(readFileSync(join(w.operator, 'local.env'), 'utf8'), 'operator\n');
+  assert.match(w.text(session(w)), /step "fast-forward main"/); kept(w);
+});
+
+scenario('merge run: a local edit of the executable is kept and not run', async w => {
+  writeFileSync(join(w.operator, STEPS), stepsFile('edited'));
+  await w.tick(); await w.drive();
+  assert.deepEqual(w.steps().map(s => s.slice(0, 2).join(' ')), ['v1 pre-merge', 'v1 adopt', 'v1 cleanup']);
+  assert.equal(readFileSync(join(w.operator, STEPS), 'utf8'), stepsFile('edited'));
+  assert.equal(w.git(w.operator, 'worktree', 'list').split('\n').length, 1); clean(w); assert.deepEqual(w.agents(), []);
+});
+
+scenario('merge run: the prompt keeps the reason when the output is longer than 4 KB', async w => {
+  w.commit(w.operator, STEPS, '#!/bin/sh\nhead -c 9000 /dev/zero | tr "\\0" x\nexit 7\n'); w.git(w.operator, 'push', '-q', 'origin', 'main');
+  await w.tick(); await w.drive();
+  const text = w.text(session(w));
+  assert.match(text, /stopped at the step "pre-merge" \([^\n]*exit 7[^\n]*\)/); assert.match(text, /x{4096}$/);
+});
+
+// Another clone moves main; the operator's tracking ref stays stale.
+function pushElsewhere(w: World, change: (clone: string) => void) {
+  const clone = join(w.root, 'elsewhere');
+  w.git(w.root, 'clone', '-q', w.origin, clone);
+  w.git(clone, 'config', 'user.name', 'test'); w.git(clone, 'config', 'user.email', 'test@example.invalid');
+  change(clone); w.git(clone, 'push', '-q', 'origin', 'main');
+}
+scenario('merge run: the opt-in is read at the live main, not at a stale tracking ref', async w => {
+  pushElsewhere(w, clone => { mkdirSync(join(clone, 'scripts'), { recursive: true }); writeFileSync(join(clone, STEPS), stepsFile('v1')); chmodSync(join(clone, STEPS), 0o755); w.commit(clone, 'x.txt', 'x'); });
+  const tracked = w.git(w.operator, 'rev-parse', 'origin/main');
+  await w.tick(true);
+  assert.match(w.output.join('\n'), new RegExp(`merge steps unverified: main ${w.main()} is not local`));
+  assert.equal(w.git(w.operator, 'rev-parse', 'origin/main'), tracked);
+  await w.tick();
+  assert.ok(w.unit()); assert.deepEqual(w.agents(), []);
+}, 1, { steps: false });
 
 for (const [what, arrange] of Object.entries({
   'main moves during pre-merge': (w: World) => { w.io.step = async () => { const sha = w.git(w.operator, 'commit-tree', `${w.base}^{tree}`, '-p', w.base, '-m', 'x'); w.git(w.operator, 'push', '-q', 'origin', `${sha}:refs/heads/main`); }; },
@@ -436,6 +476,28 @@ scenario('merge run: a member pushed after landing keeps its worktree and branch
   assert.deepEqual(w.agents(), [train.session]);
   assert.match(w.text(train.session), /step "member read-back #2"/);
   kept(w, 2); assert.equal(w.remote(2), w.head(2));
+}, 2);
+
+scenario('merge run: a member pushed while the cleanup hook runs keeps its worktree and branches', async w => {
+  const train = land(w), { step } = w.io, tree = w.trees.get(1)!;
+  w.io.step = async (...a) => {
+    await step(...a);
+    // The branch moved; the PR and the worktree still show the landed head.
+    if (a[1][0] === 'cleanup') w.git(w.operator, 'push', '-q', 'origin', `${w.git(w.operator, 'commit-tree', `${w.head()}^{tree}`, '-p', w.head(), '-m', 'later')}:refs/heads/orch/1`);
+  };
+  await w.tick(); await w.drive();
+  assert.match(w.text(train.session), /step "remove worktree #1"[^\n]*but the train landed/);
+  assert.ok(existsSync(tree)); kept(w, 1); kept(w, 2);
+}, 2);
+
+scenario('merge run: a landed train without member worktrees or branches is still adopted', async w => {
+  const train = land(w); readsMerged(w, train.tip);
+  for (const n of [1, 2]) { w.git(w.operator, 'worktree', 'remove', w.trees.get(n)!); w.git(w.operator, 'branch', '-qD', `orch/${n}`); w.git(w.operator, 'push', '-q', 'origin', `:refs/heads/orch/${n}`); }
+  await w.tick(); assert.ok(w.unit(), w.output.join('\n')); assert.ok(train.branch());
+  await w.drive();
+  assert.equal(w.git(w.operator, 'rev-parse', 'HEAD'), train.tip);
+  assert.deepEqual(w.steps().map(s => s[1]), ['adopt']);
+  await w.tick(); assert.ok(!train.branch()); assert.equal(w.unit(), undefined); assert.deepEqual(w.agents(), []);
 }, 2);
 
 test('project step: output tail, exit status, timeout of the whole group, and a process left behind', async () => {
