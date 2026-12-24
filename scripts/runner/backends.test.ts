@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ClaudeBackend, V2Backend, claudeUUID, v2UsageLimit, transcriptLimit } from './backends.ts';
+import { ClaudeBackend, V2Backend, claudeUUID, idleFailure, v2UsageLimit, transcriptLimit } from './backends.ts';
 import type { Transcript } from './backends.ts';
 import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
@@ -328,11 +328,24 @@ test('a Claude transcript ending in the rate_limit API error before metadata ent
   assert.equal(await facts([user('start'), { ...error, error: 'authentication_failed' }]), 'ses_orch_1 idle since 12345; failed authentication_failed');
 });
 
-test('v2UsageLimit counts provider.quota and provider.go-limit, not other provider errors', () => {
+test('v2UsageLimit counts provider.quota, provider.go-limit and provider.rate-limit, not other provider errors', () => {
   assert.equal(v2UsageLimit('provider.quota'), true);
   assert.equal(v2UsageLimit('provider.go-limit'), true);
+  assert.equal(v2UsageLimit('provider.rate-limit'), true);
+  assert.equal(v2UsageLimit('provider.invalid-request'), false);
   assert.equal(v2UsageLimit('provider.timeout'), false);
   assert.equal(v2UsageLimit(undefined), false);
+});
+
+test('idleFailure treats exhausted provider credits as a usage limit, not other invalid-request messages', () => {
+  const message = 'You have insufficient credits to make this request. Please purchase more credits to continue using the service.';
+  const idle = (error: any) => ({ id: 'idle_1', type: 'idle', outcome: 'failed', error, time: { created: 1 } });
+  assert.deepEqual(idleFailure(idle({ type: 'provider.invalid-request', message })), { reason: 'provider.invalid-request', limit: true });
+  assert.equal(idleFailure(idle({ type: 'provider.invalid-request', message: message.toUpperCase() }))?.limit, true);
+  assert.deepEqual(idleFailure(idle({ type: 'provider.invalid-request', message: 'another message' })), { reason: 'provider.invalid-request', limit: false });
+  assert.equal(idleFailure(idle({ type: 'other.invalid-request', message }))?.limit, false);
+  assert.equal(idleFailure(idle({ message }))?.limit, false);
+  assert.equal(idleFailure({ type: 'idle', outcome: 'completed', error: { type: 'provider.invalid-request', message } }), undefined);
 });
 
 test('Claude step start is the newest runner prompt entry, also when a say is newest', async () => {

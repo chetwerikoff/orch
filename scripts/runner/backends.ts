@@ -26,13 +26,17 @@ export interface WorkerBackend {
   stopCommand(): Promise<string>;
 }
 type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[]) => Promise<any>;
-// A V2 usage limit is a failed idle whose error type is `provider.<...>limit...` or `provider.quota`.
-export const v2UsageLimit = (type: unknown) => typeof type === 'string' && type.startsWith('provider.') && (type.includes('limit') || type === 'provider.quota');
+// A V2 usage limit is a failed idle whose error type is `provider.<...>limit...` or `provider.quota`,
+// or whose `provider.`-prefixed error message reports exhausted credits (CommandCode's HTTP 400).
+const providerErrorType = (type: unknown): type is string => typeof type === 'string' && type.startsWith('provider.');
+export const v2UsageLimit = (type: unknown) => providerErrorType(type) && (type.includes('limit') || type === 'provider.quota');
 // The failure of one idle message: undefined unless it is a failed idle.
 export function idleFailure(m: any): Failure | undefined {
   if (m?.type !== 'idle' || m.outcome !== 'failed') return;
   const type = typeof m.error === 'string' ? m.error : m.error?.type;
-  return { reason: type ?? m.error?.message ?? 'unknown', limit: v2UsageLimit(type) };
+  const message = typeof m.error === 'string' ? m.error : m.error?.message;
+  const credits = providerErrorType(type) && typeof message === 'string' && /insufficient credits/i.test(message);
+  return { reason: type ?? m.error?.message ?? 'unknown', limit: v2UsageLimit(type) || credits };
 }
 // OpenCode 2.5.1 resets a V2 session's variant to `default` when the TUI attaches
 // shortly after terminal create returns; poll for that reset for about 10 seconds.
