@@ -9,3 +9,4 @@ import './bootstrap.test.ts';
 import './train.test.ts';
 import './architect-terminal.test.ts';
 import './panes.test.ts';
+import './merge-run.test.ts';

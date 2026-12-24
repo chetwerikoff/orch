@@ -101,7 +101,8 @@ See [recipes and rationale](docs/coworker-delegation.md).
 | GPT reviewer | `ORCH_REVIEW_GPT_MODEL`; after a usage limit `ORCH_REVIEW_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent, any other provider on OpenCode V2 (`opencode2`) | Fresh session per review; spec and PR review. |
 | Editor | Claude Code, Opus medium (T3: high) | Fresh session; decides and applies reviewer findings. |
 | Worker | T1/T2 `ORCH_WORKER_MODEL`, T3 `ORCH_WORKER_T3_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; another model needs `start --model ... --reason`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
-| Merge agent | Fresh agent on `main`, models `ORCH_MERGE_MODELS` in order | Merges, adopts locally, removes the worker worktree. |
+| Merge run | Script | Merges, adopts locally, removes the worker worktree ([runner](docs/runner.md#merge-run)). |
+| Merge agent | Fresh agent on `main`, models `ORCH_MERGE_MODELS` in order | Takes over a failed step of the merge run; does the whole merge in a project without `scripts/orch-merge-steps`. |
 | Orchestrator | `ORCH_ORCHESTRATOR_MODEL`: `cursor/<model>` on Cursor Agent, `anthropic/<model>[#<effort>]` on Claude Code, any other provider on OpenCode V2 (`opencode2`) | Queue, escalations, runner notices about stuck workers ([prompt](prompts/orchestrator.md)). |
 | Runner | Script | Drives every deterministic post-worker transition. |
 
@@ -133,8 +134,8 @@ marking the PR ready, end the turn instead of polling CI, review, or smoke; the
 runner prompts the next step.
 
 Workers do not merge on implementation completion. Merge requires a direct user
-instruction, the fresh merge agent started by the runner on READY, or the
-runner's merge-train landing ([flow](docs/flow.md)). Bind the
+instruction, the runner's merge run on READY, the fresh merge agent that the run or the
+runner started, or the runner's merge-train landing ([flow](docs/flow.md)). Bind the
 action to the exact PR/head and reread current readiness before merging; unexpected
 drift returns to the runner's flow. Authorization never makes failed checks pass.
 Report GitHub merge, operator-checkout adoption, local activation, and exact

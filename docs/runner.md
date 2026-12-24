@@ -49,7 +49,7 @@ There is no runner state file.
   - `ORCH_WORKER_FALLBACK_MODEL`: named in the `stopped` notice of a worker that
     failed on a usage limit; the orchestrator relaunches with it and a `--reason`.
   - `ORCH_MERGE_MODELS`: comma-separated, tried in order for the merge agent and
-    for the merge-train adoption session.
+    for the merge-train adoption session; with [merge steps](#merge-run) they start only on a failed step.
   - `ORCH_REVIEW_GPT_MODEL`: the GPT reviewer, and the model of its review session.
   - `ORCH_REVIEW_FALLBACK_MODEL`: the GPT reviewer after a usage limit.
   - `ORCH_REVIEW_THIRD_MODEL`: the third T3 spec reviewer; read only when a T3
@@ -808,6 +808,63 @@ systemctl --user enable --now orch-architect-weekly@LeoPoker.timer
 systemctl --user enable --now orch-architect-weekly@AppliedIn.timer
 ```
 
+## Merge run
+
+A project opts in to the scripted merge with one tracked executable on `main`,
+`scripts/orch-merge-steps`. Without it the merge agent does the whole merge. The tick
+reads it at the live `main` and fetches that commit when it is not local; a dry run
+fetches nothing and prints `merge steps unverified` instead.
+`merge-run.ts` owns the steps; `tick` only starts them:
+
+- **Unit.** `orch-merge-<key>`, a transient user unit in the operator checkout that
+  runs `cli.ts merge-run <N | train branch> <head>`. The fixed name allows one run per
+  project. Its description names the Issue or train and is the only "in progress"
+  fact. `PATH`, `ORCA_CLI_COMMAND`, `OPENCODE_DB` and every `ORCH_*` variable of the
+  tick are passed by name. Journal: `journalctl --user -u orch-merge-<key>`.
+- **Start.** Only on a scheduled tick, and only while no run and no merge or
+  train-adoption agent of the project is active; otherwise the tick prints
+  `merge run waits: ...`. An active run counts as the active merge session of its PR.
+- **Steps.** Readiness (the tick's own decision on facts read again, and no worker in a
+  turn); `pre-merge`; `main` and head read again; merge bound to the head; read-back;
+  fast-forward of the operator checkout; `adopt`; then for the worktree: no active
+  worker session, clean, no commit outside the landed head, panes closed, no process
+  with its cwd inside, `cleanup`, `orca worktree rm`, and the local and remote branch
+  deleted only at the landed head. The landed head is the second parent of the merge
+  commit. Nothing is forced, reset, stashed or cleaned in the operator checkout or a
+  worker worktree, and the fast-forward does not overwrite an ignored file. The merge
+  commit message names the `main` that `pre-merge` checked (`Orch-pre-merge-main`), so
+  a run that finds the PR merged makes the same first-parent check. A train member's PR
+  head and branch are read again before `cleanup` and before each removal.
+- **End without a merge.** A PR that is not ready, or a head or `main` that moved, is
+  not a failure: the run ends and a later tick decides again.
+- **Failed step.** The run starts the merge agent (for a train, the adoption agent)
+  with the step, its error, the completed steps and the last 4 KB of output. Before the merge the
+  prompt forbids merging until `pre-merge` passes for that head and the current `main`.
+  After a usage limit of that agent the tick starts a run, and the next
+  `ORCH_MERGE_MODELS` entry starts only if a step fails again. A session created
+  without its prompt counts as no agent and is prompted by the next failure.
+- **Resume.** Every step may be repeated. A merged PR whose Issue has `orch:active`
+  gets another run while its worktree, or its local or remote branch at the landed
+  head, exists, and a landed train also while the operator `main` lacks it; a branch that moved is preserved and named in the journal. When
+  nothing is left, or the agent stopped without a next model, the label goes. A run
+  that cannot start its agent exits nonzero in the unit journal, and a later tick
+  starts it again.
+
+`scripts/orch-merge-steps` belongs to the project. It runs in the operator checkout
+with the environment of the run. When the operator has a local edit of the file, the
+edit stays and the committed version runs from a temporary checkout:
+
+| Call | When | Version |
+| --- | --- | --- |
+| `pre-merge <merge tree dir>` | before the merge; the directory is a temporary checkout of `main` merged with the exact head | the `main` it checks, never the PR |
+| `adopt <old main sha> <new main sha>` | after the fast-forward; first parent and SHA of the merge commit, or base and SHA of the train | the merged `main` |
+| `cleanup <worktree path>` | before the worktree is removed | the merged `main` |
+
+Exit 0 means done. Any other exit, or no exit within 30 minutes, is a failed step.
+Each call must tolerate being repeated, exit 0 for a call it does not need, and print
+no secrets: its output goes to the journal and to the agent. Processes it leaves
+behind end with the unit, so start services through their service manager.
+
 ## Merge trains
 
 The runner implements [the merge-train flow](flow.md#merge-train). There is no
@@ -845,7 +902,8 @@ train state file: branch names are the state.
   `origin/main` with `git ls-remote` (never push stderr): a main at or past the
   train means landed; a main different from the base deletes the train (the
   next scheduled tick rebuilds); anything else is a runner error and the train
-  stays. Landed trains complete idempotently: close open member Issues, start
+  stays. Landed trains complete idempotently: close open member Issues, start the
+  [merge run](#merge-run), or without merge steps
   `ses_<key>_train_<sha7>` (merge model) with the `merge-with-local-adoption`
   skill and an Orca terminal — re-prompting it if it exists but was never
   prompted, and after a usage limit starting attempt `_k` on merge model k while
@@ -880,7 +938,7 @@ for the last attempt by the same test.
 | --- | --- |
 | `start`, after the new worker's pane opens | the Issue's earlier workers |
 | next merge or train-adoption attempt opens its pane | the attempt it replaces |
-| merged PR whose Issue still has `orch:active` (closed Issue, or the `finish` action) | every merge attempt for the merged head, once the last has stopped; until then `orch:active` stays |
+| merged PR whose Issue still has `orch:active` (closed Issue, or the `finish` action) | every merge attempt for the merged head, once the last has stopped; until then, and while a [merge run](#merge-run) is due or active, `orch:active` stays |
 | train finished, before its branch is deleted | every adoption attempt |
 
 `tick --dry-run` prints `would close pane ...` and closes nothing. A missing
@@ -929,6 +987,7 @@ other outage, or a failing fallback, is a reviewer outage as above.
 
 A merge agent that stopped on a usage limit is replaced for the same head by the
 next `ORCH_MERGE_MODELS` entry (session `ses_<key>_<N>_merge_<sha7>_<k>`, k >= 2);
+with [merge steps](#merge-run) a run repeats the steps first;
 a non-limit stop or the end of the list escalates.
 
 ### Orchestrator notices
@@ -994,7 +1053,8 @@ adds `orch:escalated`, then removes `orch:active`. Inspect the Issue and session
 resolve the cause, and let the orchestrator explicitly call `start <N>` when appropriate.
 
 No merge, cleanup, timer installation, or operator-checkout adoption happens
-merely by installing these files. The merge agent owns adoption and cleanup.
+merely by installing these files. The [merge run](#merge-run), or the merge agent it or
+the tick started, owns adoption and cleanup.
 
 Worker inability is not a runner-detected escalation. A worker asks or stops;
 the runner sends the corresponding notice. The orchestrator decides whether to

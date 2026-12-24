@@ -33,7 +33,7 @@ SMOKE     --fail (1st)-->                       FIXING
 SMOKE     --fail (2nd)-->                       ESCALATED
 SMOKE     --BLOCKED (not previously escalated)--> ESCALATED
 FIXING    --new head pushed-->                  CI
-READY     --runner starts merge agent-->        MERGED
+READY     --merge run (agent on a failed step)--> MERGED
 READY     --behind / conflict-->                FIXING
 READY     --orch:merge-gate, no release for head--> HELD   (notify orchestrator once per head)
 READY     --blocking decline unsettled-->       HELD   (architect wake once per basis; no notice)
@@ -93,15 +93,19 @@ any       --running, step clock 120m/240m-->     architect wake
 - **PR reviewers per tier:** T1 and T2 get the GPT reviewer; T3 gets the GPT and
   Opus reviewers in parallel, independent of each other.
   Reviewers use [`prompts/pr-review.md`](../prompts/pr-review.md).
-- **Merge:** on READY the runner starts a fresh merge agent. It merges the PR
+- **Merge:** on READY a scheduled tick starts the
+  [merge run](runner.md#merge-run), a script. It merges the PR
   with a merge commit (`gh pr merge --merge`, never squash or rebase),
-  adopts the merged `main` in the operator checkout, applies any local adoption
-  steps, and removes the worker's worktree. After the merge, `orch:active` stays
-  until the last merge attempt has stopped
-  ([panes](runner.md#panes)). With two or more ready PRs the
+  adopts the merged `main` in the operator checkout, runs the project's own
+  steps, and removes the worker's worktree and branches. A failed step starts a
+  fresh merge agent with that step and its output. In a project without
+  `scripts/orch-merge-steps` on `main` the merge agent does all of it. After the
+  merge, `orch:active` stays until nothing is left to clean up or the last merge
+  attempt has stopped ([panes](runner.md#panes)). With two or more ready PRs the
   runner lands them as one [merge train](#merge-train) instead. If the merge agent
-  stops on a provider usage limit, the runner starts the next model of
-  `ORCH_MERGE_MODELS` for the same head; any other stop escalates. A blocking
+  stops on a provider usage limit, the next model of `ORCH_MERGE_MODELS` takes
+  the same head (with merge steps, after a run that fails again); any other stop
+  before the merge escalates. A blocking
   decline holds the merge at `HELD` in place of `merge` with no orchestrator
   notice; this hold and `orch:merge-gate` are independent and both must be
   released, with the same merge-session cutoff.
@@ -121,7 +125,8 @@ any       --running, step clock 120m/240m-->     architect wake
   for the current PR head; a new head needs a new release. A
   HELD PR gets no merge agent and joins no train (it is not a train candidate;
   an existing train holding it is deleted as stale). **Cutoff:** the gate applies
-  only while no merge session exists for the head; a started session is not
+  only while no merge session exists for the head; an active merge run counts as
+  one, and a run that ended without a merge or an agent does not. A started session is not
   recalled (the operator stops it), and a stopped one escalates as usual. A HELD
   Issue keeps `orch:active` until it merges or is escalated.
 - **Reviewer outage** is retried on the next run and does not consume a round. A GPT
@@ -255,14 +260,14 @@ Same model as orchestrator-pack.
 
 Two or more ready PRs land together as one train instead of N sequential
 merge-and-update rounds: N ready PRs cost one CI run and no worker update
-turns. The runner owns the train; the only LLM step is local adoption and
-cleanup. Operational details (facts reads, branch name, notices, credentials,
+turns. The runner owns the train; an LLM acts only when adoption or cleanup needs
+an agent. Operational details (facts reads, branch name, notices, credentials,
 dry-run output, REST cost): [runner.md](runner.md#merge-trains).
 
 - **Members.** On a scheduled tick, a candidate is an open `orch:active` Issue
   whose PR would get the `merge` action if it were neither behind nor
   conflicting: CI green on its own head, review complete, smoke PASS or
-  not-applicable, not escalated, no merge session, and no pending `asks`
+  not-applicable, not escalated, no merge session or active merge run, and no pending `asks`
   request. `no-progress` and `stopped` notices do not remove a candidate.
   Members merge in ascending Issue order.
 - **Tick order.** A scheduled tick collects every Issue's facts and decisions
@@ -282,8 +287,8 @@ dry-run output, REST cost): [runner.md](runner.md#merge-trains).
   base, each merge's second parent equals that member's PR head, and every
   member is still a candidate. Otherwise it is stale and deleted. A train whose
   SHA equals `origin/main` or is an ancestor of it is landed — never stale —
-  and is completed idempotently: close member Issues, start the adoption
-  session, delete the branch last, after the session stops and every member
+  and is completed idempotently: close member Issues, start the merge run
+  or adoption session, delete the branch last, after nothing is left to clean up or the session stops, and every member
   still listed with `orch:active` reads `merged_at`. A member whose facts failed
   on the tick leaves its train unclassified: no landing, no deletion. A landed
   train still suppresses `merge` for a member only while its PR head is the head
@@ -296,7 +301,9 @@ dry-run output, REST cost): [runner.md](runner.md#merge-trains).
   is red on this `main`", queues one `train-red` notice, and every member falls
   back to the per-PR path until a head or `main` change makes the train stale.
   There is no bisection and no automatic retry.
-- **After landing** the runner starts an adoption session
+- **After landing** the [merge run](runner.md#merge-run) adopts `main` and cleans
+  up every member; no run or merge agent starts for a landed member. When a step
+  fails, or without `scripts/orch-merge-steps`, the runner starts an adoption session
   (`ses_orch_train_<train sha7>`, merge model) in the operator checkout. After a
   usage limit the next tick starts attempt `_k` on merge model k, while entries
   remain; the notice, branch deletion and completion check read the last attempt. Its

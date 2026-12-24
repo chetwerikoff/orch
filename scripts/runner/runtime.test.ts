@@ -34,6 +34,8 @@ const modelEnv = {
 const v2Model = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'medium' };
 const trustedComment = (body: string) => ({ body, user: { login: 'maintainer' }, author_association: 'OWNER' });
 const orchOrigin = 'https://github.com/chetwerikoff/orch.git';
+// Every refreshing tick reads the project's merge unit.
+const mergeUnitRead = (c: { file: string; args: string[] }) => c.file === 'systemctl' && c.args.includes('--property=Description') && c.args.at(-1)!.startsWith('orch-merge-');
 function fixture(count = 1, origin = orchOrigin) {
   const project = parseOrigin(origin.includes('github.com') ? origin : orchOrigin); // other origins only test the error path
   const key = project.key;
@@ -65,6 +67,8 @@ function fixture(count = 1, origin = orchOrigin) {
   const conflicts = new Set<string>();
   const pushes: { args: string[]; cwd?: string }[] = [];
   let opencodeRun: (() => string) | undefined;
+  const steps = { onMain: false }; // main has scripts/orch-merge-steps
+  const descriptions = new Map<string, string>();
   let pushFailure: ((args: string[]) => Error | undefined) | undefined;
   for (let n = 1; n <= count; n++) {
     issues.set(n, { number: n, state: 'open', body: issueBody, labels: [{ name: 'orch:active' }] });
@@ -101,6 +105,8 @@ function fixture(count = 1, origin = orchOrigin) {
         if (args[1] === 'remove') { heads.delete(args.at(-1)!); return ''; }
         return trees.map(t => `worktree ${t.path}\nHEAD ${t.head}\nbranch refs/heads/${t.branch}\n`).join('\n');
       }
+      if (args[0] === 'ls-tree') return steps.onMain ? `100755 blob ${sha}\tscripts/orch-merge-steps\n` : '';
+      if (args[0] === 'for-each-ref') return trees.some(t => t.branch === args.at(-1)!.slice('refs/heads/'.length)) ? `${remoteRefs.get(args.at(-1)!) ?? sha}\n` : '';
       if (args[0] === 'ls-remote') return `${[...remoteRefs].map(([ref, s]) => `${s}\t${ref}`).join('\n')}\n`;
       if (args[0] === 'fetch') return '';
       if (args[0] === 'push') {
@@ -216,11 +222,18 @@ function fixture(count = 1, origin = orchOrigin) {
       }
     }
     if (file === 'systemctl') {
+      if (args.at(-1) === 'orch-claude-*') return [...units].filter(u => u.startsWith('orch-claude-')).map(u => `Id=${u}.service\nDescription=${descriptions.get(u) ?? u}\nActiveState=active\n`).join('\n');
+      if (args.includes('--property=Description')) return `Description=${descriptions.get(args.at(-1)!) ?? args.at(-1)}\nActiveState=${units.has(args.at(-1)!) ? 'active' : 'inactive'}\n`;
       if (args[1] === 'show') return units.has(args.at(-1)!) ? 'active\n' : 'inactive\n';
       if (units.has(args.at(-1)!)) return 'active\n';
       throw Object.assign(new Error('inactive'), { stdout: 'inactive\n', code: 3 });
     }
-    if (file === 'systemd-run') { units.add(args[args.indexOf('--unit') + 1]); return ''; }
+    if (file === 'systemd-run') {
+      const unit = args[args.indexOf('--unit') + 1];
+      if (units.has(unit) && unit.startsWith('orch-merge-')) throw new Error(`Failed to start transient service unit: Unit ${unit}.service was already loaded`);
+      descriptions.set(unit, args.includes('--description') ? args[args.indexOf('--description') + 1] : `[systemd-run] ${args.slice(args.indexOf('--working-directory') + 2).join(' ').replaceAll('\n', '\\n')}`);
+      units.add(unit); return '';
+    }
     if (file === 'claude') return 'NO_FINDINGS\norch-review-complete\n';
     if (file === '/orca-cli') {
       if (args[0] === '--version') return 'orca test';
@@ -256,6 +269,7 @@ function fixture(count = 1, origin = orchOrigin) {
         return json([...issues.values()].filter(i => (!state || state === 'all' || i.state === state)
           && (!label || i.labels.some((l: any) => l.name === label))));
       }
+      if (/^commits\/[0-9a-f]{40}$/.test(path)) return json({ parents: (commits.get(path.split('/')[1])?.parents ?? []).map(sha => ({ sha })) });
       if (/^issues\/\d+$/.test(path)) {
         const issue = issues.get(Number(path.split('/')[1]));
         if (method === 'PATCH') { issue.state = fields.state ?? issue.state; return json(issue); }
@@ -286,7 +300,7 @@ function fixture(count = 1, origin = orchOrigin) {
   const runner = new Runner(main, { ...modelEnv, ORCH_WORKER_MODEL: 'openai/gpt-6.1-sol#medium', ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
   const viewers: Viewer[] = [];
   runner.listViewers = async () => viewers;
-  return { project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
+  return { steps, descriptions, project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
     commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; },
     delayTerminalReset: (polls: number) => { terminalResetPolls = polls; } };
 }
@@ -910,7 +924,7 @@ test('V2 ORCH_ORCHESTRATOR_MODEL keeps tick and say on V2; a malformed value is 
   assert.equal(await f.runner.tick(false, epoch), true);
   assert.equal(await cli(['say', 'orchestrator', 'hello'], f.runner), 0);
   assert.ok(f.calls.some(c => c.args.includes('session.prompt') && c.args.join(' ').includes('hello')));
-  assert.ok(!f.calls.some(c => ['cursor-agent', 'systemd-run', 'systemctl'].includes(c.file)));
+  assert.ok(!f.calls.some(c => !mergeUnitRead(c) && ['cursor-agent', 'systemd-run', 'systemctl'].includes(c.file)));
   const a = fixture(0); a.runner.env.ORCH_ORCHESTRATOR_MODEL = 'anthropic/';
   await assert.rejects(a.runner.tick(false, epoch), /ORCH_ORCHESTRATOR_MODEL/);
   const errors: string[] = [];
@@ -1429,6 +1443,7 @@ function cursorOrchestrator(f: ReturnType<typeof fixture>, exists = true) {
   f.runner.readTranscript = async path => transcripts.get(path);
   f.runner.listChats = async directory => directory === project && transcripts.size ? [chatID] : [];
   f.runner.run = async (file, args, cwd, input) => {
+    if (mergeUnitRead({ file, args })) return run(file, args, cwd, input);
     if (['systemctl', 'systemd-run', 'cursor-agent', 'journalctl'].includes(file)) {
       f.calls.push({ file, args, cwd, input });
       if (args[0] === '--version') return 'test';
@@ -1658,7 +1673,7 @@ test('collected Cursor failure wakes architect once from journal timestamp windo
   assert.ok(sends[0].args.includes(`orch-notify #0 orchestrator-failed ${(epoch - 60_000) * 1000} orch-cursor: Failed with result 'exit-code'.`));
   assert.ok(sends[1].args.includes(`orch-notify #0 orchestrator-failed ${epoch * 1000} orch-cursor: Failed with result 'exit-code'.`));
   assert.deepEqual(f.calls.find(c => c.file === 'journalctl')!.args, ['--user', '-u', c.unit, '--since', '@1500', '--until', '@1800', '-o', 'json']);
-  assert.ok(!f.calls.some(c => c.file === 'systemctl' || (c.file === 'opencode2' && c.args[1] === 'session.message.list')));
+  assert.ok(!f.calls.some(c => (c.file === 'systemctl' && !mergeUnitRead(c)) || (c.file === 'opencode2' && c.args[1] === 'session.message.list')));
 });
 
 test('missing Cursor orchestrator transcript fails notices instead of silently using V2', async () => {
@@ -1686,6 +1701,7 @@ function claudeOrchestrator(f: ReturnType<typeof fixture>, exists = true) {
   f.runner.readTranscript = async path => transcripts.get(path);
   f.runner.run = async (file, args, cwd, input) => {
     if (file === 'claude' && args[0] === '--version') { f.calls.push({ file, args, cwd, input }); return 'test'; }
+    if (mergeUnitRead({ file, args })) return run(file, args, cwd, input);
     if (['systemctl', 'systemd-run', 'journalctl'].includes(file)) {
       f.calls.push({ file, args, cwd, input });
       if (file === 'journalctl') return state.journal.map(e => JSON.stringify(e)).join('\n');
