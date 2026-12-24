@@ -491,6 +491,19 @@ test('merge session with no outcome and inactive once waits; second consecutive 
   assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
   assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
 });
+test('merge session with a pending ask waits for a confirmed stop before sending the asks notice', async () => {
+  const f = fixture();
+  delete f.live.ses_orch_1;
+  f.comments.set(101, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: PASS\nscenarios:\n  - pass`)]);
+  await f.runner.tick(false, epoch);
+  const merge = `ses_orch_1_merge_${sha.slice(0, 7)}`;
+  f.forms.set(merge, [{ id: 'form_merge', title: 'which base?', fields: [] }]);
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.ok(!(f.inboxes.get('ses_orchestrator') ?? []).some(m => m.id.includes('_asks_')));
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.ok((f.inboxes.get('ses_orchestrator') ?? []).some(m => m.id.includes('_asks_')));
+});
 test('tick restarts an unresponsive opencode2-service once and continues', async () => {
   const f = fixture();
   const dir = mkdtempSync(join(tmpdir(), 'orch-service-'));

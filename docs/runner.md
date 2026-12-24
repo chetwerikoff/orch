@@ -946,10 +946,10 @@ A merge agent that stopped on a usage limit is replaced for the same head by the
 next `ORCH_MERGE_MODELS` entry (session `ses_<key>_<N>_merge_<sha7>_<k>`, k >= 2);
 a non-limit stop or the end of the list escalates. For a V2 merge session, a stop
 with no recorded outcome for its last turn must hold on two consecutive ticks
-before it escalates: the first inactive tick records the last message ID in the
-session metadata (`orchStop`), and an active tick clears it. A turn with a
-recorded outcome (`succeeded`, `failed` or `interrupted`) escalates on the first
-inactive tick as before.
+before it escalates or sends a notice: the first inactive tick records the last
+message ID in the session metadata (`orchStop`), and an active tick clears it. A
+turn with a recorded outcome (`succeeded`, `failed` or `interrupted`) proceeds on
+the first inactive tick as before.
 
 ### Orchestrator notices
 

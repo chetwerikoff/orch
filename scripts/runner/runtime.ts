@@ -404,6 +404,7 @@ export class Runner {
       f.mergeNext = Boolean(f.merge.failure?.limit) && attempts.length < mergeModels(this.env).length;
       if (f.merge.active) await this.clearStopSeen(f.merge, backend, dryRun);
       else f.merge.stopHeld = await this.stopHeld(f.merge, backend, dryRun);
+      if (f.merge.stopHeld === false) f.requests = f.requests.filter(request => request.session !== f.merge!.id);
     }
     const comments = await this.pages(`${this.repos}/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
@@ -1071,8 +1072,9 @@ export class Runner {
     let prompted = true;
     if (session && stopped) prompted = await this.hasMessage(session, messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), k)));
     const nextModel = Boolean(session && stopped && prompted && state!.failure?.limit && k < models.length);
-    const held = !session || !stopped || !prompted || nextModel || await this.stopHeld(state!, backend!, t.dryRun);
-    if (session && held) for (const request of await backend!.pendingRequests()) {
+    let proceed = true;
+    if (session && stopped && prompted && !nextModel) proceed = await this.stopHeld(state!, backend!, t.dryRun);
+    if (session && proceed) for (const request of await backend!.pendingRequests()) {
       const n = notice(this.target.key, 0, 'asks', request.id, `${sessionID}: ${request.text}`);
       if (t.dryRun) { if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)'); }
       else await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
@@ -1116,7 +1118,7 @@ export class Runner {
       await start(k + 1, models[k]);
       return this.closeSessionPanes([session], t.dryRun);
     }
-    if (!held) return;
+    if (!proceed) return;
     // Only members still listed with orch:active need a merged read; the rest finished.
     const listed = train.members.filter(n => t.issues.some(i => i.number === n));
     if (listed.some(n => !t.collected.find(c => c.f.number === n)?.f.pr?.merged)) return;
