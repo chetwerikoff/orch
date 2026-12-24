@@ -20,7 +20,11 @@ rules do not settle go to the architect (duty 4).
    open with `orch:active`; a leftover worktree or branch of a closed Issue is not active
    work and never holds the queue. Start a T3 Issue with
    `--model "$ORCH_WORKER_T3_MODEL"` from `orch.env`. Start each with `node scripts/runner/cli.ts start <N>`
-   once the runner exists.
+   once the runner exists. You or an architect may start a worker on another model than
+   the tier's (a limit fallback included) only with an explicit reason: before the start,
+   post one Issue comment with both models, why the tier's model is not used, and what
+   the other one is for. No reason, no other model. In a public repository the comment
+   holds no private data.
 2. **Runner notices** (`orch-notify #<N> <kind> <key>`, queued into this session):
    - `escalated`: handle as an escalation (duty 4).
    - `held`: the Issue's PR carries `orch:merge-gate` and waits for a release at
