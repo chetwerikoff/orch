@@ -68,6 +68,21 @@ function fixture() {
   const backend = (n = name) => new ClaudeBackend(n, 'orch', directory, run, read, '/home/test');
   const runtime = (env: Record<string, string | undefined> = {}) => {
     const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli', ORCH_WORKER_MODEL: 'anthropic/sonnet#high', ...env }, run, () => {}, read);
+    runner.probeService = async () => true;
+    runner.serviceGeneration = async () => 'none';
+    runner.v2Api = async (operation, params = {}, body) => {
+      const args = ['api', operation];
+      for (const [k, v] of Object.entries(params)) args.push('--param', `${k}=${v}`);
+      if (body !== undefined) args.push('--data', JSON.stringify(body));
+      const output = await runner.run('opencode2', args, runner.cwd);
+      return output.trim() ? JSON.parse(output) : undefined;
+    };
+    runner.v2ReviewRun = async (value, input, cwd, session, file, prompt) => {
+      const args = ['run', '--session', session, '-m', value];
+      if (file !== undefined) args.push('--file', file);
+      args.push(prompt);
+      return runner.run('opencode2', args, cwd);
+    };
     runner.listViewers = async () => []; // never the host's processes
     return runner;
   };

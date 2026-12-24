@@ -60,7 +60,25 @@ function fixture() {
   };
   const backend = (n = name) => new CursorBackend(n, 'orch', directory, run, read, '/home/test', list);
   const save = (id = uuid, entries = [initial()]) => transcripts.set(`${backend().project}/${id}/${id}.jsonl`, { entries, mtime: 12345, birthtime: 1000 });
-  const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli', ORCH_WORKER_MODEL: `cursor/${model.id}` }, run, () => {}, read, list);
+  const runtime = () => {
+    const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli', ORCH_WORKER_MODEL: `cursor/${model.id}` }, run, () => {}, read, list);
+    runner.probeService = async () => true;
+    runner.serviceGeneration = async () => 'none';
+    runner.v2Api = async (operation, params = {}, body) => {
+      const args = ['api', operation];
+      for (const [k, v] of Object.entries(params)) args.push('--param', `${k}=${v}`);
+      if (body !== undefined) args.push('--data', JSON.stringify(body));
+      const output = await runner.run('opencode2', args, runner.cwd);
+      return output.trim() ? JSON.parse(output) : undefined;
+    };
+    runner.v2ReviewRun = async (value, input, cwd, session, file, prompt) => {
+      const args = ['run', '--session', session, '-m', value];
+      if (file !== undefined) args.push('--file', file);
+      args.push(prompt);
+      return runner.run('opencode2', args, cwd);
+    };
+    return runner;
+  };
   return { backend, save, runtime, calls, units, stuck, v2 };
 }
 

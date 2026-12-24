@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir, mkdir, stat, rename } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
 import type { LimitReset, Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor } from './decide.ts';
@@ -30,6 +30,96 @@ import type { ListChats } from './cursor.ts';
 export type Run = (file: string, args: string[], cwd?: string, input?: string, timeoutMs?: number) => Promise<string>;
 // systemd's own unit-failure record, e.g. `orch-claude.service: Failed with result 'exit-code'.`; its `Started …` record can quote the phrase in a prompt.
 const UNIT_FAILED = /^\S+: Failed with result '[^']+'\.?$/;
+const OPENCODE_SERVICE = 'opencode2-service';
+const SERVICE_PROBE_WINDOW_MS = 60_000;
+const SERVICE_PROBE_POLL_MS = 1000;
+const SERVICE_RESTART_WAIT_MS = 60_000;
+const SERVICE_RESTART_POLL_MS = 1000;
+const SERVICE_STOP_WAIT_MS = 5_000;
+const SERVICE_STOP_POLL_MS = 500;
+const SERVICE_RECHECK_WINDOW_MS = 60_000;
+const SERVICE_LOCK_WAIT_MS = 180_000;
+const SERVICE_LOCK_POLL_MS = 250;
+const SERVICE_LOCK_STALE_MS = 10 * 60_000;
+const V2_CALL_TIMEOUT_MS = 10 * 60_000;
+const V2_REVIEW_POLL_MS = 500;
+type OpenCodeService = { id?: string; url: string; pid: number; version?: string; password?: string };
+type V2Route = { method: string; path: string; pathParams: string[] };
+// Connect-only routes to the registered service; no client health check can start or replace it.
+const V2_ROUTES: Record<string, V2Route> = {
+  'session.list': { method: 'GET', path: '/api/session', pathParams: [] },
+  'session.active': { method: 'GET', path: '/api/session/active', pathParams: [] },
+  'session.create': { method: 'POST', path: '/api/session', pathParams: [] },
+  'session.get': { method: 'GET', path: '/api/session/:sessionID', pathParams: ['sessionID'] },
+  'session.update': { method: 'PATCH', path: '/api/session/:sessionID', pathParams: ['sessionID'] },
+  'session.switchModel': { method: 'POST', path: '/api/session/:sessionID/model', pathParams: ['sessionID'] },
+  'session.prompt': { method: 'POST', path: '/api/session/:sessionID/prompt', pathParams: ['sessionID'] },
+  'session.inbox.list': { method: 'GET', path: '/api/session/:sessionID/inbox', pathParams: ['sessionID'] },
+  'session.message.get': { method: 'GET', path: '/api/session/:sessionID/message/:messageID', pathParams: ['sessionID', 'messageID'] },
+  'session.message.list': { method: 'GET', path: '/api/session/:sessionID/message', pathParams: ['sessionID'] },
+  'session.form.list': { method: 'GET', path: '/api/session/:sessionID/form', pathParams: ['sessionID'] },
+  'session.form.cancel': { method: 'DELETE', path: '/api/session/:sessionID/form/:formID', pathParams: ['sessionID', 'formID'] },
+  'session.permission.list': { method: 'GET', path: '/api/session/:sessionID/permission', pathParams: ['sessionID'] },
+  'session.permission.reply': { method: 'POST', path: '/api/session/:sessionID/permission/:requestID/reply', pathParams: ['sessionID', 'requestID'] },
+  'experimental.session.wait': { method: 'POST', path: '/api/experimental/session/:sessionID/wait', pathParams: ['sessionID'] },
+};
+function openCodeStateHome(env: Record<string, string | undefined>): string {
+  return env.XDG_STATE_HOME || join(env.HOME ?? homedir(), '.local', 'state');
+}
+function serviceHeaders(service: OpenCodeService): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (typeof service.password === 'string') headers.authorization = `Basic ${Buffer.from(`opencode:${service.password}`).toString('base64')}`;
+  return headers;
+}
+// A stop marker is only valid for the next eligible tick: a scheduled tick may be
+// preceded by an urgent tick, while an urgent tick must follow the previous minute.
+function previousEligibleTick(markerTick: number, now: number): boolean {
+  const current = Math.floor(now / 60_000);
+  if (!Number.isFinite(markerTick) || markerTick >= current) return false;
+  return current % 5 === 0 ? current - markerTick <= 5 : current - markerTick === 1;
+}
+function assistantText(messages: any[]): string {
+  let output = '';
+  for (const message of messages) {
+    if (message?.type !== 'assistant') continue;
+    for (const part of message.content ?? []) {
+      if (part?.type !== 'text' || typeof part.text !== 'string') continue;
+      const text = part.text.trim();
+      if (text) output += `${text}\n`;
+    }
+  }
+  return output;
+}
+// The service's own registration; the client uses the same file to find or replace it.
+async function readOpenCodeService(env: Record<string, string | undefined>): Promise<OpenCodeService | undefined> {
+  const stateHome = openCodeStateHome(env);
+  try {
+    const service = JSON.parse(await readFile(join(stateHome, 'opencode', 'service.json'), 'utf8'));
+    if (!service || typeof service !== 'object' || typeof service.url !== 'string' || typeof service.pid !== 'number') return;
+    return service;
+  } catch { return; }
+}
+// Probe the registered V2 service directly, without the opencode2 client: the client
+// starts or replaces a missing/hung service as its own child, which dies with the tick.
+export async function probeOpenCodeService(env: Record<string, string | undefined>, timeoutMs = SERVICE_PROBE_WINDOW_MS): Promise<boolean> {
+  const service = await readOpenCodeService(env);
+  if (!service) return false;
+  try {
+    const response = await fetch(new URL('/api/info', service.url), { headers: serviceHeaders(service), signal: AbortSignal.timeout(Math.max(1, timeoutMs)) });
+    if (!response.ok) return false;
+    const info = await response.json();
+    if (!info || typeof info !== 'object' || info.pid !== service.pid) return false;
+    if (typeof service.version === 'string' && info.version !== service.version) return false;
+    return true;
+  } catch { return false; }
+}
+function servicePort(url: string): number | undefined {
+  try {
+    const parsed = new URL(url);
+    if (parsed.port) return Number(parsed.port);
+    return parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : undefined;
+  } catch { return; }
+}
 export const runCommand: Run = (file, args, cwd, input, timeoutMs) => new Promise((resolve, reject) => {
   let timedOut = false;
   let timer: NodeJS.Timeout | undefined;
@@ -90,6 +180,14 @@ export class Runner {
   listViewers: ListViewers = listViewers;
   listChats: ListChats;
   project?: Project;
+  now: () => number = Date.now;
+  wait: (ms: number) => Promise<unknown> = delay;
+  kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void = (pid, signal) => { process.kill(pid, signal); };
+  serviceChecked = false;
+  serviceError?: Error;
+  servicePromise?: Promise<void>;
+  serviceDryRun = false;
+  apiTimeoutMs = V2_CALL_TIMEOUT_MS;
   // Per tick: the project's active merge run, and whether main has the merge steps.
   merging?: { issue?: number; train?: string };
   steps?: Promise<boolean>;
@@ -99,6 +197,152 @@ export class Runner {
     this.cwd = cwd; this.env = env; this.run = run; this.print = print;
     this.readTranscript = read;
     this.listChats = list;
+  }
+  probeService(timeoutMs?: number) { return probeOpenCodeService(this.env, timeoutMs); }
+  async serviceGeneration(): Promise<string> {
+    const service = await readOpenCodeService(this.env);
+    if (!service) return 'none';
+    return service.id ?? `${service.pid}@${service.url}`;
+  }
+  async acquireServiceLock(): Promise<() => Promise<void>> {
+    const lock = join(openCodeStateHome(this.env), 'opencode', 'service-recovery.lock');
+    await mkdir(dirname(lock), { recursive: true });
+    const deadline = this.now() + SERVICE_LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        await mkdir(lock);
+        return async () => { await rmdir(lock).catch(() => {}); };
+      } catch (error: any) {
+        if (error?.code !== 'EEXIST') throw error;
+        let stale = false;
+        try {
+          const info = await stat(lock);
+          stale = Date.now() - info.mtimeMs > SERVICE_LOCK_STALE_MS;
+        } catch {}
+        if (stale) {
+          const stalePath = `${lock}.stale-${process.pid}-${randomUUID()}`;
+          try { await rename(lock, stalePath); await rmdir(stalePath).catch(() => {}); } catch {}
+          continue;
+        }
+        if (this.now() >= deadline) throw new Error(`OpenCode service ${OPENCODE_SERVICE} recovery lock timed out after ${SERVICE_LOCK_WAIT_MS / 1000}s.`);
+        await this.wait(Math.min(SERVICE_LOCK_POLL_MS, Math.max(1, deadline - this.now())));
+      }
+    }
+  }
+  async unitMainPid(): Promise<number | undefined> {
+    try {
+      const out = await this.run('systemctl', ['--user', 'show', '--property=MainPID', '--value', OPENCODE_SERVICE], this.cwd);
+      const pid = Number(out.trim());
+      return Number.isFinite(pid) ? pid : undefined;
+    } catch { return undefined; }
+  }
+  async portOwnerPids(port: number): Promise<number[]> {
+    let out: string;
+    try { out = await this.run('ss', ['-ltnp'], this.cwd); }
+    catch { return []; }
+    const pids = new Set<number>();
+    const portPattern = new RegExp(`:${port}(?:\\s|$)`);
+    for (const line of out.split('\n')) {
+      if (!portPattern.test(line)) continue;
+      for (const match of line.matchAll(/pid=(\d+)/g)) pids.add(Number(match[1]));
+    }
+    return [...pids];
+  }
+  // A service started by a client outside the unit holds the port and blocks the unit
+  // from starting. Stop only the registered PID, and only after confirming it owns the port.
+  async stopOutsideService(service: OpenCodeService) {
+    const port = servicePort(service.url);
+    if (port === undefined) return;
+    const mainPid = await this.unitMainPid();
+    if (mainPid === undefined || mainPid === service.pid) return;
+    if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+    const signal = (sig: 'SIGTERM' | 'SIGKILL') => {
+      try { this.kill(service.pid, sig); }
+      catch (error: any) { if (error?.code !== 'ESRCH') throw error; }
+    };
+    signal('SIGTERM');
+    for (let elapsed = 0; ; elapsed += SERVICE_STOP_POLL_MS) {
+      if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+      if (elapsed >= SERVICE_STOP_WAIT_MS) break;
+      await this.wait(SERVICE_STOP_POLL_MS);
+    }
+    if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+    signal('SIGKILL');
+    for (let elapsed = 0; ; elapsed += SERVICE_STOP_POLL_MS) {
+      if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+      if (elapsed >= SERVICE_STOP_WAIT_MS) throw new Error(`OpenCode service ${OPENCODE_SERVICE} port ${port} is still held by PID ${service.pid} after stop.`);
+      await this.wait(SERVICE_STOP_POLL_MS);
+    }
+  }
+  // Before the first V2 call: probe without the client; restart the systemd unit once
+  // if it does not answer, then wait a bounded time for it to answer. Recovery is
+  // serialized per shared service and rechecks health inside that boundary.
+  async ensureService(): Promise<void> {
+    if (this.servicePromise) return this.servicePromise;
+    if (this.serviceChecked) {
+      if (this.serviceError) throw this.serviceError;
+      return;
+    }
+    this.serviceChecked = true;
+    this.servicePromise = this.checkService().catch((error: any) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.serviceError = message.includes(OPENCODE_SERVICE) ? (error instanceof Error ? error : new Error(message)) : new Error(`OpenCode service ${OPENCODE_SERVICE}: ${message}`);
+      throw this.serviceError;
+    });
+    return this.servicePromise;
+  }
+  async checkService() {
+    const deadline = this.now() + SERVICE_PROBE_WINDOW_MS;
+    for (;;) {
+      const remaining = deadline - this.now();
+      if (await this.probeService(Math.max(1, remaining))) return;
+      if (this.now() >= deadline) break;
+      await this.wait(Math.min(SERVICE_PROBE_POLL_MS, deadline - this.now()));
+    }
+    if (this.serviceDryRun) throw new Error(`OpenCode service ${OPENCODE_SERVICE} did not answer; dry-run does not restart it.`);
+    const release = await this.acquireServiceLock();
+    try {
+      const recheckDeadline = this.now() + SERVICE_RECHECK_WINDOW_MS;
+      for (;;) {
+        const remaining = recheckDeadline - this.now();
+        if (await this.probeService(Math.max(1, remaining))) return;
+        if (this.now() >= recheckDeadline) break;
+        await this.wait(Math.min(SERVICE_PROBE_POLL_MS, recheckDeadline - this.now()));
+      }
+      const service = await readOpenCodeService(this.env);
+      if (service) await this.stopOutsideService(service);
+      try { await this.run('systemctl', ['--user', 'restart', OPENCODE_SERVICE], this.cwd); }
+      catch (error: any) { throw new Error(`OpenCode service ${OPENCODE_SERVICE} restart failed: ${error.message}`); }
+      const restartDeadline = this.now() + SERVICE_RESTART_WAIT_MS;
+      for (;;) {
+        const remaining = restartDeadline - this.now();
+        if (await this.probeService(Math.max(1, remaining))) return;
+        if (this.now() >= restartDeadline) throw new Error(`OpenCode service ${OPENCODE_SERVICE} did not answer within ${SERVICE_RESTART_WAIT_MS / 1000}s after restart.`);
+        await this.wait(Math.min(SERVICE_RESTART_POLL_MS, restartDeadline - this.now()));
+      }
+    } finally { await release(); }
+  }
+  // A stopped V2 merge or train-adoption session with no recorded outcome may continue
+  // by itself after a service restart. Record the first inactive observation in the
+  // session metadata; only the next eligible tick with the same last message and
+  // service generation confirms it.
+  async stopHeld(session: Session, backend: WorkerBackend, dryRun: boolean, now: number): Promise<boolean> {
+    if (session.outcome) return true;
+    if (!(backend instanceof V2Backend)) return true;
+    const marker = session.lastMessageId ?? 'none';
+    const metadata = session.metadata && typeof session.metadata === 'object' && !Array.isArray(session.metadata) ? session.metadata : {};
+    const generation = await this.serviceGeneration();
+    const tick = Math.floor(now / 60_000);
+    const sameTick = typeof metadata.orchStopTick === 'number' && previousEligibleTick(metadata.orchStopTick, now);
+    if (metadata.orchStop === marker && metadata.orchStopService === generation && sameTick) return true;
+    if (!dryRun) await backend.markStopSeen(marker, metadata, tick, generation);
+    return false;
+  }
+  async clearStopSeen(session: Session, backend: WorkerBackend, dryRun: boolean) {
+    if (dryRun || !(backend instanceof V2Backend)) return;
+    const metadata = session.metadata && typeof session.metadata === 'object' && !Array.isArray(session.metadata) ? session.metadata : {};
+    if (metadata.orchStop === undefined && metadata.orchStopTick === undefined && metadata.orchStopService === undefined) return;
+    await backend.clearStopSeen(metadata);
   }
   // The repository of this checkout's origin; every command that touches GitHub or
   // names a session resolves it first.
@@ -184,13 +428,9 @@ export class Runner {
     }
   }
   async api(operation: string, params: Record<string, string> = {}, body?: unknown, absentTags: string[] = []): Promise<any> {
-    const args = ['api', operation];
-    for (const [k, v] of Object.entries(params)) args.push('--param', `${k}=${v}`);
-    if (body !== undefined) args.push('--data', JSON.stringify(body));
+    await this.ensureService();
     try {
-      const output = await this.run('opencode2', args, this.cwd);
-      // Some mutations, such as session.switchModel, return 204 with no body.
-      return output.trim() ? JSON.parse(output) : undefined;
+      return await this.v2Api(operation, params, body);
     }
     catch (error: any) {
       let tag: string | undefined;
@@ -198,6 +438,55 @@ export class Runner {
       if (tag && absentTags.includes(tag)) return undefined;
       throw error;
     }
+  }
+  // Connect-only V2 transport: talk directly to the registered service. The opencode2
+  // client is never used for runner calls, so it cannot start or replace the service.
+  async v2Api(operation: string, params: Record<string, string> = {}, body?: unknown, timeoutMs = this.apiTimeoutMs): Promise<any> {
+    const route = V2_ROUTES[operation];
+    if (!route) throw new Error(`Unknown OpenCode API operation ${operation}.`);
+    const service = await readOpenCodeService(this.env);
+    if (!service) throw new Error(`OpenCode service ${OPENCODE_SERVICE} is not registered.`);
+    let path = route.path;
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (route.pathParams.includes(key)) path = path.replace(`:${key}`, encodeURIComponent(value));
+      else query.set(key, value);
+    }
+    const url = new URL(path, service.url);
+    const search = query.toString();
+    if (search) url.search = search;
+    const headers = serviceHeaders(service);
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    let response: Response;
+    try {
+      response = await fetch(url, { method: route.method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(Math.max(1, timeoutMs)) });
+    } catch (error: any) {
+      if (error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError') {
+        const timeoutError: any = new Error(`OpenCode API ${operation} timed out after ${timeoutMs}ms.`);
+        timeoutError.timedOut = true;
+        throw timeoutError;
+      }
+      throw new Error(`OpenCode API ${operation} failed: ${error?.message ?? String(error)}`);
+    }
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error: any) {
+      if (error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError') {
+        const timeoutError: any = new Error(`OpenCode API ${operation} timed out after ${timeoutMs}ms.`);
+        timeoutError.timedOut = true;
+        throw timeoutError;
+      }
+      throw new Error(`OpenCode API ${operation} failed: ${error?.message ?? String(error)}`);
+    }
+    if (!response.ok) {
+      const error: any = new Error(`OpenCode API ${operation} failed: HTTP ${response.status}${text ? ` ${text}` : ''}`);
+      error.stdout = text;
+      error.status = response.status;
+      throw error;
+    }
+    // Some mutations, such as session.switchModel, return 204 with no body.
+    return text.trim() ? JSON.parse(text) : undefined;
   }
   async sessions(directory: string): Promise<any[]> {
     const all: any[] = [];
@@ -260,7 +549,7 @@ export class Runner {
     await this.remember(f, this.env.ORCH_ORCHESTRATOR_SESSION, candidates.map(n => n.id));
     return f;
   }
-  async githubFacts(f: Facts, issue: any, operatorSessions: any[], operator = this.cwd) {
+  async githubFacts(f: Facts, issue: any, operatorSessions: any[], operator = this.cwd, dryRun = true) {
     await this.identity();
     f.tier = tierOf(issue.body);
     f.smokeNotApplicable = smokeNotApplicable(issue.body);
@@ -275,8 +564,12 @@ export class Runner {
     if (attempts.length && await this.mergeSteps()) attempts = await this.promptedAttempts(attempts, k => messageID(f.key, f.number, 'merge', attemptSuffix(p.head.sha, k)));
     if (this.merging?.issue === f.number && !f.pr.merged) f.merge = { id: mergeUnit(f.key), active: true, created: f.now };
     else if (attempts.length) {
-      f.merge = await this.backend(attempts.at(-1)!).state();
+      const backend = this.backend(attempts.at(-1)!);
+      f.merge = await backend.state();
       f.mergeNext = Boolean(f.merge.failure?.limit) && attempts.length < mergeModels(this.env).length;
+      if (f.merge.active) await this.clearStopSeen(f.merge, backend, dryRun);
+      else f.merge.stopHeld = await this.stopHeld(f.merge, backend, dryRun, f.now);
+      if (f.merge.stopHeld === false) f.requests = f.requests.filter(request => request.session !== f.merge!.id);
     }
     const comments = await this.pages(`${this.repos}/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
@@ -501,6 +794,10 @@ export class Runner {
     this.dryRun = dryRun;
     tickModels(this.env);
     this.orchestratorModel();
+    this.serviceChecked = false;
+    this.serviceError = undefined;
+    this.servicePromise = undefined;
+    this.serviceDryRun = dryRun;
     const { key } = await this.identity();
     this.calls = 0;
     const failedIssues = new Set<number>();
@@ -615,7 +912,7 @@ export class Runner {
       try {
         const tree = localTrees.find(t => t.branch === `orch/${issue.number}`);
         const f = locals.get(issue.number) ?? await this.localFacts(issue.number, tree, now, active, operatorSessions);
-        const context = await this.githubFacts(f, issue, operatorSessions, operator.path);
+        const context = await this.githubFacts(f, issue, operatorSessions, operator.path, dryRun);
         collected.push({ f, d: decide(f), issue, tree, context });
       } catch (error) { failIssue(issue.number, error); }
     }
@@ -1061,7 +1358,17 @@ export class Runner {
     const k = attempts.length;
     const session = attempts.at(-1);
     const sessionID = session ?? base;
-    if (session) for (const request of await this.backend(sessionID).pendingRequests()) {
+    const models = mergeModels(this.env);
+    const backend = session ? this.backend(session) : undefined;
+    const state = session ? await backend!.state() : undefined;
+    const stopped = session ? !state!.active && (await this.stoppedSessions([session])).length > 0 : false;
+    if (session && !stopped) await this.clearStopSeen(state!, backend!, t.dryRun);
+    let prompted = true;
+    if (session && stopped) prompted = await this.hasMessage(session, messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), k)));
+    const nextModel = Boolean(session && stopped && prompted && state!.failure?.limit && k < models.length);
+    let proceed = true;
+    if (session && stopped && prompted && !nextModel) proceed = await this.stopHeld(state!, backend!, t.dryRun, t.now);
+    if (session && proceed) for (const request of await backend!.pendingRequests()) {
       const n = notice(this.target.key, 0, 'asks', request.id, `${sessionID}: ${request.text}`);
       if (t.dryRun) { if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)'); }
       else await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
@@ -1077,11 +1384,10 @@ export class Runner {
       const model = await this.resolveModel(configured, 'ORCH_MERGE_MODELS');
       return this.startAgent(id, model, msgOf(n), await this.adoptionPrompt(train, t.localTrees), t.operator);
     };
-    const models = mergeModels(this.env);
     if (this.merging?.train === train.name) return this.print(`train ${train.name} waits: ${mergeUnit(this.target.key)} is active`);
     if (!session && !steps) return start(1, models[0]);
-    const state = session ? await this.backend(session).state() : undefined;
-    if (session && (state!.active || !(await this.stoppedSessions([session])).length)) return;
+    if (session && !stopped) return;
+    if (session && !proceed) return;
     if (steps) {
       const heads = (await this.trainChain(train))?.heads;
       if (await this.runDue(attempts)) {
@@ -1093,7 +1399,7 @@ export class Runner {
     }
     // A session that exists but was never prompted (a crash between create and
     // prompt) resumes here instead of being treated as finished adoption.
-    else if (!await this.hasMessage(session!, msgOf(k))) {
+    else if (!prompted) {
       if (t.dryRun) return this.print(`train ${train.name} would re-prompt adoption session ${session} (dry-run)`);
       return this.promptAgent(session!, msgOf(k), await this.adoptionPrompt(train, t.localTrees));
     }
@@ -1427,15 +1733,74 @@ export class Runner {
       } catch (error: any) { return { error: error.message }; }
     }
     let session: string | undefined;
-    const opencode = (...args: string[]) => this.run('opencode2', ['run', '--session', session!, '-m', value, ...args], cwd);
     const scratch = await mkdtemp(join(tmpdir(), 'orch-review-'));
     const file = join(scratch, 'context.md');
     try {
       session = (await this.api('session.create', {}, { location: { directory: cwd }, model, permissions: reviewerPermissions })).data.id;
       await writeFile(file, input, { mode: 0o600 });
-      return { output: await opencode('--file', file, 'Review the attached context. Follow its read-only review instructions.'), session, followUp: () => opencode(restate) };
+      const output = await this.v2ReviewRun(value, input, cwd, session, file, 'Review the attached context. Follow its read-only review instructions.');
+      return { output, session, followUp: () => this.v2ReviewRun(value, restate, cwd, session!, undefined, restate) };
     } catch (error: any) { return { error: error.message, session }; }
     finally { await unlink(file).catch(() => {}); await rmdir(scratch); }
+  }
+  // A connect-only review run: prompt the registered service directly, wait for the
+  // turn, and return the assistant text parts. The opencode2 client is not used.
+  async v2ReviewRun(_value: string, input: string, _cwd: string, session: string, file: string | undefined, prompt: string): Promise<string> {
+    await this.ensureService();
+    const messageID = `msg_${randomUUID().replace(/-/g, '')}`;
+    const text = file === undefined ? prompt : `${prompt}\n<file name="${basename(file)}">\n${input}\n</file>`;
+    await this.v2Api('session.prompt', { sessionID: session }, { id: messageID, text, delivery: 'steer' });
+    await this.settleReviewRequests(session);
+    for (;;) {
+      let idle = false;
+      try {
+        await this.v2Api('experimental.session.wait', { sessionID: session }, undefined, V2_REVIEW_POLL_MS * 4);
+        idle = true;
+      } catch (error: any) {
+        if (!error?.timedOut) throw error;
+      }
+      const found = await this.readReviewMessages(session, messageID);
+      if (found.found) {
+        const idleMessages = found.messages.filter((m: any) => m.type === 'idle');
+        const outcome = idleMessages[0];
+        if (outcome) {
+          if (outcome.outcome !== 'succeeded') {
+            const error = outcome.error;
+            const message = typeof error === 'string' ? error : error?.message ?? `Session ${outcome.outcome}`;
+            throw new Error(message);
+          }
+          return assistantText(found.messages);
+        }
+      } else if (idle) {
+        const inbox = (await this.v2Api('session.inbox.list', { sessionID: session }))?.data ?? [];
+        if (!inbox.some((m: any) => m.id === messageID)) throw new Error('Prompt was not promoted');
+      }
+      if (!idle) await this.settleReviewRequests(session);
+      await this.wait(V2_REVIEW_POLL_MS);
+    }
+  }
+  async settleReviewRequests(session: string) {
+    const permissions = (await this.v2Api('session.permission.list', { sessionID: session }).catch(() => ({ data: [] })))?.data ?? [];
+    for (const request of permissions) {
+      await this.v2Api('session.permission.reply', { sessionID: session, requestID: request.id }, { decision: 'reject', message: 'This non-interactive review cannot ask for permission; continue without this action.' }).catch(() => {});
+    }
+    const forms = (await this.v2Api('session.form.list', { sessionID: session }).catch(() => ({ data: [] })))?.data ?? [];
+    for (const form of forms) {
+      await this.v2Api('session.form.cancel', { sessionID: session, formID: form.id, message: 'This non-interactive review cannot ask the user questions; continue without an answer.' }).catch(() => {});
+    }
+  }
+  async readReviewMessages(session: string, promptID: string): Promise<{ found: boolean; messages: any[] }> {
+    const collected: any[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.v2Api('session.message.list', { sessionID: session, limit: '200', ...(cursor ? { cursor } : { order: 'desc' }) });
+      for (const message of page?.data ?? []) {
+        if (message.id === promptID) return { found: true, messages: collected.reverse() };
+        collected.push(message);
+      }
+      cursor = page?.cursor?.next;
+      if (!cursor) return { found: false, messages: [] };
+    }
   }
   async reviewOutage(f: Facts, reviewer: string, round: number, run: { error?: string; limit?: ReviewLimit }, spec = false) {
     const error = run.error ?? 'unusable output';
