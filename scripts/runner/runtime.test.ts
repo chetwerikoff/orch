@@ -1865,6 +1865,96 @@ test('train: landed is not stale after main moved past the base; cleanup closes,
   assert.ok(!clean.remoteRefs.has(`refs/heads/${t2.name}`));
   assert.ok(!clean.calls.some(c => c.file === 'opencode2' && c.args[1] === 'session.prompt'));
 });
+// A landed train whose members are merged, with both member worktrees still present.
+function landedFixture() {
+  const f = fixture(2);
+  readyPR(f, 1); readyPR(f, 2);
+  const train = makeTrain(f, [1, 2]);
+  f.remoteRefs.set('refs/heads/main', train.tip);
+  for (const n of [1, 2]) { f.prs.get(n)!.merged_at = '2026-11-14T00:00:00Z'; f.prs.get(n)!.state = 'closed'; }
+  const sha7 = train.tip.slice(0, 7);
+  const branch = () => f.remoteRefs.has(`refs/heads/${train.name}`);
+  const created = () => f.calls.filter(c => c.file === 'opencode2' && c.args[1] === 'session.create').map(c => JSON.parse(c.args[c.args.indexOf('--data') + 1]));
+  const units = () => f.calls.filter(c => c.file === 'systemd-run');
+  const notices = () => (f.inboxes.get('ses_orchestrator') ?? []).filter(m => m.id.includes('_train-adoption_'));
+  return { f, train, sha7, session: `ses_orch_train_${sha7}`, msg: `msg_orch_0_train_${sha7}`, branch, created, units, notices };
+}
+test('train: a usage limit moves adoption to the next model; exhaustion notices once', async () => {
+  const { f, train, session, msg, branch, created, units, notices } = landedFixture();
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(created().map(s => s.id), [session]);
+  f.lastMessages.set(session, limitIdle());
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.deepEqual(created().map(s => s.id), [session, `${session}_2`]);
+  assert.deepEqual(created()[1].model, { providerID: 'zai-coding-plan', id: 'glm-5.3-flash', variant: 'high' });
+  const second = f.inboxes.get(`${session}_2`)!;
+  assert.deepEqual(second.map(m => m.id), [`${msg}_2`]);
+  // The members finished on the first tick, so their PRs are read for the later prompt.
+  assert.match(second[0].text, new RegExp(`Issue #1: PR #101 head ${f.prs.get(1)!.head.sha} worktree`));
+  assert.ok(branch());
+  assert.deepEqual(notices(), []);
+  // The third entry is anthropic: Claude Code in the operator checkout, same adoption prompt.
+  f.lastMessages.set(`${session}_2`, limitIdle());
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal(units().length, 1);
+  const args = units()[0].args;
+  assert.equal(args[args.indexOf('--working-directory') + 1], main);
+  assert.ok(args.at(-1)!.startsWith(`orch-msg: ${msg}_3\norch-worker-model: anthropic/claude-haiku-5-5\n`), args.at(-1));
+  assert.match(args.at(-1)!, new RegExp(`MERGE_SHA=${train.tip}`));
+  // An active attempt is left alone.
+  await f.runner.tick(false, epoch + 15 * 60_000);
+  assert.equal(units().length, 1);
+  assert.equal(created().length, 2);
+  assert.ok(branch());
+  // The last entry is limited too: one notice, then the branch goes.
+  f.units.clear();
+  f.runner.readTranscript = async path => path.includes(claudeUUID(`${session}_3`)) ? { entries: [{ type: 'user', uuid: `${msg}_3`, timestamp: '2026-12-16T00:00:00Z', message: { content: `orch-msg: ${msg}_3\nadopt` } }, ...claudeLimit.slice(1)], mtime: 1 } : undefined;
+  await f.runner.tick(false, epoch + 20 * 60_000);
+  await f.runner.tick(false, epoch + 25 * 60_000);
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0].text, new RegExp(`${session}_3 stopped with worktrees left`));
+  assert.equal(units().length, 1);
+  assert.ok(!branch());
+});
+test('train: a later attempt names member PRs that GitHub has not yet marked merged', async () => {
+  const { f, session } = landedFixture();
+  for (const n of [1, 2]) { f.prs.get(n)!.merged_at = null; f.prs.get(n)!.state = 'open'; }
+  await f.runner.tick(false, epoch);
+  f.lastMessages.set(session, limitIdle());
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  const text = f.inboxes.get(`${session}_2`)![0].text;
+  for (const n of [1, 2]) assert.match(text, new RegExp(`Issue #${n}: PR #${100 + n} head ${f.prs.get(n)!.head.sha} worktree`));
+});
+test('train: a non-limit adoption stop notices once and does not try another model', async () => {
+  const { f, session, branch, created, notices } = landedFixture();
+  await f.runner.tick(false, epoch);
+  f.lastMessages.set(session, limitIdle('provider.timeout'));
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(created().length, 1);
+  assert.equal(notices().length, 1);
+  assert.ok(!branch());
+});
+test('train: an anthropic first entry adopts on Claude Code once', async () => {
+  const { f, train, msg, units } = landedFixture();
+  f.runner.env.ORCH_MERGE_MODELS = 'anthropic/claude-haiku-5-5';
+  await f.runner.tick(false, epoch);
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(units().length, 1);
+  const args = units()[0].args;
+  assert.equal(args[args.indexOf('--working-directory') + 1], main);
+  assert.ok(args.at(-1)!.startsWith(`orch-msg: ${msg}\n`), args.at(-1));
+  assert.match(args.at(-1)!, new RegExp(`MERGE_SHA=${train.tip}[^]*merge-with-local-adoption`));
+});
+test('train: a crash between create and prompt resumes the same later attempt', async () => {
+  const { f, session, msg, created } = landedFixture();
+  await f.runner.tick(false, epoch);
+  f.lastMessages.set(session, limitIdle());
+  f.sessions.push({ id: `${session}_2`, location: { directory: main }, time: { created: epoch } });
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.deepEqual(created().map(s => s.id), [session]);
+  assert.deepEqual(f.inboxes.get(`${session}_2`)!.map(m => m.id), [`${msg}_2`]);
+});
 test('train: red train blocks builds, members take the per-PR path, notice once; rebuild after stale delete', async () => {
   const f = fixture(3);
   const h1 = readyPR(f, 1), h2 = readyPR(f, 2);
@@ -2202,7 +2292,7 @@ const claudeLimit = [
   { type: 'cost-state' }, { type: 'last-prompt' },
 ];
 
-test('each model variable missing or empty fails tick naming it, before any side effect; anthropic first merge entry fails', async () => {
+test('each model variable missing or empty fails tick naming it, before any side effect', async () => {
   for (const name of ['ORCH_WORKER_FALLBACK_MODEL', 'ORCH_MERGE_MODELS', 'ORCH_REVIEW_GPT_MODEL', 'ORCH_REVIEW_FALLBACK_MODEL']) {
     for (const value of [undefined, '', '  ']) for (const dryRun of [true, false]) {
       const f = fixture(); f.runner.env[name] = value;
@@ -2210,9 +2300,6 @@ test('each model variable missing or empty fails tick naming it, before any side
       assert.deepEqual(f.calls, []);
     }
   }
-  const f = fixture(); f.runner.env.ORCH_MERGE_MODELS = 'anthropic/claude-haiku-5-5,openai/gpt-6-luna';
-  await assert.rejects(f.runner.tick(true, epoch), /ORCH_MERGE_MODELS.*anthropic/);
-  assert.deepEqual(f.calls, []);
 });
 test('start takes ORCH_WORKER_MODEL only without --model, and names it when missing, before any command', async () => {
   assert.deepEqual(parseStartArgs(['3'], modelEnv), { number: 3, model: { providerID: 'anthropic', id: 'claude-sonnet-5-5', variant: 'high' } });

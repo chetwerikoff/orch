@@ -40,14 +40,11 @@ export function orchestratorFallbackModel(env: Record<string, string | undefined
 
 export function mergeModels(env: Record<string, string | undefined>): WorkerModel[] {
   const name = 'ORCH_MERGE_MODELS';
-  const models = requireEnv(env, name).split(',').map(value => {
+  return requireEnv(env, name).split(',').map(value => {
     const model = parseModel(value.trim());
     if (!model) throw new Error(`${name} entries must be <providerID>/<modelID>[#<variant>]; got "${value.trim()}".`);
     return model;
   });
-  // The train adoption session uses the first entry and stays V2-only.
-  if (models[0].providerID === 'anthropic') throw new Error(`${name}: the first entry cannot be anthropic/ (train adoption runs on OpenCode V2).`);
-  return models;
 }
 
 // The single validation of the tick variables, run before any side effect.
