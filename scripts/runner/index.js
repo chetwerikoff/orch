@@ -1,6 +1,7 @@
 // Node's directory test entrypoint; production code stays native TypeScript.
 import './decide.test.ts';
 import './runtime.test.ts';
+import './service.test.ts';
 import './backends.test.ts';
 import './cursor.test.ts';
 import './chat.test.ts';

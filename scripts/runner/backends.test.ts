@@ -67,6 +67,7 @@ function fixture() {
   const backend = (n = name) => new ClaudeBackend(n, 'orch', directory, run, read, '/home/test');
   const runtime = () => {
     const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read);
+    runner.probeService = async () => true;
     runner.listViewers = async () => []; // never the host's processes
     return runner;
   };

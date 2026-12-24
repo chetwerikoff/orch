@@ -93,8 +93,21 @@ export class V2Backend implements WorkerBackend {
   }
   async state() {
     const s = (await this.api('session.get', { sessionID: this.name })).data;
-    const failure = this.active ? undefined : await lastFailure(this.api, this.name);
-    return { id: s.id, active: this.active, created: s.time.created, idle: s.time.idle, ...(failure ? { failure } : {}) };
+    const last = this.active ? undefined : (await this.api('session.message.list', { sessionID: this.name, limit: '1' })).data?.[0];
+    const failure = this.active ? undefined : idleFailure(last);
+    const outcome = s.outcome ?? (last?.type === 'idle' && typeof last.outcome === 'string' ? last.outcome : undefined);
+    const metadata = s.metadata && typeof s.metadata === 'object' && !Array.isArray(s.metadata) ? s.metadata : undefined;
+    return { id: s.id, active: this.active, created: s.time.created, idle: s.time.idle,
+      ...(outcome ? { outcome } : {}), ...(last?.id ? { lastMessageId: last.id } : {}),
+      ...(metadata ? { metadata } : {}), ...(failure ? { failure } : {}) };
+  }
+  // Record that the runner saw this stop once, so a second consecutive tick can confirm it.
+  async markStopSeen(marker: string, metadata: Record<string, any> = {}) {
+    await this.api('session.update', { sessionID: this.name }, { metadata: { ...metadata, orchStop: marker } });
+  }
+  async clearStopSeen(metadata: Record<string, any> = {}) {
+    const { orchStop, ...rest } = metadata;
+    await this.api('session.update', { sessionID: this.name }, { metadata: rest });
   }
   async pendingRequests() {
     const forms = (await this.api('session.form.list', { sessionID: this.name })).data;

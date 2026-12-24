@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
@@ -26,6 +26,46 @@ import type { ListChats } from './cursor.ts';
 export type Run = (file: string, args: string[], cwd?: string, input?: string) => Promise<string>;
 // systemd's own unit-failure record, e.g. `orch-claude.service: Failed with result 'exit-code'.`; its `Started …` record can quote the phrase in a prompt.
 const UNIT_FAILED = /^\S+: Failed with result '[^']+'\.?$/;
+const OPENCODE_SERVICE = 'opencode2-service';
+const SERVICE_PROBE_WINDOW_MS = 60_000;
+const SERVICE_PROBE_POLL_MS = 1000;
+const SERVICE_RESTART_WAIT_MS = 60_000;
+const SERVICE_RESTART_POLL_MS = 1000;
+const SERVICE_STOP_WAIT_MS = 5_000;
+const SERVICE_STOP_POLL_MS = 500;
+type OpenCodeService = { url: string; pid: number; version?: string; password?: string };
+// The service's own registration; the client uses the same file to find or replace it.
+async function readOpenCodeService(env: Record<string, string | undefined>): Promise<OpenCodeService | undefined> {
+  const stateHome = env.XDG_STATE_HOME || join(env.HOME ?? homedir(), '.local', 'state');
+  try {
+    const service = JSON.parse(await readFile(join(stateHome, 'opencode', 'service.json'), 'utf8'));
+    if (!service || typeof service !== 'object' || typeof service.url !== 'string' || typeof service.pid !== 'number') return;
+    return service;
+  } catch { return; }
+}
+// Probe the registered V2 service directly, without the opencode2 client: the client
+// starts or replaces a missing/hung service as its own child, which dies with the tick.
+export async function probeOpenCodeService(env: Record<string, string | undefined>, timeoutMs = SERVICE_PROBE_WINDOW_MS): Promise<boolean> {
+  const service = await readOpenCodeService(env);
+  if (!service) return false;
+  const headers: Record<string, string> = {};
+  if (typeof service.password === 'string') headers.authorization = `Basic ${Buffer.from(`opencode:${service.password}`).toString('base64')}`;
+  try {
+    const response = await fetch(new URL('/api/info', service.url), { headers, signal: AbortSignal.timeout(Math.max(1, timeoutMs)) });
+    if (!response.ok) return false;
+    const info = await response.json();
+    if (!info || typeof info !== 'object' || info.pid !== service.pid) return false;
+    if (typeof service.version === 'string' && info.version !== service.version) return false;
+    return true;
+  } catch { return false; }
+}
+function servicePort(url: string): number | undefined {
+  try {
+    const parsed = new URL(url);
+    if (parsed.port) return Number(parsed.port);
+    return parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : undefined;
+  } catch { return; }
+}
 export const runCommand: Run = (file, args, cwd, input) => new Promise((resolve, reject) => {
   const child = execFile(file, args, { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
     if (error) reject(Object.assign(error, { stdout, stderr }));
@@ -79,10 +119,112 @@ export class Runner {
   listViewers: ListViewers = listViewers;
   listChats: ListChats;
   project?: Project;
+  now: () => number = Date.now;
+  wait: (ms: number) => Promise<unknown> = delay;
+  kill: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void = (pid, signal) => { process.kill(pid, signal); };
+  serviceChecked = false;
+  serviceError?: Error;
   constructor(cwd: string, env: Record<string, string | undefined>, run: Run = runCommand, print = console.log, read: ReadTranscript = readTranscript, list: ListChats = listChats) {
     this.cwd = cwd; this.env = env; this.run = run; this.print = print;
     this.readTranscript = read;
     this.listChats = list;
+  }
+  probeService(timeoutMs?: number) { return probeOpenCodeService(this.env, timeoutMs); }
+  async unitMainPid(): Promise<number | undefined> {
+    try {
+      const out = await this.run('systemctl', ['--user', 'show', '--property=MainPID', '--value', OPENCODE_SERVICE], this.cwd);
+      const pid = Number(out.trim());
+      return Number.isFinite(pid) ? pid : undefined;
+    } catch { return undefined; }
+  }
+  async portOwnerPids(port: number): Promise<number[]> {
+    let out: string;
+    try { out = await this.run('ss', ['-ltnp'], this.cwd); }
+    catch { return []; }
+    const pids = new Set<number>();
+    const portPattern = new RegExp(`:${port}(?:\\s|$)`);
+    for (const line of out.split('\n')) {
+      if (!portPattern.test(line)) continue;
+      for (const match of line.matchAll(/pid=(\d+)/g)) pids.add(Number(match[1]));
+    }
+    return [...pids];
+  }
+  // A service started by a client outside the unit holds the port and blocks the unit
+  // from starting. Stop only the registered PID, and only after confirming it owns the port.
+  async stopOutsideService(service: OpenCodeService) {
+    const port = servicePort(service.url);
+    if (port === undefined) return;
+    const mainPid = await this.unitMainPid();
+    if (mainPid === undefined || mainPid === service.pid) return;
+    if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+    const signal = (sig: 'SIGTERM' | 'SIGKILL') => {
+      try { this.kill(service.pid, sig); }
+      catch (error: any) { if (error?.code !== 'ESRCH') throw error; }
+    };
+    signal('SIGTERM');
+    for (let elapsed = 0; ; elapsed += SERVICE_STOP_POLL_MS) {
+      if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+      if (elapsed >= SERVICE_STOP_WAIT_MS) break;
+      await this.wait(SERVICE_STOP_POLL_MS);
+    }
+    if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+    signal('SIGKILL');
+    for (let elapsed = 0; ; elapsed += SERVICE_STOP_POLL_MS) {
+      if (!(await this.portOwnerPids(port)).includes(service.pid)) return;
+      if (elapsed >= SERVICE_STOP_WAIT_MS) throw new Error(`OpenCode service ${OPENCODE_SERVICE} port ${port} is still held by PID ${service.pid} after stop.`);
+      await this.wait(SERVICE_STOP_POLL_MS);
+    }
+  }
+  // Before the first V2 call: probe without the client; restart the systemd unit once
+  // if it does not answer, then wait a bounded time for it to answer.
+  async ensureService() {
+    if (this.serviceChecked) {
+      if (this.serviceError) throw this.serviceError;
+      return;
+    }
+    this.serviceChecked = true;
+    try {
+      const deadline = this.now() + SERVICE_PROBE_WINDOW_MS;
+      for (;;) {
+        const remaining = deadline - this.now();
+        if (await this.probeService(Math.max(1, remaining))) return;
+        if (this.now() >= deadline) break;
+        await this.wait(Math.min(SERVICE_PROBE_POLL_MS, deadline - this.now()));
+      }
+      const service = await readOpenCodeService(this.env);
+      if (service) await this.stopOutsideService(service);
+      try { await this.run('systemctl', ['--user', 'restart', OPENCODE_SERVICE], this.cwd); }
+      catch (error: any) { throw new Error(`OpenCode service ${OPENCODE_SERVICE} restart failed: ${error.message}`); }
+      const restartDeadline = this.now() + SERVICE_RESTART_WAIT_MS;
+      for (;;) {
+        const remaining = restartDeadline - this.now();
+        if (await this.probeService(Math.max(1, remaining))) return;
+        if (this.now() >= restartDeadline) throw new Error(`OpenCode service ${OPENCODE_SERVICE} did not answer within ${SERVICE_RESTART_WAIT_MS / 1000}s after restart.`);
+        await this.wait(Math.min(SERVICE_RESTART_POLL_MS, restartDeadline - this.now()));
+      }
+    } catch (error: any) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.serviceError = message.includes(OPENCODE_SERVICE) ? (error instanceof Error ? error : new Error(message)) : new Error(`OpenCode service ${OPENCODE_SERVICE}: ${message}`);
+      throw this.serviceError;
+    }
+  }
+  // A stopped V2 merge or train-adoption session with no recorded outcome may continue
+  // by itself after a service restart. Record the first inactive observation in the
+  // session metadata; only a second consecutive tick with the same last message confirms it.
+  async stopHeld(session: Session, backend: WorkerBackend, dryRun: boolean): Promise<boolean> {
+    if (session.outcome) return true;
+    if (!(backend instanceof V2Backend)) return true;
+    const marker = session.lastMessageId ?? 'none';
+    const metadata = session.metadata && typeof session.metadata === 'object' && !Array.isArray(session.metadata) ? session.metadata : {};
+    if (metadata.orchStop === marker) return true;
+    if (!dryRun) await backend.markStopSeen(marker, metadata);
+    return false;
+  }
+  async clearStopSeen(session: Session, backend: WorkerBackend, dryRun: boolean) {
+    if (dryRun || !(backend instanceof V2Backend)) return;
+    const metadata = session.metadata && typeof session.metadata === 'object' && !Array.isArray(session.metadata) ? session.metadata : {};
+    if (metadata.orchStop === undefined) return;
+    await backend.clearStopSeen(metadata);
   }
   // The repository of this checkout's origin; every command that touches GitHub or
   // names a session resolves it first.
@@ -167,6 +309,7 @@ export class Runner {
     }
   }
   async api(operation: string, params: Record<string, string> = {}, body?: unknown, absentTags: string[] = []): Promise<any> {
+    await this.ensureService();
     const args = ['api', operation];
     for (const [k, v] of Object.entries(params)) args.push('--param', `${k}=${v}`);
     if (body !== undefined) args.push('--data', JSON.stringify(body));
@@ -243,7 +386,7 @@ export class Runner {
     await this.remember(f, this.env.ORCH_ORCHESTRATOR_SESSION, candidates.map(n => n.id));
     return f;
   }
-  async githubFacts(f: Facts, issue: any, operatorSessions: any[], operator = this.cwd) {
+  async githubFacts(f: Facts, issue: any, operatorSessions: any[], operator = this.cwd, dryRun = true) {
     await this.identity();
     f.tier = tierOf(issue.body);
     f.smokeNotApplicable = smokeNotApplicable(issue.body);
@@ -256,8 +399,11 @@ export class Runner {
     if (!f.pr.draft && !f.pr.merged) f.unlanded = await this.unlandedPredecessors(issue.body);
     const attempts = await this.agentAttempts(mergeSession(f.key, f.number, p.head.sha), operator, operatorSessions);
     if (attempts.length) {
-      f.merge = await this.backend(attempts.at(-1)!).state();
+      const backend = this.backend(attempts.at(-1)!);
+      f.merge = await backend.state();
       f.mergeNext = Boolean(f.merge.failure?.limit) && attempts.length < mergeModels(this.env).length;
+      if (f.merge.active) await this.clearStopSeen(f.merge, backend, dryRun);
+      else f.merge.stopHeld = await this.stopHeld(f.merge, backend, dryRun);
     }
     const comments = await this.pages(`${this.repos}/issues/${p.number}/comments`);
     Object.assign(f, parseComments(comments));
@@ -482,7 +628,7 @@ export class Runner {
       try {
         const tree = localTrees.find(t => t.branch === `orch/${issue.number}`);
         const f = locals.get(issue.number) ?? await this.localFacts(issue.number, tree, now, active, operatorSessions);
-        const context = await this.githubFacts(f, issue, operatorSessions, operator.path);
+        const context = await this.githubFacts(f, issue, operatorSessions, operator.path, dryRun);
         collected.push({ f, d: decide(f), issue, tree, context });
       } catch (error) { failIssue(issue.number, error); }
     }
@@ -917,7 +1063,16 @@ export class Runner {
     const k = attempts.length;
     const session = attempts.at(-1);
     const sessionID = session ?? base;
-    if (session) for (const request of await this.backend(sessionID).pendingRequests()) {
+    const models = mergeModels(this.env);
+    const backend = session ? this.backend(session) : undefined;
+    const state = session ? await backend!.state() : undefined;
+    const stopped = session ? !state!.active && (await this.stoppedSessions([session])).length > 0 : false;
+    if (session && !stopped) await this.clearStopSeen(state!, backend!, t.dryRun);
+    let prompted = true;
+    if (session && stopped) prompted = await this.hasMessage(session, messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), k)));
+    const nextModel = Boolean(session && stopped && prompted && state!.failure?.limit && k < models.length);
+    const held = !session || !stopped || !prompted || nextModel || await this.stopHeld(state!, backend!, t.dryRun);
+    if (session && held) for (const request of await backend!.pendingRequests()) {
       const n = notice(this.target.key, 0, 'asks', request.id, `${sessionID}: ${request.text}`);
       if (t.dryRun) { if (!await this.hasMessage(this.env.ORCH_ORCHESTRATOR_SESSION, n.id)) this.print(JSON.stringify(n) + ' (dry-run)'); }
       else await this.prompt(this.env.ORCH_ORCHESTRATOR_SESSION, n.id, n.text);
@@ -948,21 +1103,20 @@ export class Runner {
       const { msg, text } = await adoption(n);
       return this.startAgent(id, model, msg, text, t.operator);
     };
-    const models = mergeModels(this.env);
     if (!session) return start(1, models[0]);
-    const state = await this.backend(session).state();
-    if (state.active || !(await this.stoppedSessions([session])).length) return;
+    if (!stopped) return;
     // A session that exists but was never prompted (a crash between create and
     // prompt) resumes here instead of being treated as finished adoption.
-    if (!await this.hasMessage(session, messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), k)))) {
+    if (!prompted) {
       if (t.dryRun) return this.print(`train ${train.name} would re-prompt adoption session ${session} (dry-run)`);
       const { msg, text } = await adoption(k);
       return this.promptAgent(session, msg, text);
     }
-    if (state.failure?.limit && k < models.length) {
+    if (state!.failure?.limit && k < models.length) {
       await start(k + 1, models[k]);
       return this.closeSessionPanes([session], t.dryRun);
     }
+    if (!held) return;
     // Only members still listed with orch:active need a merged read; the rest finished.
     const listed = train.members.filter(n => t.issues.some(i => i.number === n));
     if (listed.some(n => !t.collected.find(c => c.f.number === n)?.f.pr?.merged)) return;

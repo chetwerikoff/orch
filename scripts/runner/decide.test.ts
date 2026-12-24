@@ -171,6 +171,15 @@ test('READY merge identity, drift and merged cleanup', () => {
   f.pr!.behind = false; f.pr!.conflict = true; assert.equal(decide(f).stage, 'FIXING');
   f.pr!.merged = true; assert.equal(decide(f).action.kind, 'finish');
 });
+test('a stopped merge session waits for a confirmed stop unless its last turn has an outcome', () => {
+  const f = facts({ ...reviewed, smokes: [{ head: 'abc', result: 'PASS', text: 'ok' }] });
+  f.merge = { id: 'm', active: false, created: f.now, stopHeld: false };
+  assert.deepEqual(decide(f), { stage: 'READY', action: { kind: 'none' } });
+  f.merge.stopHeld = true;
+  assert.equal(decide(f).action.kind, 'escalate');
+  f.merge = { id: 'm', active: false, created: f.now, outcome: 'succeeded' };
+  assert.equal(decide(f).action.kind, 'escalate');
+});
 test('not-applicable smoke goes straight to READY but preserves CI, review and base guards', () => {
   const f = facts({ ...reviewed, smokeNotApplicable: true });
   assert.deepEqual(decide(f), { stage: 'READY', action: { kind: 'merge' } });

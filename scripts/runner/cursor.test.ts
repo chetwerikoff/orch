@@ -59,7 +59,11 @@ function fixture() {
   };
   const backend = (n = name) => new CursorBackend(n, 'orch', directory, run, read, '/home/test', list);
   const save = (id = uuid, entries = [initial()]) => transcripts.set(`${backend().project}/${id}/${id}.jsonl`, { entries, mtime: 12345, birthtime: 1000 });
-  const runtime = () => new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read, list);
+  const runtime = () => {
+    const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read, list);
+    runner.probeService = async () => true;
+    return runner;
+  };
   return { backend, save, runtime, calls, units, stuck, v2 };
 }
 

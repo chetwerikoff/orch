@@ -279,6 +279,26 @@ its PATH and variables from `~/.config/orch/<project>.env`, such as
 orca terminal create --worktree path:<operator checkout> --title "orch orchestrator" --command "node <orch root>/scripts/runner/cli.ts orchestrator-chat"
 ```
 
+### OpenCode V2 service
+
+Before the first V2 call of a tick or command, the runner probes the registered
+service directly at `GET /api/info` with the password from
+`$XDG_STATE_HOME/opencode/service.json` (default
+`~/.local/state/opencode/service.json`), checking the reported PID and version
+against that registration. It never uses the `opencode2` client for the probe:
+the client starts or replaces a missing or hung service as its own child, which
+dies with the oneshot tick. The probe keeps asking for up to 60 seconds, so a
+slow service is not treated as hung; a service that answers is never restarted.
+
+If the probe still fails after 60 seconds, the runner checks the registered PID
+against the port owner (`ss -ltnp`) and the unit's `MainPID`. When the port is
+held by the registered process outside `opencode2-service`, it sends that exact
+PID `SIGTERM` (and `SIGKILL` if it still owns the port after 5 seconds), then
+runs `systemctl --user restart opencode2-service` once. It waits up to 60
+seconds for the probe to answer; if it still does not, the tick fails naming
+`opencode2-service`. The runner never starts a service process as a child of the
+tick.
+
 ### Claude Code workers
 
 An `anthropic/<model>[#<effort>]` model selects Claude Code; `cursor/` selects
@@ -840,6 +860,12 @@ train state file: branch names are the state.
   prompted, and after a usage limit starting attempt `_k` on merge model k while
   entries remain — and delete the branch only after the last attempt
   stops and every member still listed with `orch:active` reads `merged_at`.
+  For a V2 adoption session, a stop with no recorded outcome for its last turn
+  must hold on two consecutive ticks before its `asks` or `train-adoption`
+  notices, pane closes, or branch deletion; the first inactive tick records the
+  last message ID in the session metadata (`orchStop`) and an active tick clears
+  it. A turn with a recorded outcome (`succeeded`, `failed` or `interrupted`)
+  proceeds on the first inactive tick.
 - **Push credential.** The landing push uses the credential helper configured
   for the operator checkout (`gh auth git-credential`). A train with a member
   that changes `.github/workflows/` needs the `workflow` scope on that
@@ -862,8 +888,8 @@ finished session matches too.
 Every close first reads the session's activity. A pane closes only when the
 session is absent from `session.active`, or its unit's `ActiveState` is
 `inactive` or `failed`; a running or stopping session keeps it, and an
-unreadable state closes nothing. Label removal and train branch deletion wait
-for the last attempt by the same test.
+unreadable state closes nothing. Label removal waits for the last attempt by the
+same test; train branch deletion also waits for the V2 stop confirmation above.
 
 | When | Panes closed |
 | --- | --- |
@@ -918,7 +944,12 @@ other outage, or a failing fallback, is a reviewer outage as above.
 
 A merge agent that stopped on a usage limit is replaced for the same head by the
 next `ORCH_MERGE_MODELS` entry (session `ses_<key>_<N>_merge_<sha7>_<k>`, k >= 2);
-a non-limit stop or the end of the list escalates.
+a non-limit stop or the end of the list escalates. For a V2 merge session, a stop
+with no recorded outcome for its last turn must hold on two consecutive ticks
+before it escalates: the first inactive tick records the last message ID in the
+session metadata (`orchStop`), and an active tick clears it. A turn with a
+recorded outcome (`succeeded`, `failed` or `interrupted`) escalates on the first
+inactive tick as before.
 
 ### Orchestrator notices
 
@@ -977,7 +1008,8 @@ check run `name | conclusion | details_url` and commit status
 The runner queues work with head-keyed message IDs and checks both messages and
 inbox before sending. Pending questions take priority over work. Merge sessions
 are `ses_<key>_<N>_merge_<sha7>` in the operator checkout. Existing active merge
-sessions are left alone; inactive unmerged ones escalate rather than restart.
+sessions are left alone; inactive unmerged ones escalate rather than restart once
+their stop is confirmed (or their last turn has a recorded outcome).
 An escalation first queues its notice, posts the reason and next decision owner,
 adds `orch:escalated`, then removes `orch:active`. Inspect the Issue and session,
 resolve the cause, and let the orchestrator explicitly call `start <N>` when appropriate.

@@ -194,6 +194,12 @@ function fixture(count = 1, origin = orchOrigin) {
         if (s) s.model = body.model;
         return '';
       }
+      if (op === 'session.update') {
+        const s = sessions.find(s => s.id === params.sessionID);
+        if (!s) return fail('SessionNotFoundError');
+        if (body?.metadata !== undefined) s.metadata = body.metadata;
+        return '';
+      }
       if (op === 'session.get') {
         const s = sessions.find(s => s.id === params.sessionID);
         const left = pendingTerminalResets.get(params.sessionID);
@@ -284,6 +290,7 @@ function fixture(count = 1, origin = orchOrigin) {
     throw new Error(`Unhandled fake command ${file} ${args.join(' ')}`);
   };
   const runner = new Runner(main, { ...modelEnv, ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
+  runner.probeService = async () => true;
   const viewers: Viewer[] = [];
   runner.listViewers = async () => viewers;
   return { project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
@@ -457,9 +464,69 @@ test('READY twice starts exactly one deterministic merge session and exact-ident
   assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'terminal').length, 1);
   assert.ok(f.calls.find(c => c.file === '/orca-cli' && c.args[0] === 'terminal')!.args.includes('identity:wt2:local:exact'));
   delete f.live[`ses_orch_1_merge_${sha.slice(0, 7)}`];
+  f.lastMessages.set(`ses_orch_1_merge_${sha.slice(0, 7)}`, { id: 'msg_merge_idle', type: 'idle', outcome: 'succeeded', time: { created: epoch } });
   await f.runner.tick(false, epoch);
   assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
   assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+});
+test('merge session with no outcome and inactive once waits; second consecutive tick escalates', async () => {
+  const f = fixture();
+  delete f.live.ses_orch_1;
+  f.comments.set(101, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: PASS\nscenarios:\n  - pass`)]);
+  await f.runner.tick(false, epoch);
+  const merge = `ses_orch_1_merge_${sha.slice(0, 7)}`;
+  assert.ok(f.sessions.some(s => s.id === merge));
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStop, 'none');
+  f.live[merge] = { type: 'running' };
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStop, undefined);
+  delete f.live[merge];
+  await f.runner.tick(false, epoch + 15 * 60_000);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStop, 'none');
+  await f.runner.tick(false, epoch + 20 * 60_000);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+});
+test('tick restarts an unresponsive opencode2-service once and continues', async () => {
+  const f = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'orch-service-'));
+  try {
+    f.runner.env.XDG_STATE_HOME = dir;
+    let clock = 0, restarted = false;
+    f.runner.now = () => clock;
+    f.runner.wait = async ms => { clock += ms; };
+    f.runner.probeService = async () => restarted;
+    const inner = f.runner.run;
+    f.runner.run = async (file, args, cwd, input) => {
+      if (file === 'systemctl' && args.includes('restart')) { f.calls.push({ file, args, cwd, input }); restarted = true; return ''; }
+      return inner(file, args, cwd, input);
+    };
+    assert.equal(await f.runner.tick(false, epoch), true);
+    assert.equal(f.calls.filter(c => c.file === 'systemctl' && c.args.includes('restart')).length, 1);
+    assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[0] === 'serve'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('tick fails naming opencode2-service when the service never answers', async () => {
+  const f = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'orch-service-'));
+  try {
+    f.runner.env.XDG_STATE_HOME = dir;
+    let clock = 0;
+    f.runner.now = () => clock;
+    f.runner.wait = async ms => { clock += ms; };
+    f.runner.probeService = async () => false;
+    const inner = f.runner.run;
+    f.runner.run = async (file, args, cwd, input) => {
+      if (file === 'systemctl' && args.includes('restart')) { f.calls.push({ file, args, cwd, input }); return ''; }
+      return inner(file, args, cwd, input);
+    };
+    await assert.rejects(() => f.runner.tick(false, epoch), /opencode2-service/);
+    assert.equal(f.calls.filter(c => c.file === 'systemctl' && c.args.includes('restart')).length, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('merge prompt states the READY contract with review and smoke settled', async () => {
   const f = fixture();
@@ -1071,6 +1138,7 @@ test('session discovery follows V2 cursors without repeating first-page order', 
     assert.ok(args.includes('order=desc'));
     return JSON.stringify({ data: Array.from({ length: 100 }, (_, i) => ({ id: `ses_orch_1_${i}` })), cursor: { next: 'next_page' } });
   });
+  runner.probeService = async () => true;
   assert.equal((await runner.sessions(worker)).length, 101);
   assert.equal(calls.length, 2);
 });
@@ -1085,6 +1153,7 @@ test('smoke history follows V2 message cursors and preserves the user-type filte
     if (args.includes('cursor=next_page')) return JSON.stringify({ data: [{ id: 'msg_orch_1_smoke_abc' }], cursor: {} });
     return JSON.stringify({ data: Array.from({ length: 100 }, (_, i) => ({ id: `msg_other_${i}` })), cursor: { next: 'next_page' } });
   });
+  runner.probeService = async () => true;
   assert.equal(await runner.smokeStarted('ses_orch_1', 1), true);
   assert.equal(calls.length, 3);
 });
@@ -1846,6 +1915,7 @@ test('train: landed is not stale after main moved past the base; cleanup closes,
   assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
   // Session stopped with member worktrees left: one train-adoption notice, then deletion.
   delete f.live[sessionID];
+  f.lastMessages.set(sessionID, { id: 'msg_adopt_idle', type: 'idle', outcome: 'succeeded', time: { created: epoch } });
   await f.runner.tick(false, epoch + 10 * 60_000);
   const notice = f.inboxes.get('ses_orchestrator')!.at(-1)!;
   assert.equal(notice.id, `msg_orch_0_train-adoption_${train.tip.slice(0, 7)}`);
@@ -1864,6 +1934,7 @@ test('train: landed is not stale after main moved past the base; cleanup closes,
   const sid2 = `ses_orch_train_${t2.tip.slice(0, 7)}`;
   clean.sessions.push({ id: sid2, location: { directory: main }, time: { created: epoch } });
   clean.messages.set(sid2, new Set([`msg_orch_0_train_${t2.tip.slice(0, 7)}`])); // the prompt was sent and consumed
+  clean.lastMessages.set(sid2, { id: 'msg_adopt_idle', type: 'idle', outcome: 'succeeded', time: { created: epoch } });
   clean.trees.splice(1, 2); // adoption cleaned both member worktrees
   await clean.runner.tick(false, epoch);
   assert.ok(!clean.remoteRefs.has(`refs/heads/${t2.name}`));
@@ -1883,6 +1954,21 @@ function landedFixture() {
   const notices = () => (f.inboxes.get('ses_orchestrator') ?? []).filter(m => m.id.includes('_train-adoption_'));
   return { f, train, sha7, session: `ses_orch_train_${sha7}`, msg: `msg_orch_0_train_${sha7}`, branch, created, units, notices };
 }
+test('train adoption session with no outcome and inactive once waits; second consecutive tick notices and deletes', async () => {
+  const { f, session, branch, notices } = landedFixture();
+  await f.runner.tick(false, epoch);
+  assert.ok(f.sessions.some(s => s.id === session));
+  f.forms.set(session, [{ id: 'form_train', title: 'which worktree?', fields: [] }]);
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.deepEqual(notices(), []);
+  assert.ok(!(f.inboxes.get('ses_orchestrator') ?? []).some(m => m.id.includes('_asks_')));
+  assert.ok(branch());
+  assert.equal(f.sessions.find(s => s.id === session)!.metadata?.orchStop, 'none');
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal(notices().length, 1);
+  assert.ok((f.inboxes.get('ses_orchestrator') ?? []).some(m => m.id.includes('_asks_')));
+  assert.ok(!branch());
+});
 test('train: a usage limit moves adoption to the next model; exhaustion notices once', async () => {
   const { f, train, session, msg, branch, created, units, notices } = landedFixture();
   await f.runner.tick(false, epoch);
@@ -2150,6 +2236,7 @@ test('review r1: a landed member whose head drifted resumes the per-PR path (gpt
   f.prs.get(1)!.merged_at = '2026-11-14T00:05:00Z';
   f.prs.get(2)!.merged_at = '2026-11-14T00:05:00Z';
   f.trees.splice(1, 2); // adoption cleaned both member worktrees
+  f.lastMessages.set(`ses_orch_train_${train.tip.slice(0, 7)}`, { id: 'msg_adopt_idle', type: 'idle', outcome: 'succeeded', time: { created: epoch } });
   await f.runner.tick(false, epoch + 5 * 60_000);
   assert.ok(!f.remoteRefs.has(`refs/heads/${train.name}`));
 });
@@ -2170,6 +2257,7 @@ test('review r1: an adoption session created but never prompted resumes instead 
   assert.ok(f.remoteRefs.has(`refs/heads/${train.name}`)); // no deletion, no adoption notice
   assert.ok(!f.calls.some(c => c.file === 'git' && c.args[0] === 'push' && c.args.includes('--delete')));
   // Prompt consumed and session finished: the next tick deletes the branch.
+  f.lastMessages.set(sessionID, { id: 'msg_adopt_idle', type: 'idle', outcome: 'succeeded', time: { created: epoch } });
   await f.runner.tick(false, epoch + 5 * 60_000);
   assert.ok(!f.remoteRefs.has(`refs/heads/${train.name}`));
 });
@@ -3524,6 +3612,7 @@ test('progress wake: a failed send is retried, a failed marker post resends, a m
   assert.equal(progressMarkers(f).length, 1);
   // A restarted runner reads the marker.
   const restarted = new Runner(main, f.runner.env, run, () => {});
+  restarted.probeService = async () => true;
   await restarted.tick(false, wakeMinute(75));
   assert.equal(progressSends(f).length, 2);
 });
@@ -3969,6 +4058,7 @@ test('an earlier adoption attempt that runs again keeps its pane when the train 
   f.live[session] = { type: 'running' };
   f.lastMessages.delete(session);
   f.messages.set(`${session}_2`, new Set([`${msg}_2`]));
+  f.lastMessages.set(`${session}_2`, { id: 'msg_adopt_idle', type: 'idle', outcome: 'succeeded', time: { created: epoch } });
   f.trees.splice(1, 2);
   await f.runner.tick(false, epoch + 10 * 60_000);
   assert.ok(!branch());
