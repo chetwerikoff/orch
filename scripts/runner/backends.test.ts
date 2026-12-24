@@ -322,7 +322,7 @@ test('a Claude transcript ending in the rate_limit API error before metadata ent
     return noticeCandidates(state).find(n => n.kind === 'stopped')!.text;
   };
   assert.equal(await facts([user('start'), error, { type: 'cost-state' }, { type: 'last-prompt' }]),
-    'ses_orch_1 idle since 12345; failed rate_limit; usage limit: relaunch with start 1 --model zai-coding-plan/glm-5.4#high --reason "<text>"');
+    'ses_orch_1 idle since 12345; failed rate_limit; usage limit: relaunch with start 1 --model \'zai-coding-plan/glm-5.4#high\' --reason "<text>"');
   // The error is only the marker while it is the last assistant/user entry.
   assert.equal(await facts([user('start'), error, user('retry'), { type: 'cost-state' }]), 'ses_orch_1 idle since 12345');
   assert.equal(await facts([user('start'), { ...error, error: 'authentication_failed' }]), 'ses_orch_1 idle since 12345; failed authentication_failed');
