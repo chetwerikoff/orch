@@ -86,11 +86,13 @@ There is no runner state file.
   `~/.config/orch/<project>.env` (loaded by the runner template): a `term_*`
   handle, used as is, or `title:<exact pane title>`. Orca gives every pane a new
   handle after a reboot, so the `title:` form survives it. `scripts/runner/architect-terminal.ts`
-  is the one resolver: it lists `"$ORCA_CLI_COMMAND" terminal list --json`, picks
-  the single terminal whose `worktreePath` is the project checkout (the runner's
-  working directory) and whose `title` equals the pane title, and errors naming the
-  title when zero or several match. `wakeArchitect` and `scripts/architect-weekly.sh`
-  resolve the value through it; run `node scripts/runner/architect-terminal.ts`
+  is the one resolver: it lists `"$ORCA_CLI_COMMAND" terminal list --json` and picks the single
+  terminal whose `worktreePath` is the project checkout (the runner's working directory) and whose
+  `title` equals the pane title. Only when the list has no match, it reads `"$ORCA_CLI_COMMAND"
+  terminal show --terminal <handle> --json` for each terminal of the project checkout and matches
+  `result.terminal.title`; a failed `show` counts as no match for that terminal. It errors naming
+  the title when zero or several match and never reads terminals of other checkouts with `show`.
+  `wakeArchitect` and `scripts/architect-weekly.sh` resolve the value through it; run `node scripts/runner/architect-terminal.ts`
   from the project checkout with the two variables set to print the handle. The
   machine-local runner-failed hook (`~/.local/state/orch/bin/runner-failed.sh`,
   untracked) is operator-owned and uses the resolver only once edited: in its
