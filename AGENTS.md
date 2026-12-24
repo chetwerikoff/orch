@@ -100,7 +100,7 @@ See [recipes and rationale](docs/coworker-delegation.md).
 | Opus reviewer, lens | Claude Code, Opus high | Separate fresh sessions; spec and PR review. |
 | GPT reviewer | `ORCH_REVIEW_GPT_MODEL`; after a usage limit `ORCH_REVIEW_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent, any other provider on OpenCode V2 (`opencode2`) | Fresh session per review; spec and PR review. |
 | Editor | Claude Code, Opus medium (T3: high) | Fresh session; decides and applies reviewer findings. |
-| Worker | `ORCH_WORKER_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
+| Worker | T1/T2 `ORCH_WORKER_MODEL`, T3 `ORCH_WORKER_T3_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; another model needs `start --model ... --reason`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
 | Merge agent | Fresh agent on `main`, models `ORCH_MERGE_MODELS` in order | Merges, adopts locally, removes the worker worktree. |
 | Orchestrator | `ORCH_ORCHESTRATOR_MODEL`: `cursor/<model>` on Cursor Agent, `anthropic/<model>[#<effort>]` on Claude Code, any other provider on OpenCode V2 (`opencode2`) | Queue, escalations, runner notices about stuck workers ([prompt](prompts/orchestrator.md)). |
 | Runner | Script | Drives every deterministic post-worker transition. |
