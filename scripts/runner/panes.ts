@@ -10,6 +10,8 @@ export type ListViewers = () => Promise<Viewer[]>;
 export type PaneTarget = { session: string } | { unit: string };
 
 const HANDLE = 'ORCA_TERMINAL_HANDLE=';
+// The `opencode2` launcher execs `opencode.exe`.
+const OPENCODE = ['opencode.exe', 'opencode2', 'opencode'];
 // The process exited during the scan, or belongs to another user.
 const UNREADABLE = ['ENOENT', 'ESRCH', 'EACCES', 'EPERM'];
 
@@ -32,12 +34,13 @@ export async function listViewers(root = '/proc'): Promise<Viewer[]> {
   return viewers;
 }
 
-// Whole argv elements only. A background or tool-run process inherits its agent's pane
+// The viewer program and whole argv elements only. A background or tool-run process inherits its agent's pane
 // handle, so only the foreground job of a terminal is that pane's viewer.
 function shows({ argv, foreground }: Viewer, target: PaneTarget): boolean {
   const names = (flag: string, value: string) => argv.some((a, i) => a === flag && argv[i + 1] === value);
   if (!foreground) return false;
-  return 'session' in target ? names('--session', target.session) : basename(argv[0]) === 'journalctl' && names('-u', target.unit);
+  const program = basename(argv[0]);
+  return 'session' in target ? OPENCODE.includes(program) && names('--session', target.session) : program === 'journalctl' && names('-u', target.unit);
 }
 
 export const oneLine = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').trim();

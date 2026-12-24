@@ -131,13 +131,17 @@ export class V2Backend implements WorkerBackend {
 
 const STOP_POLL_MS = 2000;
 const STOP_TIMEOUT_MS = 2 * 60_000;
-// Stop one worker unit and wait until it is gone. `is-active` already fails
-// while a unit is `deactivating`, so only ActiveState proves the writer exited.
+// `is-active` already fails while a unit is `deactivating`, so only ActiveState
+// proves its process exited. An absent unit reads `inactive`.
+export async function unitStopped(run: Run, unit: string) {
+  const state = (await run('systemctl', ['--user', 'show', '--property=ActiveState', '--value', unit])).trim();
+  return state === 'inactive' || state === 'failed';
+}
+// Stop one worker unit and wait until it is gone.
 export async function stopUnit(run: Run, unit: string, wait: Wait = delay) {
   await run('systemctl', ['--user', 'stop', '--no-block', unit]);
   for (let elapsed = 0; ; elapsed += STOP_POLL_MS) {
-    const state = (await run('systemctl', ['--user', 'show', '--property=ActiveState', '--value', unit])).trim();
-    if (state === 'inactive' || state === 'failed') return;
+    if (await unitStopped(run, unit)) return;
     if (elapsed >= STOP_TIMEOUT_MS) throw new Error(`Timed out waiting 2 minutes for ${unit} to stop; nothing was sent.`);
     await wait(STOP_POLL_MS);
   }

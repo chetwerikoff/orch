@@ -216,6 +216,7 @@ function fixture(count = 1, origin = orchOrigin) {
       }
     }
     if (file === 'systemctl') {
+      if (args[1] === 'show') return units.has(args.at(-1)!) ? 'active\n' : 'inactive\n';
       if (units.has(args.at(-1)!)) return 'active\n';
       throw Object.assign(new Error('inactive'), { stdout: 'inactive\n', code: 3 });
     }
@@ -3866,7 +3867,7 @@ test('relaunch closes nothing when worker activity is unreadable', async () => {
   };
   await f.runner.start(1, v2Model);
   assert.deepEqual(closedPanes(f), []);
-  assert.deepEqual(f.output.filter(line => line.includes('activity unreadable')), ['#1 earlier panes left open, worker activity unreadable: server unreachable']);
+  assert.deepEqual(f.output.filter(line => line.includes('unreadable')), ['panes left open, activity of ses_orch_1 unreadable: server unreachable']);
 });
 
 test('merged PR keeps orch:active and the merge pane while the merge session runs, then closes once', async () => {
@@ -3890,6 +3891,60 @@ test('merged PR keeps orch:active and the merge pane while the merge session run
     assert.equal(await f.runner.tick(false, epoch), true);
     assert.deepEqual(closedPanes(f), ['term_merge'], state);
   }
+});
+
+// A unit that `is-active` already reports as not active while its process is still running.
+function stopping(f: ReturnType<typeof fixture>, id: string) {
+  const unit = `orch-claude-${claudeUUID(id)}`, inner = f.runner.run, read = f.runner.readTranscript;
+  f.units.delete(unit);
+  // Its transcript is what still makes the session exist.
+  f.runner.readTranscript = async path => path.includes(claudeUUID(id)) ? { entries: [{ type: 'user', uuid: 'u1', timestamp: '2026-12-24T00:00:00Z', message: { content: 'orch-msg: m\nwork' } }], mtime: 1 } : read(path);
+  f.runner.run = async (file, args, cwd, input) => file === 'systemctl' && args[1] === 'show' && args.at(-1) === unit ? 'deactivating\n' : inner(file, args, cwd, input);
+}
+
+test('a stopping unit keeps its worker pane', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
+  await f.runner.start(1, claudeWorker);
+  f.viewers.push(openCodePane('ses_orch_1', 'term_v2'), journalPane('ses_orch_1_2', 'term_stopping'));
+  stopping(f, 'ses_orch_1_2');
+  await f.runner.start(1, v2Model);
+  assert.deepEqual(closedPanes(f), ['term_v2']);
+});
+
+test('a stopping merge unit keeps its pane and orch:active', async () => {
+  const f = fixture(); const head = readyPR(f, 1), merge = `ses_orch_1_merge_${head.slice(0, 7)}`;
+  Object.assign(f.prs.get(1), { merged_at: '2026-12-24T00:00:00Z', state: 'closed' });
+  f.viewers.push(journalPane(merge, 'term_merge'));
+  stopping(f, merge);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(closedPanes(f), []);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+});
+
+test('an earlier merge attempt that runs again keeps its pane at final cleanup', async () => {
+  const f = fixture(); const head = readyPR(f, 1), merge = `ses_orch_1_merge_${head.slice(0, 7)}`;
+  Object.assign(f.prs.get(1), { merged_at: '2026-12-24T00:00:00Z', state: 'closed' });
+  for (const id of [merge, `${merge}_2`]) f.sessions.push({ id, location: { directory: main }, time: { created: epoch } });
+  f.live[merge] = { type: 'running' };
+  f.viewers.push(openCodePane(merge, 'term_resumed'), openCodePane(`${merge}_2`, 'term_last'));
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(closedPanes(f), ['term_last']);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+});
+
+test('an earlier adoption attempt that runs again keeps its pane when the train finishes', async () => {
+  const { f, session, msg, branch } = landedFixture();
+  await f.runner.tick(false, epoch);
+  f.lastMessages.set(session, limitIdle());
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  f.viewers.push(openCodePane(session, 'term_a1'), openCodePane(`${session}_2`, 'term_a2'));
+  f.live[session] = { type: 'running' };
+  f.lastMessages.delete(session);
+  f.messages.set(`${session}_2`, new Set([`${msg}_2`]));
+  f.trees.splice(1, 2);
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.ok(!branch());
+  assert.deepEqual(closedPanes(f), ['term_a2']);
 });
 
 test('a failed pane close does not keep orch:active', async () => {

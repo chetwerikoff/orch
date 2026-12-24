@@ -851,15 +851,21 @@ The runner closes the Orca panes of sessions that are finished or replaced
 (`panes.ts`). Only the view closes; the session and its transcript stay.
 
 A pane is found from live processes on this host, with no stored handle and no
-title: a process with `--session <id>` (OpenCode) or a `journalctl` with
-`-u <unit>` (Claude Code, Cursor) as whole argv elements, running as the
+title: an OpenCode binary with `--session <id>`, or a `journalctl` with
+`-u <unit>` (Claude Code, Cursor), as whole argv elements, running as the
 foreground job of its terminal, names the pane in `ORCA_TERMINAL_HANDLE`. No
 other environment variable is read. A viewer that a person opened by hand on a
 finished session matches too.
 
+Every close first reads the session's activity. A pane closes only when the
+session is absent from `session.active`, or its unit's `ActiveState` is
+`inactive` or `failed`; a running or stopping session keeps it, and an
+unreadable state closes nothing. Label removal and train branch deletion wait
+for the last attempt by the same test.
+
 | When | Panes closed |
 | --- | --- |
-| `start`, after the new worker's pane opens | the Issue's earlier workers that are not active (`session.active` or the unit state, read then; unreadable closes nothing) |
+| `start`, after the new worker's pane opens | the Issue's earlier workers |
 | next merge or train-adoption attempt opens its pane | the attempt it replaces |
 | merged PR whose Issue still has `orch:active` (closed Issue, or the `finish` action) | every merge attempt for the merged head, once the last has stopped; until then `orch:active` stays |
 | train finished, before its branch is deleted | every adoption attempt |

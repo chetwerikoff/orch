@@ -32,7 +32,7 @@ async function close(processes: Parameters<typeof host>[0], targets: PaneTarget[
   return { closed, lines };
 }
 
-const tui = (id: string) => ['opencode2', '--session', id];
+const tui = (id: string) => ['/opt/opencode/bin/opencode.exe', '--session', id];
 
 test('only the exact session is matched, as whole argv elements of a foreground process', async () => {
   const { closed } = await close([
@@ -41,6 +41,7 @@ test('only the exact session is matched, as whole argv elements of a foreground 
     { argv: tui('ses_x_1319_2'), handle: 'term_longer_name' },
     { argv: ['sh', '-c', 'opencode2 --session ses_x_1319'], handle: 'term_mention' },
     { argv: ['grep', 'ses_x_1319'], handle: 'term_search' },
+    { argv: ['node', 'diagnose.js', '--session', 'ses_x_1319'], handle: 'term_other_program' },
     { argv: tui('ses_x_1319'), handle: 'term_background', background: true },
     { argv: tui('ses_x_1319') },
   ], [{ session: 'ses_x_1319' }]);

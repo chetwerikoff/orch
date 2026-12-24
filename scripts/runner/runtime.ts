@@ -15,7 +15,7 @@ import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
 import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel, envModel } from './models.ts';
 import type { WorkerModel } from './models.ts';
-import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure, transcriptPath, transcriptLimit } from './backends.ts';
+import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure, transcriptPath, transcriptLimit, unitStopped } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
 import { resolveArchitectTerminal } from './architect-terminal.ts';
 import { CursorBackend, listChats } from './cursor.ts';
@@ -338,34 +338,36 @@ export class Runner {
       names.push(name);
     }
   }
+  // The sessions whose process is certainly gone, read now. A stopping unit still runs.
+  async stoppedSessions(sessions: string[]): Promise<string[]> {
+    let running: Record<string, any> | undefined;
+    const stopped: string[] = [];
+    for (const id of sessions) {
+      const backend = this.backend(id);
+      if (backend instanceof V2Backend) {
+        running ??= (await this.api('session.active')).data as Record<string, any>;
+        if (!running[id]) stopped.push(id);
+      } else if (await unitStopped(this.run, backend instanceof CursorBackend ? await backend.unit() : (backend as ClaudeBackend).unit)) stopped.push(id);
+    }
+    return stopped;
+  }
+  // Closes the panes of those sessions that are stopped (docs/runner.md#panes). Never throws.
   async closeSessionPanes(sessions: string[], dryRun = false) {
     try {
-      const targets = await Promise.all(sessions.map(async id => {
+      const targets = await Promise.all((await this.stoppedSessions(sessions)).map(async id => {
         const backend = this.backend(id);
         if (backend instanceof V2Backend) return { session: id };
         return { unit: backend instanceof CursorBackend ? await backend.unit() : (backend as ClaudeBackend).unit };
       }));
-      await closePanes(targets, { run: this.run, orca: () => this.orca(), print: this.print, cwd: this.cwd, list: this.listViewers }, dryRun);
-    } catch (error) { this.print(`pane lookup failed for ${sessions.join(', ')}: ${oneLine(error)}`); }
-  }
-  // Panes of earlier workers that are not running. Activity is read now: `start` discovers without it.
-  async closeEarlierWorkerPanes(number: number, sessions: string[]) {
-    const idle: string[] = [];
-    try {
-      const active = sessions.some(id => this.backend(id) instanceof V2Backend) ? (await this.api('session.active')).data : {};
-      for (const id of sessions) {
-        const backend = this.backend(id);
-        if (!(backend instanceof V2Backend ? active[id] : await (backend as ClaudeBackend | CursorBackend).active())) idle.push(id);
-      }
-    } catch (error) { return this.print(`#${number} earlier panes left open, worker activity unreadable: ${oneLine(error)}`); }
-    if (idle.length) await this.closeSessionPanes(idle);
+      if (targets.length) await closePanes(targets, { run: this.run, orca: () => this.orca(), print: this.print, cwd: this.cwd, list: this.listViewers }, dryRun);
+    } catch (error) { this.print(`panes left open, activity of ${sessions.join(', ')} unreadable: ${oneLine(error)}`); }
   }
   // For a merged PR, orch:active means cleanup is still due: it stays while the last merge
   // attempt runs, then the attempts' panes close and it goes (docs/runner.md#panes).
   async finish(number: number, mergedHead: string | undefined, operator: string, operatorSessions: any[], dryRun: boolean) {
     const attempts = mergedHead ? await this.agentAttempts(mergeSession(this.target.key, number, mergedHead), operator, operatorSessions) : [];
     const last = attempts.at(-1);
-    if (last && (await this.backend(last).state()).active) return this.print(`#${number} keeps orch:active while merge session ${last} runs`);
+    if (last && !(await this.stoppedSessions([last])).length) return this.print(`#${number} keeps orch:active while merge session ${last} runs`);
     if (attempts.length) await this.closeSessionPanes(attempts, dryRun);
     if (!dryRun) await this.removeLabel(number, 'orch:active');
     return true;
@@ -949,7 +951,7 @@ export class Runner {
     const models = mergeModels(this.env);
     if (!session) return start(1, models[0]);
     const state = await this.backend(session).state();
-    if (state.active) return;
+    if (state.active || !(await this.stoppedSessions([session])).length) return;
     // A session that exists but was never prompted (a crash between create and
     // prompt) resumes here instead of being treated as finished adoption.
     if (!await this.hasMessage(session, messageID(this.target.key, 0, 'train', attemptSuffix(train.sha.slice(0, 7), k)))) {
@@ -1423,7 +1425,7 @@ export class Runner {
     if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');
     await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
     this.print(`#${number} WORKING ${id} ${tree.path}`);
-    await this.closeEarlierWorkerPanes(number, sessions);
+    await this.closeSessionPanes(sessions);
   }
 }
 // Lines of one untracked file, as `git diff --numstat` would count them; 0 for binaries
