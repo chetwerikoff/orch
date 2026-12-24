@@ -13,6 +13,7 @@ import { decide, trainCandidate, stepOf } from './decide.ts';
 import { trainBranchName } from './train.ts';
 import { facts } from './decide.test.ts';
 import { parseStartArgs } from './start.ts';
+import type { Viewer } from './panes.ts';
 import { CursorBackend } from './cursor.ts';
 import { readTranscript } from './backends.ts';
 import type { Transcript } from './backends.ts';
@@ -215,6 +216,7 @@ function fixture(count = 1, origin = orchOrigin) {
       }
     }
     if (file === 'systemctl') {
+      if (args[1] === 'show') return units.has(args.at(-1)!) ? 'active\n' : 'inactive\n';
       if (units.has(args.at(-1)!)) return 'active\n';
       throw Object.assign(new Error('inactive'), { stdout: 'inactive\n', code: 3 });
     }
@@ -282,7 +284,9 @@ function fixture(count = 1, origin = orchOrigin) {
     throw new Error(`Unhandled fake command ${file} ${args.join(' ')}`);
   };
   const runner = new Runner(main, { ...modelEnv, ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
-  return { project, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
+  const viewers: Viewer[] = [];
+  runner.listViewers = async () => viewers;
+  return { project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
     commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; },
     delayTerminalReset: (polls: number) => { terminalResetPolls = polls; } };
 }
@@ -3821,4 +3825,172 @@ test('a limited Claude review posts nothing and sends no outage notice until a l
     await f.runner.tick(false, epoch + minutes(5));
     assert.equal(runs.length, 2, label);
   }
+});
+
+// Viewer processes as the host shows them: an OpenCode TUI, or a journalctl following a unit.
+const openCodePane = (id: string, handle: string): Viewer => ({ argv: ['opencode2', '--session', id, ''], handle, foreground: true });
+const journalPane = (id: string, handle: string): Viewer => ({ argv: ['journalctl', '--user', '-f', '-u', `orch-claude-${claudeUUID(id)}`, ''], handle, foreground: true });
+const orcaCalls = (f: ReturnType<typeof fixture>, verb: 'create' | 'close') => f.calls.flatMap((c, at) => c.file === '/orca-cli' && c.args[0] === 'terminal' && c.args[1] === verb ? [{ at, args: c.args }] : []);
+const closedPanes = (f: ReturnType<typeof fixture>) => orcaCalls(f, 'close').map(c => c.args[c.args.indexOf('--terminal') + 1]);
+
+const claudeWorker = { providerID: 'anthropic', id: 'claude-sonnet-5-5' };
+
+test('relaunch closes the earlier worker pane after the new one opens, to Claude and to OpenCode', async () => {
+  for (const [model, pane] of [[claudeWorker, journalPane], [v2Model, openCodePane]] as const) {
+    const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
+    f.viewers.push(openCodePane('ses_orch_1', 'term_old'), pane('ses_orch_1_2', 'term_new'), openCodePane('ses_orchestrator', 'term_orchestrator'));
+    await f.runner.start(1, model);
+    assert.deepEqual(closedPanes(f), ['term_old']);
+    assert.ok(orcaCalls(f, 'close')[0].at > orcaCalls(f, 'create')[0].at);
+  }
+});
+
+test('relaunch reads activity fresh and keeps the panes of running workers', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; // ses_orch_1 is in session.active
+  f.sessions.push({ id: 'ses_orch_1_2', location: { directory: `${worker}1` }, time: { created: epoch } });
+  f.viewers.push(openCodePane('ses_orch_1', 'term_running'), openCodePane('ses_orch_1_2', 'term_idle'));
+  await f.runner.start(1, claudeWorker);
+  assert.deepEqual(closedPanes(f), ['term_idle']);
+  // The Claude worker just started is a running unit: a further relaunch keeps its pane.
+  f.viewers.splice(0, 2, journalPane('ses_orch_1_3', 'term_claude'));
+  await f.runner.start(1, v2Model);
+  assert.deepEqual(closedPanes(f), ['term_idle']);
+});
+
+test('relaunch closes nothing when worker activity is unreadable', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
+  f.viewers.push(openCodePane('ses_orch_1', 'term_old'));
+  const inner = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'opencode2' && args[1] === 'session.active') throw new Error('server\nunreachable');
+    return inner(file, args, cwd, input);
+  };
+  await f.runner.start(1, v2Model);
+  assert.deepEqual(closedPanes(f), []);
+  assert.deepEqual(f.output.filter(line => line.includes('unreadable')), ['panes left open, activity of ses_orch_1 unreadable: server unreachable']);
+});
+
+test('merged PR keeps orch:active and the merge pane while the merge session runs, then closes once', async () => {
+  for (const state of ['closed', 'open'] as const) {
+    const f = fixture(); const head = readyPR(f, 1), merge = `ses_orch_1_merge_${head.slice(0, 7)}`;
+    f.issues.get(1).state = state;
+    Object.assign(f.prs.get(1), { merged_at: '2026-12-24T00:00:00Z', state: 'closed' });
+    if (state === 'closed') f.trees.splice(1); // the merge agent already removed the worker worktree
+    f.sessions.push({ id: merge, location: { directory: main }, time: { created: epoch } });
+    f.live[merge] = { type: 'running' };
+    f.viewers.push(openCodePane(merge, 'term_merge'));
+    const labelled = () => f.issues.get(1).labels.some((l: any) => l.name === 'orch:active');
+    assert.equal(await f.runner.tick(false, epoch), true);
+    assert.deepEqual([closedPanes(f), labelled()], [[], true], state);
+    delete f.live[merge];
+    assert.equal(await f.runner.tick(true, epoch), true);
+    assert.deepEqual([closedPanes(f), labelled()], [[], true], `${state} dry-run`);
+    assert.match(f.output.join('\n'), /would close pane term_merge of ses_orch_1_merge_\w+ \(dry-run\)/);
+    assert.equal(await f.runner.tick(false, epoch), true);
+    assert.deepEqual([closedPanes(f), labelled()], [['term_merge'], false], state);
+    assert.equal(await f.runner.tick(false, epoch), true);
+    assert.deepEqual(closedPanes(f), ['term_merge'], state);
+  }
+});
+
+// A unit that `is-active` already reports as not active while its process is still running.
+function stopping(f: ReturnType<typeof fixture>, id: string) {
+  const unit = `orch-claude-${claudeUUID(id)}`, inner = f.runner.run, read = f.runner.readTranscript;
+  f.units.delete(unit);
+  // Its transcript is what still makes the session exist.
+  f.runner.readTranscript = async path => path.includes(claudeUUID(id)) ? { entries: [{ type: 'user', uuid: 'u1', timestamp: '2026-12-24T00:00:00Z', message: { content: 'orch-msg: m\nwork' } }], mtime: 1 } : read(path);
+  f.runner.run = async (file, args, cwd, input) => file === 'systemctl' && args[1] === 'show' && args.at(-1) === unit ? 'deactivating\n' : inner(file, args, cwd, input);
+}
+
+test('a stopping unit keeps its worker pane', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
+  await f.runner.start(1, claudeWorker);
+  f.viewers.push(openCodePane('ses_orch_1', 'term_v2'), journalPane('ses_orch_1_2', 'term_stopping'));
+  stopping(f, 'ses_orch_1_2');
+  await f.runner.start(1, v2Model);
+  assert.deepEqual(closedPanes(f), ['term_v2']);
+});
+
+test('a stopping merge unit keeps its pane and orch:active', async () => {
+  const f = fixture(); const head = readyPR(f, 1), merge = `ses_orch_1_merge_${head.slice(0, 7)}`;
+  Object.assign(f.prs.get(1), { merged_at: '2026-12-24T00:00:00Z', state: 'closed' });
+  f.viewers.push(journalPane(merge, 'term_merge'));
+  stopping(f, merge);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(closedPanes(f), []);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+});
+
+test('an earlier merge attempt that runs again keeps its pane at final cleanup', async () => {
+  const f = fixture(); const head = readyPR(f, 1), merge = `ses_orch_1_merge_${head.slice(0, 7)}`;
+  Object.assign(f.prs.get(1), { merged_at: '2026-12-24T00:00:00Z', state: 'closed' });
+  for (const id of [merge, `${merge}_2`]) f.sessions.push({ id, location: { directory: main }, time: { created: epoch } });
+  f.live[merge] = { type: 'running' };
+  f.viewers.push(openCodePane(merge, 'term_resumed'), openCodePane(`${merge}_2`, 'term_last'));
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.deepEqual(closedPanes(f), ['term_last']);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+});
+
+test('an earlier adoption attempt that runs again keeps its pane when the train finishes', async () => {
+  const { f, session, msg, branch } = landedFixture();
+  await f.runner.tick(false, epoch);
+  f.lastMessages.set(session, limitIdle());
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  f.viewers.push(openCodePane(session, 'term_a1'), openCodePane(`${session}_2`, 'term_a2'));
+  f.live[session] = { type: 'running' };
+  f.lastMessages.delete(session);
+  f.messages.set(`${session}_2`, new Set([`${msg}_2`]));
+  f.trees.splice(1, 2);
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.ok(!branch());
+  assert.deepEqual(closedPanes(f), ['term_a2']);
+});
+
+test('a failed pane close does not keep orch:active', async () => {
+  const f = fixture(); const head = readyPR(f, 1), merge = `ses_orch_1_merge_${head.slice(0, 7)}`;
+  Object.assign(f.prs.get(1), { merged_at: '2026-12-24T00:00:00Z', state: 'closed' });
+  f.sessions.push({ id: merge, location: { directory: main }, time: { created: epoch } });
+  f.viewers.push(openCodePane(merge, 'term_merge'));
+  const inner = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (args[0] === 'terminal' && args[1] === 'close') throw new Error('orca is down');
+    return inner(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
+  assert.ok(f.output.includes(`pane term_merge of ${merge} not closed: orca is down`));
+});
+
+test('the next merge attempt closes the limited attempt pane after its own opens', async () => {
+  const f = fixture(); const head = readyPR(f, 1), merge = `ses_orch_1_merge_${head.slice(0, 7)}`;
+  await f.runner.tick(false, epoch);
+  f.viewers.push(openCodePane(merge, 'term_m1'), openCodePane(`${merge}_2`, 'term_m2'));
+  f.lastMessages.set(merge, limitIdle());
+  await f.runner.tick(true, epoch);
+  assert.deepEqual(closedPanes(f), []);
+  assert.ok(f.output.includes(`would close pane term_m1 of ${merge} (dry-run)`));
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(closedPanes(f), ['term_m1']);
+  assert.ok(orcaCalls(f, 'close')[0].at > orcaCalls(f, 'create').at(-1)!.at);
+});
+
+test('train adoption: a limited attempt pane closes on the next, the rest before the branch goes', async () => {
+  const { f, session, msg, branch } = landedFixture();
+  f.runner.env.ORCH_MERGE_MODELS = 'openai/gpt-6-luna#medium,anthropic/claude-haiku-5-5';
+  await f.runner.tick(false, epoch);
+  f.viewers.push(openCodePane(session, 'term_a1'), journalPane(`${session}_2`, 'term_a2'));
+  f.lastMessages.set(session, limitIdle());
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.deepEqual(closedPanes(f), ['term_a1']);
+  assert.ok(orcaCalls(f, 'close')[0].at > orcaCalls(f, 'create').at(-1)!.at);
+  // The last attempt stops with the worktrees cleaned up. term_a1 is still listed, as after an interrupted tick.
+  f.units.clear();
+  f.trees.splice(1, 2);
+  f.runner.readTranscript = async path => path.includes(claudeUUID(`${session}_2`)) ? { entries: [{ type: 'user', uuid: `${msg}_2`, timestamp: '2026-12-16T00:00:00Z', message: { content: `orch-msg: ${msg}_2\nadopt` } }], mtime: 1 } : undefined;
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.ok(!branch());
+  assert.deepEqual(closedPanes(f), ['term_a1', 'term_a1', 'term_a2']);
+  const deletion = f.calls.findIndex(c => c.file === 'git' && c.args[0] === 'push' && c.args.includes('--delete'));
+  assert.ok(orcaCalls(f, 'close').at(-1)!.at < deletion);
 });
