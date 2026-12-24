@@ -56,6 +56,7 @@ function fixture() {
       if (path === 'repos/chetwerikoff/orch/issues/1') return JSON.stringify({ state: 'open', body, labels: [] });
       if (path.includes('/pulls?')) return '[]';
       if (path.endsWith('/labels')) return '[]';
+      if (path.endsWith('/comments')) return JSON.stringify({});
     }
     if (file === '/orca-cli') {
       if (args[0] === 'worktree') return '{"ok":true,"result":{"worktree":{"id":"native","identity":{"key":"exact-native-identity"}}}}';
@@ -65,8 +66,8 @@ function fixture() {
   };
   const read = async (path: string) => transcripts.get(path);
   const backend = (n = name) => new ClaudeBackend(n, 'orch', directory, run, read, '/home/test');
-  const runtime = () => {
-    const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli' }, run, () => {}, read);
+  const runtime = (env: Record<string, string | undefined> = {}) => {
+    const runner = new Runner(directory, { HOME: '/home/test', ORCA_CLI_COMMAND: '/orca-cli', ORCH_WORKER_MODEL: 'anthropic/sonnet#high', ...env }, run, () => {}, read);
     runner.listViewers = async () => []; // never the host's processes
     return runner;
   };
@@ -217,7 +218,7 @@ test('V2 switchModelAfterAttach waits for the TUI variant reset and switches aft
 
 test('provider selects backend, Claude preflight and journal terminal; next start shares suffixes', async () => {
   const f = fixture();
-  await f.runtime().start(1, parseStartArgs(['1', '--model', 'anthropic/sonnet#high'], {}).model);
+  await f.runtime().start(1, parseStartArgs(['1', '--model', 'anthropic/sonnet#high']).model);
   assert.ok(f.calls.some(c => c.file === 'claude' && c.args[0] === '--version'));
   assert.ok(f.calls.some(c => c.file === 'systemd-run' && c.args[0] === '--version'));
   assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[0] === '--version'));
@@ -225,7 +226,7 @@ test('provider selects backend, Claude preflight and journal terminal; next star
   assert.ok(terminal.args.some(a => a.startsWith(`journalctl --user -f -n all -o json --all -u ${f.backend().unit} | jq -nrR --unbuffered -f '`) && a.endsWith(`/scripts/runner/claude-log.jq'`)));
   assert.ok(terminal.args.includes('identity:exact-native-identity'));
   assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel'));
-  await f.runtime().start(1, parseStartArgs(['1', '--model', 'other/model'], {}).model);
+  await f.runtime().start(1, parseStartArgs(['1', '--model', 'other/model']).model, 'test');
   assert.equal(f.v2.at(-1).id, `${name}_2`);
   assert.deepEqual(f.v2.at(-1).model, { providerID: 'other', id: 'model' });
 });
@@ -305,8 +306,7 @@ test('Claude unit transport failures do not authorize prompt delivery', async ()
 
 test('start without --model uses ORCH_WORKER_MODEL; an anthropic value selects Claude Code', async () => {
   const f = fixture();
-  const { model } = parseStartArgs(['1'], { ORCH_WORKER_MODEL: 'anthropic/claude-sonnet-5-5#high' });
-  await f.runtime().start(1, model);
+  await f.runtime({ ORCH_WORKER_MODEL: 'anthropic/claude-sonnet-5-5#high' }).start(1);
   const launch = f.calls.find(c => c.file === 'systemd-run' && c.args.includes('claude'))!;
   assert.deepEqual(launch.args.slice(launch.args.indexOf('--model'), launch.args.indexOf('--model') + 4), ['--model', 'claude-sonnet-5-5', '--effort', 'high']);
   assert.ok(!f.calls.some(c => c.file === 'opencode2' && c.args[1] === 'session.create'));
@@ -322,7 +322,7 @@ test('a Claude transcript ending in the rate_limit API error before metadata ent
     return noticeCandidates(state).find(n => n.kind === 'stopped')!.text;
   };
   assert.equal(await facts([user('start'), error, { type: 'cost-state' }, { type: 'last-prompt' }]),
-    'ses_orch_1 idle since 12345; failed rate_limit; usage limit: relaunch with start 1 --model zai-coding-plan/glm-5.4#high');
+    'ses_orch_1 idle since 12345; failed rate_limit; usage limit: relaunch with start 1 --model zai-coding-plan/glm-5.4#high --reason "<text>"');
   // The error is only the marker while it is the last assistant/user entry.
   assert.equal(await facts([user('start'), error, user('retry'), { type: 'cost-state' }]), 'ses_orch_1 idle since 12345');
   assert.equal(await facts([user('start'), { ...error, error: 'authentication_failed' }]), 'ses_orch_1 idle since 12345; failed authentication_failed');
