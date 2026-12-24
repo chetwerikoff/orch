@@ -34,6 +34,23 @@ const modelEnv = {
 const v2Model = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'medium' };
 const trustedComment = (body: string) => ({ body, user: { login: 'maintainer' }, author_association: 'OWNER' });
 const orchOrigin = 'https://github.com/chetwerikoff/orch.git';
+// Route the runner's connect-only V2 transport through the fixture's fake opencode2
+// command, so existing tests can keep intercepting runner.run.
+function fakeV2Transport(runner: Runner) {
+  runner.v2Api = async (operation, params = {}, body) => {
+    const args = ['api', operation];
+    for (const [k, v] of Object.entries(params)) args.push('--param', `${k}=${v}`);
+    if (body !== undefined) args.push('--data', JSON.stringify(body));
+    const output = await runner.run('opencode2', args, runner.cwd);
+    return output.trim() ? JSON.parse(output) : undefined;
+  };
+  runner.v2ReviewRun = async (value, input, cwd, session, file, prompt) => {
+    const args = ['run', '--session', session, '-m', value];
+    if (file !== undefined) args.push('--file', file);
+    args.push(prompt);
+    return runner.run('opencode2', args, cwd);
+  };
+}
 function fixture(count = 1, origin = orchOrigin) {
   const project = parseOrigin(origin.includes('github.com') ? origin : orchOrigin); // other origins only test the error path
   const key = project.key;
@@ -291,6 +308,8 @@ function fixture(count = 1, origin = orchOrigin) {
   };
   const runner = new Runner(main, { ...modelEnv, ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
   runner.probeService = async () => true;
+  runner.serviceGeneration = async () => 'none';
+  fakeV2Transport(runner);
   const viewers: Viewer[] = [];
   runner.listViewers = async () => viewers;
   return { project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
@@ -491,6 +510,54 @@ test('merge session with no outcome and inactive once waits; second consecutive 
   assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
   assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:active'));
 });
+test('merge stop hold resets after an intervening failed tick', async () => {
+  const f = fixture();
+  delete f.live.ses_orch_1;
+  f.comments.set(101, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: PASS\nscenarios:\n  - pass`)]);
+  await f.runner.tick(false, epoch);
+  const merge = `ses_orch_1_merge_${sha.slice(0, 7)}`;
+  f.lastMessages.set(merge, { id: 'msg_merge_last', type: 'assistant', time: { created: epoch } });
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStop, 'msg_merge_last');
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStopTick, 35);
+  const run = f.runner.run;
+  let failPulls = true;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (failPulls && file === 'gh' && args.includes('GET') && args.some(a => a.includes('/pulls?'))) {
+      failPulls = false;
+      throw new Error('GitHub unavailable');
+    }
+    return run(file, args, cwd, input);
+  };
+  assert.equal(await f.runner.tick(false, epoch + 10 * 60_000), false);
+  f.runner.run = run;
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStopTick, 35);
+  await f.runner.tick(false, epoch + 15 * 60_000);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStopTick, 45);
+  await f.runner.tick(false, epoch + 20 * 60_000);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+});
+test('merge stop hold resets after a service restart with an unchanged last message', async () => {
+  const f = fixture();
+  delete f.live.ses_orch_1;
+  f.comments.set(101, [trustedComment(`orch-smoke-report\nhead-sha: ${sha}\nresult: PASS\nscenarios:\n  - pass`)]);
+  let generation = 'gen1';
+  f.runner.serviceGeneration = async () => generation;
+  await f.runner.tick(false, epoch);
+  const merge = `ses_orch_1_merge_${sha.slice(0, 7)}`;
+  f.lastMessages.set(merge, { id: 'msg_merge_last', type: 'assistant', time: { created: epoch } });
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStop, 'msg_merge_last');
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStopService, 'gen1');
+  generation = 'gen2';
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+  assert.equal(f.sessions.find(s => s.id === merge)!.metadata?.orchStopService, 'gen2');
+  await f.runner.tick(false, epoch + 15 * 60_000);
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:escalated'));
+});
 test('merge session with a pending ask waits for a confirmed stop before sending the asks notice', async () => {
   const f = fixture();
   delete f.live.ses_orch_1;
@@ -539,6 +606,24 @@ test('tick fails naming opencode2-service when the service never answers', async
     };
     await assert.rejects(() => f.runner.tick(false, epoch), /opencode2-service/);
     assert.equal(f.calls.filter(c => c.file === 'systemctl' && c.args.includes('restart')).length, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('dry-run tick probes without recovery and fails naming opencode2-service', async () => {
+  const f = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'orch-service-'));
+  try {
+    f.runner.env.XDG_STATE_HOME = dir;
+    let clock = 0;
+    const kills: string[] = [];
+    f.runner.now = () => clock;
+    f.runner.wait = async ms => { clock += ms; };
+    f.runner.probeService = async () => false;
+    f.runner.kill = (pid, signal) => { kills.push(`${signal} ${pid}`); };
+    await assert.rejects(() => f.runner.tick(true, epoch), /opencode2-service.*dry-run/);
+    assert.ok(clock >= 60_000);
+    assert.equal(f.calls.filter(c => c.file === 'systemctl' && c.args.includes('restart')).length, 0);
+    assert.equal(f.calls.filter(c => c.file === 'opencode2').length, 0);
+    assert.deepEqual(kills, []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('merge prompt states the READY contract with review and smoke settled', async () => {
@@ -1152,6 +1237,7 @@ test('session discovery follows V2 cursors without repeating first-page order', 
     return JSON.stringify({ data: Array.from({ length: 100 }, (_, i) => ({ id: `ses_orch_1_${i}` })), cursor: { next: 'next_page' } });
   });
   runner.probeService = async () => true;
+  fakeV2Transport(runner);
   assert.equal((await runner.sessions(worker)).length, 101);
   assert.equal(calls.length, 2);
 });
@@ -1167,6 +1253,7 @@ test('smoke history follows V2 message cursors and preserves the user-type filte
     return JSON.stringify({ data: Array.from({ length: 100 }, (_, i) => ({ id: `msg_other_${i}` })), cursor: { next: 'next_page' } });
   });
   runner.probeService = async () => true;
+  fakeV2Transport(runner);
   assert.equal(await runner.smokeStarted('ses_orch_1', 1), true);
   assert.equal(calls.length, 3);
 });
@@ -1980,6 +2067,24 @@ test('train adoption session with no outcome and inactive once waits; second con
   await f.runner.tick(false, epoch + 10 * 60_000);
   assert.equal(notices().length, 1);
   assert.ok((f.inboxes.get('ses_orchestrator') ?? []).some(m => m.id.includes('_asks_')));
+  assert.ok(!branch());
+});
+test('train adoption stop hold resets after a service restart with an unchanged last message', async () => {
+  const { f, session, branch, notices } = landedFixture();
+  let generation = 'gen1';
+  f.runner.serviceGeneration = async () => generation;
+  await f.runner.tick(false, epoch);
+  f.lastMessages.set(session, { id: 'msg_adopt_last', type: 'assistant', time: { created: epoch } });
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(f.sessions.find(s => s.id === session)!.metadata?.orchStop, 'msg_adopt_last');
+  assert.equal(f.sessions.find(s => s.id === session)!.metadata?.orchStopService, 'gen1');
+  generation = 'gen2';
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.deepEqual(notices(), []);
+  assert.ok(branch());
+  assert.equal(f.sessions.find(s => s.id === session)!.metadata?.orchStopService, 'gen2');
+  await f.runner.tick(false, epoch + 15 * 60_000);
+  assert.equal(notices().length, 1);
   assert.ok(!branch());
 });
 test('train: a usage limit moves adoption to the next model; exhaustion notices once', async () => {
@@ -3626,6 +3731,8 @@ test('progress wake: a failed send is retried, a failed marker post resends, a m
   // A restarted runner reads the marker.
   const restarted = new Runner(main, f.runner.env, run, () => {});
   restarted.probeService = async () => true;
+  restarted.serviceGeneration = async () => 'none';
+  fakeV2Transport(restarted);
   await restarted.tick(false, wakeMinute(75));
   assert.equal(progressSends(f).length, 2);
 });

@@ -189,3 +189,148 @@ test('ensureService names opencode2-service when the restart command fails', asy
     await assert.rejects(() => runner.ensureService(), /opencode2-service.*unit missing/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+async function requestBody(req: any): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString('utf8');
+}
+test('direct V2 transport calls the registered service over HTTP without invoking opencode2', async () => {
+  const paths: string[] = [];
+  let auth = '';
+  await withHttpServer(async (req, res) => {
+    paths.push(req.url);
+    auth = req.headers.authorization ?? '';
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/info') res.end(JSON.stringify({ version: '2.6.7', pid: 4242 }));
+    else if (req.url === '/api/session/active') res.end(JSON.stringify({ data: { ses_x: { type: 'running' } } }));
+    else { res.statusCode = 404; res.end('{}'); }
+  }, async url => {
+    const dir = stateDir({ id: 'gen1', url, pid: 4242, version: '2.6.7', password: 'secret' });
+    try {
+      const calls: string[] = [];
+      const { runner } = serviceRunner({ XDG_STATE_HOME: dir }, async (file, args) => {
+        calls.push(`${file} ${args.join(' ')}`);
+        throw new Error(`unexpected ${file} ${args.join(' ')}`);
+      });
+      runner.apiTimeoutMs = 1000;
+      assert.deepEqual(await runner.api('session.active'), { data: { ses_x: { type: 'running' } } });
+      assert.deepEqual(paths, ['/api/info', '/api/session/active']);
+      assert.equal(auth, `Basic ${Buffer.from('opencode:secret').toString('base64')}`);
+      assert.deepEqual(calls, []);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+test('successful probe followed by a transport timeout fails without client-owned recovery', async () => {
+  const paths: string[] = [];
+  await withHttpServer(async (req, res) => {
+    paths.push(req.url);
+    if (req.url === '/api/info') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ version: '2.6.7', pid: 4242 }));
+    }
+    // /api/session/active never answers, so the direct transport times out.
+  }, async url => {
+    const dir = stateDir({ id: 'gen1', url, pid: 4242, version: '2.6.7', password: 'secret' });
+    try {
+      const calls: string[] = [], kills: string[] = [];
+      const { runner } = serviceRunner({ XDG_STATE_HOME: dir }, async (file, args) => {
+        calls.push(`${file} ${args.join(' ')}`);
+        throw new Error(`unexpected ${file} ${args.join(' ')}`);
+      });
+      runner.kill = (pid, signal) => { kills.push(`${signal} ${pid}`); };
+      runner.apiTimeoutMs = 50;
+      await assert.rejects(() => runner.api('session.active'), /timed out/);
+      assert.deepEqual(paths, ['/api/info', '/api/session/active']);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(kills, []);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+test('direct V2 review run prompts, waits, and returns assistant text without opencode2', async () => {
+  let promptBody: any;
+  const paths: string[] = [];
+  await withHttpServer(async (req, res) => {
+    paths.push(`${req.method} ${req.url}`);
+    const body = req.method === 'GET' || req.method === 'DELETE' ? '' : await requestBody(req);
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/info') return void res.end(JSON.stringify({ version: '2.6.7', pid: 4242 }));
+    if (req.method === 'POST' && req.url === '/api/session') return void res.end(JSON.stringify({ data: { id: 'ses_reviewer' } }));
+    if (req.method === 'POST' && req.url === '/api/session/ses_reviewer/prompt') {
+      promptBody = JSON.parse(body);
+      return void res.end(JSON.stringify({ data: promptBody }));
+    }
+    if (req.method === 'GET' && req.url === '/api/session/ses_reviewer/permission') return void res.end(JSON.stringify({ data: [] }));
+    if (req.method === 'GET' && req.url === '/api/session/ses_reviewer/form') return void res.end(JSON.stringify({ data: [] }));
+    if (req.method === 'POST' && req.url === '/api/experimental/session/ses_reviewer/wait') { res.statusCode = 204; return void res.end(); }
+    if (req.method === 'GET' && req.url.startsWith('/api/session/ses_reviewer/message')) {
+      return void res.end(JSON.stringify({ data: [
+        { id: 'msg_idle', type: 'idle', outcome: 'succeeded', time: { created: 3 } },
+        { id: 'msg_assistant', type: 'assistant', content: [{ type: 'text', text: 'NO_FINDINGS\norch-review-complete\n' }], time: { created: 2 } },
+        { id: promptBody.id, type: 'user', time: { created: 1 } },
+      ], cursor: {} }));
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  }, async url => {
+    const dir = stateDir({ id: 'gen1', url, pid: 4242, version: '2.6.7', password: 'secret' });
+    try {
+      const calls: string[] = [];
+      const { runner } = serviceRunner({ XDG_STATE_HOME: dir }, async (file, args) => {
+        calls.push(`${file} ${args.join(' ')}`);
+        throw new Error(`unexpected ${file} ${args.join(' ')}`);
+      });
+      runner.apiTimeoutMs = 1000;
+      const result = await runner.reviewRun('openai/gpt-6.1-sol#medium', 'Review input\n', '/repo', 'orch-review-complete');
+      assert.equal(result.error, undefined);
+      assert.equal(result.session, 'ses_reviewer');
+      assert.equal(result.output, 'NO_FINDINGS\norch-review-complete\n');
+      assert.equal(promptBody.delivery, 'steer');
+      assert.match(promptBody.id, /^msg_/);
+      assert.match(promptBody.text, /Review the attached context\./);
+      assert.match(promptBody.text, /<file name="context\.md">\nReview input\n\n<\/file>/);
+      assert.deepEqual(calls, []);
+      assert.ok(paths.includes('POST /api/session/ses_reviewer/prompt'));
+      assert.ok(paths.some(p => p.startsWith('GET /api/session/ses_reviewer/message')));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+test('overlapping recovery serializes on the host lock and rechecks health before restarting', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orch-service-'));
+  try {
+    let healthy = false, restarts = 0;
+    let releaseRestart: (() => void) | undefined;
+    let restartStartedResolve: (() => void) | undefined;
+    const restartStarted = new Promise<void>(resolve => { restartStartedResolve = resolve; });
+    const makeRunner = (onLockWait?: () => void) => {
+      let clock = 0;
+      const runner = new Runner('/repo', { XDG_STATE_HOME: dir }, async (file, args) => {
+        if (file === 'systemctl' && args.includes('restart')) {
+          restarts++;
+          restartStartedResolve?.();
+          await new Promise<void>(resolve => { releaseRestart = resolve; });
+          healthy = true;
+          return '';
+        }
+        throw new Error(`unexpected ${file} ${args.join(' ')}`);
+      });
+      runner.now = () => clock;
+      runner.wait = async ms => {
+        clock += ms;
+        if (ms === 250) onLockWait?.();
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      runner.probeService = async () => healthy;
+      return runner;
+    };
+    const first = makeRunner();
+    const firstDone = first.ensureService();
+    await restartStarted;
+    let released = false;
+    const second = makeRunner(() => {
+      if (!released) { released = true; releaseRestart?.(); }
+    });
+    await Promise.all([firstDone, second.ensureService()]);
+    assert.equal(restarts, 1);
+    assert.equal(healthy, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -101,12 +101,16 @@ export class V2Backend implements WorkerBackend {
       ...(outcome ? { outcome } : {}), ...(last?.id ? { lastMessageId: last.id } : {}),
       ...(metadata ? { metadata } : {}), ...(failure ? { failure } : {}) };
   }
-  // Record that the runner saw this stop once, so a second consecutive tick can confirm it.
-  async markStopSeen(marker: string, metadata: Record<string, any> = {}) {
-    await this.api('session.update', { sessionID: this.name }, { metadata: { ...metadata, orchStop: marker } });
+  // Record that the runner saw this stop once, bound to the tick and service generation.
+  async markStopSeen(marker: string, metadata: Record<string, any> = {}, tick?: number, service?: string) {
+    await this.api('session.update', { sessionID: this.name }, { metadata: {
+      ...metadata, orchStop: marker,
+      ...(tick === undefined ? {} : { orchStopTick: tick }),
+      ...(service === undefined ? {} : { orchStopService: service }),
+    } });
   }
   async clearStopSeen(metadata: Record<string, any> = {}) {
-    const { orchStop, ...rest } = metadata;
+    const { orchStop, orchStopTick, orchStopService, ...rest } = metadata;
     await this.api('session.update', { sessionID: this.name }, { metadata: rest });
   }
   async pendingRequests() {

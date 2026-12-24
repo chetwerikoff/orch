@@ -285,19 +285,27 @@ Before the first V2 call of a tick or command, the runner probes the registered
 service directly at `GET /api/info` with the password from
 `$XDG_STATE_HOME/opencode/service.json` (default
 `~/.local/state/opencode/service.json`), checking the reported PID and version
-against that registration. It never uses the `opencode2` client for the probe:
-the client starts or replaces a missing or hung service as its own child, which
-dies with the oneshot tick. The probe keeps asking for up to 60 seconds, so a
-slow service is not treated as hung; a service that answers is never restarted.
+against that registration. It never uses the `opencode2` client for the probe or
+for any runner V2 call: the client starts or replaces a missing or hung service
+as its own child, which dies with the oneshot tick. Runner V2 API calls and V2
+review runs use a connect-only HTTP transport against the registered service, so
+a successful probe cannot be followed by client-owned recovery. The probe keeps
+asking for up to 60 seconds, so a slow service is not treated as hung; a service
+that answers is never restarted.
 
-If the probe still fails after 60 seconds, the runner checks the registered PID
-against the port owner (`ss -ltnp`) and the unit's `MainPID`. When the port is
-held by the registered process outside `opencode2-service`, it sends that exact
-PID `SIGTERM` (and `SIGKILL` if it still owns the port after 5 seconds), then
-runs `systemctl --user restart opencode2-service` once. It waits up to 60
-seconds for the probe to answer; if it still does not, the tick fails naming
-`opencode2-service`. The runner never starts a service process as a child of the
-tick.
+If the probe still fails after 60 seconds, `tick --dry-run` fails naming
+`opencode2-service` without stopping or restarting anything. An effectful tick
+takes the host-local recovery lock
+`$XDG_STATE_HOME/opencode/service-recovery.lock`, then rechecks health for up to
+60 seconds inside that boundary before signaling or restarting, so overlapping
+project ticks do not restart a service another tick already recovered. If it is
+still unresponsive, the runner checks the registered PID against the port owner
+(`ss -ltnp`) and the unit's `MainPID`. When the port is held by the registered
+process outside `opencode2-service`, it sends that exact PID `SIGTERM` (and
+`SIGKILL` if it still owns the port after 5 seconds), then runs `systemctl --user
+restart opencode2-service` once. It waits up to 60 seconds for the probe to
+answer; if it still does not, the tick fails naming `opencode2-service`. The
+runner never starts a service process as a child of the tick.
 
 ### Claude Code workers
 
@@ -861,11 +869,14 @@ train state file: branch names are the state.
   entries remain — and delete the branch only after the last attempt
   stops and every member still listed with `orch:active` reads `merged_at`.
   For a V2 adoption session, a stop with no recorded outcome for its last turn
-  must hold on two consecutive ticks before its `asks` or `train-adoption`
-  notices, pane closes, or branch deletion; the first inactive tick records the
-  last message ID in the session metadata (`orchStop`) and an active tick clears
-  it. A turn with a recorded outcome (`succeeded`, `failed` or `interrupted`)
-  proceeds on the first inactive tick.
+  must hold on two consecutive eligible ticks before its `asks` or
+  `train-adoption` notices, pane closes, or branch deletion; the first inactive
+  tick records the last message ID in the session metadata (`orchStop`), bound to
+  that tick (`orchStopTick`) and the observed service generation
+  (`orchStopService`), and an active tick clears all three. If the marker, the
+  previous eligible tick, or the service generation does not match, the read is
+  treated as the first observation. A turn with a recorded outcome (`succeeded`,
+  `failed` or `interrupted`) proceeds on the first inactive tick.
 - **Push credential.** The landing push uses the credential helper configured
   for the operator checkout (`gh auth git-credential`). A train with a member
   that changes `.github/workflows/` needs the `workflow` scope on that
@@ -912,11 +923,12 @@ rejects, gets one follow-up in the same session with the same model and read-onl
 limits: restate the complete result in the required format, without reviewing
 again. The first review input and this follow-up end with the same required
 closing lines, one text for PR reviews and one for spec reviews. Only the reply
-is parsed (V2: `opencode2 run --session`; Claude Code:
-`--session-id` on the first run, `--resume` on the follow-up; Cursor Agent:
-`cursor-agent -p --mode ask --trust --model <model> --output-format json` with
-the review input on stdin and `result` as the reply text, then `--resume
-<session_id>` with the same `--mode ask` for the follow-up). Cursor review
+is parsed (V2: direct HTTP prompt, wait, and message read against the registered
+service; Claude Code: `--session-id` on the first run, `--resume` on the
+follow-up; Cursor Agent: `cursor-agent -p --mode ask --trust --model <model>
+--output-format json` with the review input on stdin and `result` as the reply
+text, then `--resume <session_id>` with the same `--mode ask` for the follow-up).
+Cursor review
 commands never pass `--force` or `--yolo`. A non-zero exit, `is_error: true`, or
 output that is not that JSON is an execution error. There is no follow-up after
 an execution error, a failed V2 turn such as a usage limit, or empty output. Failed execution, or a verdict still unusable after the follow-up
@@ -929,8 +941,8 @@ no reviewer runs, nothing is posted, no round is used, the tick prints
 `#<N> review waits: …` and succeeds, and a later tick derives the review again.
 With the turn not running, the tick fails.
 
-Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When `opencode2 run` fails or
-returns unusable output (after any follow-up), the runner reads the review
+Each GPT review run reads `ORCH_REVIEW_GPT_MODEL`. When the V2 review run fails
+or returns unusable output (after any follow-up), the runner reads the review
 session's last message; a failed V2 idle is a usage limit when its `error.type`
 starts with `provider.` and contains `limit` or is `provider.quota`, or its
 `error.type` starts with `provider.` and its error message contains `insufficient
@@ -945,11 +957,14 @@ other outage, or a failing fallback, is a reviewer outage as above.
 A merge agent that stopped on a usage limit is replaced for the same head by the
 next `ORCH_MERGE_MODELS` entry (session `ses_<key>_<N>_merge_<sha7>_<k>`, k >= 2);
 a non-limit stop or the end of the list escalates. For a V2 merge session, a stop
-with no recorded outcome for its last turn must hold on two consecutive ticks
-before it escalates or sends a notice: the first inactive tick records the last
-message ID in the session metadata (`orchStop`), and an active tick clears it. A
-turn with a recorded outcome (`succeeded`, `failed` or `interrupted`) proceeds on
-the first inactive tick as before.
+with no recorded outcome for its last turn must hold on two consecutive eligible
+ticks before it escalates or sends a notice: the first inactive tick records the
+last message ID in the session metadata (`orchStop`), bound to that tick
+(`orchStopTick`) and the observed service generation (`orchStopService`), and an
+active tick clears all three. If the marker, the previous eligible tick, or the
+service generation does not match, the read is treated as the first observation.
+A turn with a recorded outcome (`succeeded`, `failed` or `interrupted`) proceeds
+on the first inactive tick as before.
 
 ### Orchestrator notices
 
