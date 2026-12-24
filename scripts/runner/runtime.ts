@@ -38,6 +38,14 @@ class OrchestratorBusy extends Error {
 type ReviewLimit = () => Promise<LimitReset | undefined>;
 type IssuePlan = { f: Facts; d: Decision; issue: any; tree?: Worktree; context?: unknown };
 const isArchitectDecision = (comment: Comment) => authorizedComment(comment) && /^orch-architect-decision\r?(?:\n|$)/.test(comment.body ?? '');
+function cursorReviewReply(raw: string): { text: string; session: string } {
+  let data: any;
+  try { data = JSON.parse(raw); } catch { throw new Error('cursor-agent returned invalid JSON'); }
+  if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.is_error !== 'boolean') throw new Error('cursor-agent returned invalid review JSON');
+  if (data.is_error) throw new Error(`cursor-agent reported is_error: ${typeof data.result === 'string' && data.result.trim() ? data.result : 'true'}`);
+  if (typeof data.result !== 'string' || typeof data.session_id !== 'string' || !data.session_id) throw new Error('cursor-agent review JSON lacks result or session_id');
+  return { text: data.result, session: data.session_id };
+}
 // Authorized architect decisions are part of the specification the reviewers receive.
 function architectDecisionSection(comments: Comment[]): string {
   const decisions = comments.filter(isArchitectDecision).sort((a, b) => {
@@ -1074,13 +1082,19 @@ export class Runner {
     const gpt = a.reviewers.includes('gpt') ? requireEnv(this.env, 'ORCH_REVIEW_GPT_MODEL') : undefined;
     const third = a.reviewers.includes('third') ? modelText(envModel(this.env, 'ORCH_REVIEW_THIRD_MODEL')) : undefined;
     await Promise.all(a.reviewers.map(async reviewer => {
-      const used = reviewer === 'gpt' ? gpt! : reviewer === 'opus' ? 'anthropic/opus#high' : third!;
-      const run = await this.reviewResult(used, input, operator, specReviewerResult, reviewEndings.spec);
-      const result = run.result;
-      if (!result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
-        await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: gpt\nround: ${a.round}\nresult: skipped (gpt limit)` });
-        return;
+      let used = reviewer === 'gpt' ? gpt! : reviewer === 'opus' ? 'anthropic/opus#high' : third!;
+      let run = await this.reviewResult(used, input, operator, specReviewerResult, reviewEndings.spec);
+      if (!run.result && reviewer === 'gpt' && run.session && (await lastFailure(this.api.bind(this), run.session).catch(() => undefined))?.limit) {
+        const fallback = envModel(this.env, 'ORCH_REVIEW_FALLBACK_MODEL');
+        if (fallback.providerID === 'cursor') {
+          used = modelText(fallback);
+          run = await this.reviewResult(used, input, operator, specReviewerResult, reviewEndings.spec);
+        } else {
+          await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: gpt\nround: ${a.round}\nresult: skipped (gpt limit)` });
+          return;
+        }
       }
+      const result = run.result;
       if (!result) { await this.reviewOutage(f, reviewer, a.round, run, true); return; }
       await this.writeGitHub(`${this.repos}/issues/${f.number}/comments`, 'POST', { body: `orch-spec-review\nreviewer: ${reviewer}\nround: ${a.round}\nmodel: ${used}\n${result.text}` });
     }));
@@ -1149,11 +1163,12 @@ export class Runner {
       return { result: dropped ? undefined : reply, session, limit };
     } catch (error: any) { return { error: error.message, session, limit }; }
   }
-  // One read-only review run. Anthropic models run through Claude Code, everything else
-  // through a fresh OpenCode V2 session. A failure comes back as `error`; `session` is
-  // the V2 session whose last message says why it failed. `followUp` asks the same
-  // session, with the same model and read-only limits, to restate its result. `limit` reads
-  // whether a Claude run ended on a usage limit.
+  // One read-only review run. Anthropic models run through Claude Code, Cursor
+  // models through Cursor Agent, and every other provider through a fresh
+  // OpenCode V2 session. A failure comes back as `error`; `session` is the V2
+  // session whose last message says why it failed. `followUp` asks the same
+  // session, with the same model and read-only limits, to restate its result. `limit`
+  // reads whether a Claude run ended on a usage limit.
   async reviewRun(value: string, input: string, cwd: string, ending: string): Promise<{ output?: string; error?: string; session?: string; followUp?: () => Promise<string>; limit?: ReviewLimit }> {
     const model = parseModel(value)!;
     const restate = `${restatePrompt}\n\n${ending}`;
@@ -1163,6 +1178,14 @@ export class Runner {
       const limit = async () => transcriptLimit(await this.readTranscript(transcriptPath(this.env.HOME, cwd, id)));
       try { return { output: await claude('--session-id', input), followUp: () => claude('--resume', restate), limit }; }
       catch (error: any) { return { error: error.message, limit }; }
+    }
+    if (model.providerID === 'cursor') {
+      const base = ['-p', '--mode', 'ask', '--trust', '--model', model.id, '--output-format', 'json'];
+      const cursor = async (extra: string[], text: string) => cursorReviewReply(await this.run('cursor-agent', [...base, ...extra], cwd, text));
+      try {
+        const first = await cursor([], input);
+        return { output: first.text, followUp: async () => (await cursor(['--resume', first.session], restate)).text };
+      } catch (error: any) { return { error: error.message }; }
     }
     let session: string | undefined;
     const opencode = (...args: string[]) => this.run('opencode2', ['run', '--session', session!, '-m', value, ...args], cwd);
