@@ -15,6 +15,8 @@ import { parseTrains, trainBranchName, trainIsRed } from './train.ts';
 import type { TrainRef, TrainRefs } from './train.ts';
 import { mergeModels, parseModel, requireEnv, tickModels, modelText, orchestratorFallbackModel, envModel } from './models.ts';
 import type { WorkerModel } from './models.ts';
+import { resolveStartChoice, workerModelComment } from './start.ts';
+import type { StartArgs } from './start.ts';
 import { V2Backend, ClaudeBackend, readTranscript, lastFailure, idleFailure, transcriptPath, transcriptLimit, unitStopped } from './backends.ts';
 import type { WorkerBackend, ReadTranscript } from './backends.ts';
 import { resolveArchitectTerminal } from './architect-terminal.ts';
@@ -1369,17 +1371,24 @@ export class Runner {
     await this.githubFacts(f, issue, operatorSessions, operator.path);
     return { stage: decide(f).stage, asks: f.requests.length > 0 };
   }
-  async start(number: number, model: WorkerModel) {
+  async start(number: number, request?: StartArgs | WorkerModel, reasonArg?: string) {
     const { owner, key } = await this.identity();
-    await this.run(this.orca(), ['--version'], this.cwd);
+    const isModel = Boolean(request && 'providerID' in request);
+    const requestArgs = request && !isModel ? request as StartArgs : undefined;
+    const requestedModel = isModel ? request as WorkerModel : requestArgs?.model;
+    const reason = (isModel ? reasonArg : requestArgs?.reason)?.trim();
+    const args: StartArgs = { number, ...(requestedModel ? { model: requestedModel } : {}), ...(reason ? { reason } : {}) };
+    const issue = await this.gh(`${this.repos}/issues/${number}`);
+    const tier = tierOf(issue.body);
+    const choice = resolveStartChoice(tier, args, this.env);
+    const model = choice.model;
+    if (issue.state !== 'open' || issue.pull_request) throw new Error('start requires an open Issue.');
     const isClaude = model.providerID === 'anthropic';
     const isCursor = model.providerID === 'cursor';
     if (isCursor && model.variant) throw new Error('Cursor models do not accept #<variant>');
+    await this.run(this.orca(), ['--version'], this.cwd);
     await this.run(isCursor ? 'cursor-agent' : isClaude ? 'claude' : 'opencode2', ['--version'], this.cwd);
     if (isClaude || isCursor) await this.run('systemd-run', ['--version'], this.cwd);
-    const issue = await this.gh(`${this.repos}/issues/${number}`);
-    tierOf(issue.body);
-    if (issue.state !== 'open' || issue.pull_request) throw new Error('start requires an open Issue.');
     // A READY PR needs the runner's merge, not a worker: re-add the label and stop. READY is the
     // decision a tick would take from the same facts, with the escalation about to be cleared.
     const open = (await this.pages(`${this.repos}/pulls?state=open&head=${owner}:orch/${number}`))[0];
@@ -1424,6 +1433,7 @@ export class Runner {
     if (backend instanceof V2Backend) await backend.switchModelAfterAttach(model);
     if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');
     await this.writeGitHub(`${this.repos}/issues/${number}/labels`, 'POST', { labels: ['orch:active'] });
+    if (choice.record) await this.writeGitHub(`${this.repos}/issues/${number}/comments`, 'POST', { body: workerModelComment(choice) });
     this.print(`#${number} WORKING ${id} ${tree.path}`);
     await this.closeSessionPanes(sessions);
   }

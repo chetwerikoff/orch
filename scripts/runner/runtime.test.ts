@@ -283,7 +283,7 @@ function fixture(count = 1, origin = orchOrigin) {
     }
     throw new Error(`Unhandled fake command ${file} ${args.join(' ')}`);
   };
-  const runner = new Runner(main, { ...modelEnv, ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
+  const runner = new Runner(main, { ...modelEnv, ORCH_WORKER_MODEL: 'openai/gpt-6.1-sol#medium', ORCA_CLI_COMMAND: '/orca-cli', ORCH_ORCHESTRATOR_SESSION: 'ses_orchestrator' }, run, line => output.push(line));
   const viewers: Viewer[] = [];
   runner.listViewers = async () => viewers;
   return { project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
@@ -489,24 +489,27 @@ test('start new branch and start after worktree-only crash both use base worker 
     if (!exists) assert.ok(f.calls.find(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create')!.args.includes('--no-parent'));
   }
 });
-test('start parses default and explicit models, including optional variants', async () => {
+test('start parses explicit models and optional variants, with an optional reason', async () => {
   const cases = [
-    { args: ['1'], model: { providerID: 'anthropic', id: 'claude-sonnet-5-5', variant: 'high' } },
-    { args: ['1', '--model', 'zai-coding-plan/glm-5.3#high'], model: { providerID: 'zai-coding-plan', id: 'glm-5.3', variant: 'high' } },
-    { args: ['1', '--model', 'zai-coding-plan/glm-5.3'], model: { providerID: 'zai-coding-plan', id: 'glm-5.3' } },
+    { args: ['1'], parsed: { number: 1 } },
+    { args: ['1', '--model', 'zai-coding-plan/glm-5.3#high'], parsed: { number: 1, model: { providerID: 'zai-coding-plan', id: 'glm-5.3', variant: 'high' } } },
+    { args: ['1', '--model', 'zai-coding-plan/glm-5.3'], parsed: { number: 1, model: { providerID: 'zai-coding-plan', id: 'glm-5.3' } } },
+    { args: ['1', '--model', 'zai-coding-plan/glm-5.3', '--reason', '  another model  '], parsed: { number: 1, model: { providerID: 'zai-coding-plan', id: 'glm-5.3' }, reason: 'another model' } },
   ];
-  for (const { args, model } of cases) {
-    const parsed = parseStartArgs(args, modelEnv); assert.deepEqual(parsed, { number: 1, model });
-    if (model.providerID === 'anthropic') continue; // Claude start is covered in backends.test.ts
+  for (const { args, parsed } of cases) {
+    assert.deepEqual(parseStartArgs(args), parsed);
+    if (!parsed.model) continue;
     const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
-    await f.runner.start(parsed.number, parsed.model);
-    await f.runner.start(parsed.number, parsed.model);
-    for (const id of ['ses_orch_1', 'ses_orch_1_2']) assert.deepEqual(f.sessions.find(s => s.id === id).model, model);
+    f.runner.env.ORCH_WORKER_MODEL = `${parsed.model.providerID}/${parsed.model.id}${parsed.model.variant ? `#${parsed.model.variant}` : ''}`;
+    await f.runner.start(parsed.number, parsed);
+    await f.runner.start(parsed.number, parsed);
+    for (const id of ['ses_orch_1', 'ses_orch_1_2']) assert.deepEqual(f.sessions.find(s => s.id === id).model, parsed.model);
   }
   for (const args of [[], ['0'], ['-1'], ['1.5'], ['9007199254740992'], ['1', '--model'],
-    ['1', '--unknown', 'p/m'], ['1', '--model', 'p/m', 'extra'],
+    ['1', '--unknown', 'p/m'], ['1', '--model', 'p/m', 'extra'], ['1', '--reason', 'why'],
+    ['1', '--model', 'p/m', '--reason'], ['1', '--reason', 'why', '--model', 'p/m'],
     ...['model', '/model', 'provider/', 'p/m#', 'p/m#v#x', 'p /m', 'p/m#v x'].map(model => ['1', '--model', model])]) {
-    assert.throws(() => parseStartArgs(args, modelEnv), /Usage:/);
+    assert.throws(() => parseStartArgs(args), /Usage:/);
   }
 });
 test('OpenCode pane command passes OPENCODE_DB explicitly only when set', async () => {
@@ -527,8 +530,8 @@ test('V2 start and relaunch re-apply the configured model variant after opening 
   f.sessions.splice(1); f.trees.splice(1);
   const first = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'max' };
   const relaunch = { providerID: 'zai-coding-plan', id: 'glm-5.4', variant: 'high' };
-  await f.runner.start(1, first);
-  await f.runner.start(1, relaunch);
+  await f.runner.start(1, first, 'test');
+  await f.runner.start(1, relaunch, 'test');
   for (const [id, model] of [['ses_orch_1', first], ['ses_orch_1_2', relaunch]] as const) {
     const terminal = f.calls.findIndex(c => c.file === '/orca-cli' && c.args[0] === 'terminal' && c.args.includes(`opencode2 --session ${id}`));
     const sw = f.calls.findIndex(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel' && c.args.includes(`sessionID=${id}`));
@@ -544,7 +547,7 @@ test('V2 start waits for the TUI variant reset before re-applying the model', as
   f.sessions.splice(1); f.trees.splice(1);
   f.delayTerminalReset(2);
   const model = { providerID: 'openai', id: 'gpt-6.1-sol', variant: 'max' };
-  await f.runner.start(1, model);
+  await f.runner.start(1, model, 'test');
   const terminal = f.calls.findIndex(c => c.file === '/orca-cli' && c.args[0] === 'terminal');
   const sw = f.calls.findIndex(c => c.file === 'opencode2' && c.args[1] === 'session.switchModel');
   const gets = f.calls.slice(terminal + 1, sw).filter(c => c.file === 'opencode2' && c.args[1] === 'session.get');
@@ -2306,21 +2309,91 @@ test('each model variable missing or empty fails tick naming it, before any side
     }
   }
 });
-test('start takes ORCH_WORKER_MODEL only without --model, and names it when missing, before any command', async () => {
-  assert.deepEqual(parseStartArgs(['3'], modelEnv), { number: 3, model: { providerID: 'anthropic', id: 'claude-sonnet-5-5', variant: 'high' } });
-  assert.deepEqual(parseStartArgs(['3', '--model', 'zai-coding-plan/glm-5.4#high'], {}).model, { providerID: 'zai-coding-plan', id: 'glm-5.4', variant: 'high' });
-  for (const value of [undefined, '']) assert.throws(() => parseStartArgs(['3'], { ORCH_WORKER_MODEL: value }), /ORCH_WORKER_MODEL/);
-  assert.throws(() => parseStartArgs(['3'], { ORCH_WORKER_MODEL: 'nonsense' }), /ORCH_WORKER_MODEL/);
-  const f = fixture(); const errors: string[] = [];
-  assert.equal(await cli(['start', '999999'], new Runner(main, { ORCH_WORKER_MODEL: '' }, f.runner.run), line => errors.push(line)), 1);
-  assert.match(errors[0], /ORCH_WORKER_MODEL/); assert.deepEqual(f.calls, []);
+test('start picks the worker model by tier: T3 uses ORCH_WORKER_T3_MODEL, T1/T2 use ORCH_WORKER_MODEL', async () => {
+  const tierModel = { providerID: 'openai', id: 'tier-model', variant: 'medium' };
+  const t3Model = { providerID: 'openai', id: 't3-model', variant: 'medium' };
+  for (const [tier, expected] of [['T1', tierModel], ['T2', tierModel], ['T3', t3Model]] as const) {
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+    f.issues.get(1).body = issueBody.replace('tier: T2', `tier: ${tier}`);
+    f.runner.env.ORCH_WORKER_MODEL = 'openai/tier-model#medium';
+    f.runner.env.ORCH_WORKER_T3_MODEL = 'openai/t3-model#medium';
+    await f.runner.start(1);
+    assert.deepEqual(f.sessions.find(s => s.id === 'ses_orch_1').model, expected, tier);
+    assert.equal(f.comments.get(1), undefined, tier);
+  }
+});
+test('start --model X --reason launches X on every tier and records one Issue comment with both models and the reason', async () => {
+  const override = { providerID: 'zai-coding-plan', id: 'glm-5.4', variant: 'high' };
+  for (const tier of ['T1', 'T2', 'T3'] as const) {
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+    f.issues.get(1).body = issueBody.replace('tier: T2', `tier: ${tier}`);
+    const tierModel = tier === 'T3' ? 'openai/t3-model#medium' : 'openai/tier-model#medium';
+    f.runner.env.ORCH_WORKER_MODEL = 'openai/tier-model#medium';
+    f.runner.env.ORCH_WORKER_T3_MODEL = 'openai/t3-model#medium';
+    const errors: string[] = [];
+    assert.equal(await cli(['start', '1', '--model', 'zai-coding-plan/glm-5.4#high', '--reason', 'tier model is unavailable'], f.runner, line => errors.push(line)), 0, errors.join('\n'));
+    assert.deepEqual(f.sessions.find(s => s.id === 'ses_orch_1').model, override, tier);
+    assert.equal(f.comments.get(1)!.length, 1, tier);
+    const body = f.comments.get(1)![0].body;
+    assert.ok(body.includes('zai-coding-plan/glm-5.4#high'), body);
+    assert.ok(body.includes(tierModel), body);
+    assert.ok(body.includes('tier model is unavailable'), body);
+  }
+});
+test('start --model X without a nonempty reason fails with the correct form before any side effect when X differs from the tier model', async () => {
+  for (const reasonArgs of [[], ['--reason', ''], ['--reason', '   ']]) {
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+    f.runner.env.ORCH_WORKER_MODEL = 'openai/tier-model#medium';
+    const errors: string[] = [];
+    assert.equal(await cli(['start', '1', '--model', 'zai-coding-plan/glm-5.4#high', ...reasonArgs], f.runner, line => errors.push(line)), 1);
+    assert.match(errors[0], /start <N> --model .* --reason/);
+    assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create').length, 0);
+    assert.ok(!f.sessions.some(s => s.id.startsWith('ses_orch_1')));
+    assert.equal(f.comments.get(1), undefined);
+    assert.ok(!f.calls.some(c => c.file === 'gh' && c.args.includes('POST')));
+  }
+  const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+  f.runner.env.ORCH_WORKER_MODEL = 'openai/tier-model#medium';
+  const errors: string[] = [];
+  assert.equal(await cli(['start', '1', '--model', 'openai/tier-model#medium'], f.runner, line => errors.push(line)), 0, errors.join('\n'));
+  assert.deepEqual(f.sessions.find(s => s.id === 'ses_orch_1').model, { providerID: 'openai', id: 'tier-model', variant: 'medium' });
+  assert.equal(f.comments.get(1), undefined);
+});
+test('a T3 start with ORCH_WORKER_T3_MODEL unset fails naming it before any worktree, session or comment', async () => {
+  for (const value of [undefined, '', '  ']) for (const args of [['start', '1'], ['start', '1', '--model', 'zai-coding-plan/glm-5.4#high', '--reason', 'why']]) {
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+    f.issues.get(1).body = issueBody.replace('tier: T2', 'tier: T3');
+    f.runner.env.ORCH_WORKER_MODEL = 'openai/tier-model#medium';
+    if (value === undefined) delete f.runner.env.ORCH_WORKER_T3_MODEL;
+    else f.runner.env.ORCH_WORKER_T3_MODEL = value;
+    const errors: string[] = [];
+    assert.equal(await cli(args, f.runner, line => errors.push(line)), 1);
+    assert.match(errors[0], /ORCH_WORKER_T3_MODEL/);
+    assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create').length, 0);
+    assert.ok(!f.sessions.some(s => s.id.startsWith('ses_orch_1')));
+    assert.equal(f.comments.get(1), undefined);
+    assert.ok(!f.calls.some(c => c.file === 'gh' && c.args.includes('POST')));
+  }
+});
+test('missing or malformed tier model variables fail start naming the variable before any side effect', async () => {
+  for (const value of [undefined, '', 'nonsense']) {
+    const f = fixture(); f.prs.get(1).draft = true; f.sessions.splice(1); f.trees.splice(1);
+    if (value === undefined) delete f.runner.env.ORCH_WORKER_MODEL;
+    else f.runner.env.ORCH_WORKER_MODEL = value;
+    const errors: string[] = [];
+    assert.equal(await cli(['start', '1'], f.runner, line => errors.push(line)), 1);
+    assert.match(errors[0], /ORCH_WORKER_MODEL/);
+    assert.equal(f.calls.filter(c => c.file === '/orca-cli' && c.args[0] === 'worktree' && c.args[1] === 'create').length, 0);
+    assert.ok(!f.sessions.some(s => s.id.startsWith('ses_orch_1')));
+    assert.equal(f.comments.get(1), undefined);
+  }
 });
 test('a failed provider.chatgpt-limit V2 idle puts the reason and the fallback start command in the stopped notice', async () => {
   const f = fixture(); f.prs.get(1)!.draft = true; delete f.live.ses_orch_1; f.sessions[1].time.idle = epoch;
   f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
   f.lastMessages.set('ses_orch_1', limitIdle());
   await f.runner.tick(false, epoch);
-  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.chatgpt-limit; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high$/);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.chatgpt-limit; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high --reason "<text>"$/);
   // A non-limit failure names the reason but no relaunch command.
   const g = fixture(); g.prs.get(1)!.draft = true; delete g.live.ses_orch_1; g.sessions[1].time.idle = epoch;
   g.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
@@ -2334,7 +2407,7 @@ test('a failed provider.invalid-request V2 idle with exhausted credits puts the 
   f.checkRuns.set(sha, [{ id: 1, app: { id: 1 }, name: 'test', status: 'queued' }]);
   f.lastMessages.set('ses_orch_1', limitIdle('provider.invalid-request', creditsMessage));
   await f.runner.tick(false, epoch);
-  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.invalid-request; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high$/);
+  assert.match(f.inboxes.get('ses_orchestrator')![0].text, /^orch-notify #1 stopped \d+\nses_orch_1 idle since \d+; failed provider\.invalid-request; usage limit: relaunch with start 1 --model zai-coding-plan\/glm-5\.4#high --reason "<text>"$/);
 });
 // A failed orchestrator idle inside the window of the tick at `epoch`: [epoch - 5 min, epoch).
 const orchestratorLimit = (type = 'provider.chatgpt-limit') => ({ id: 'orch_limit', type: 'idle', outcome: 'failed', error: { type, message: 'weekly limit reached' }, time: { created: epoch - 60_000 } });
@@ -3546,7 +3619,7 @@ test('progress wake text: one line with the facts and the stop command before st
     assert.match(text, /^orch-notify #1 progress T2 \S+ worker ses_orch_1 model openai\/gpt-6\.1-sol#medium; /);
     assert.match(text, /step start \d{4}-.*; uncommitted lines 15, last edit \d{4}-[^;]*; commits since step start 2; other messages since step start 0; dependent Issues #7;/);
     assert.match(text, /cli\.ts say 1 --now "<text>"/);
-    assert.match(text, /opencode2 api POST \/api\/session\/ses_orch_1\/interrupt first, then node \S+cli\.ts start 1 --model <model>/);
+    assert.match(text, /opencode2 api POST \/api\/session\/ses_orch_1\/interrupt first, then node \S+cli\.ts start 1 --model <model> --reason "<text>"/);
     assert.doesNotMatch(progressMarkers(f)[0], /\/|opencode2|new\.ts/);
     f.local.unreadable = true;
     f.history.delete('ses_orch_1');
@@ -3737,7 +3810,7 @@ test('a limited Claude worker takes no prompt until one resume per limit; the CI
   await c.tick(epoch + minutes(5));
   assert.deepEqual(c.sent, []);
   assert.equal(notices(f).length, 1);
-  assert.match(notices(f)[0], new RegExp(`stopped [\\s\\S]*failed rate_limit; usage limit: relaunch with start 1 --model \\S+; limit resets ${new Date(reset).toISOString()}`));
+  assert.match(notices(f)[0], new RegExp(`stopped [\\s\\S]*failed rate_limit; usage limit: relaunch with start 1 --model \\S+ --reason "<text>"; limit resets ${new Date(reset).toISOString()}`));
   await c.tick(reset);
   assert.deepEqual(c.sent, [{ name: 'ses_orch_1', id: 'msg_orch_1_resume_lim1' }]);
   await c.tick(reset + minutes(5));
@@ -3867,7 +3940,7 @@ test('relaunch closes the earlier worker pane after the new one opens, to Claude
   for (const [model, pane] of [[claudeWorker, journalPane], [v2Model, openCodePane]] as const) {
     const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
     f.viewers.push(openCodePane('ses_orch_1', 'term_old'), pane('ses_orch_1_2', 'term_new'), openCodePane('ses_orchestrator', 'term_orchestrator'));
-    await f.runner.start(1, model);
+    await f.runner.start(1, model, 'test');
     assert.deepEqual(closedPanes(f), ['term_old']);
     assert.ok(orcaCalls(f, 'close')[0].at > orcaCalls(f, 'create')[0].at);
   }
@@ -3877,7 +3950,7 @@ test('relaunch reads activity fresh and keeps the panes of running workers', asy
   const f = fixture(); f.prs.get(1).draft = true; // ses_orch_1 is in session.active
   f.sessions.push({ id: 'ses_orch_1_2', location: { directory: `${worker}1` }, time: { created: epoch } });
   f.viewers.push(openCodePane('ses_orch_1', 'term_running'), openCodePane('ses_orch_1_2', 'term_idle'));
-  await f.runner.start(1, claudeWorker);
+  await f.runner.start(1, claudeWorker, 'test');
   assert.deepEqual(closedPanes(f), ['term_idle']);
   // The Claude worker just started is a running unit: a further relaunch keeps its pane.
   f.viewers.splice(0, 2, journalPane('ses_orch_1_3', 'term_claude'));
@@ -3932,7 +4005,7 @@ function stopping(f: ReturnType<typeof fixture>, id: string) {
 
 test('a stopping unit keeps its worker pane', async () => {
   const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
-  await f.runner.start(1, claudeWorker);
+  await f.runner.start(1, claudeWorker, 'test');
   f.viewers.push(openCodePane('ses_orch_1', 'term_v2'), journalPane('ses_orch_1_2', 'term_stopping'));
   stopping(f, 'ses_orch_1_2');
   await f.runner.start(1, v2Model);
