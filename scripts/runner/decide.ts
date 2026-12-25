@@ -28,7 +28,8 @@ export type SpecState = { reviews: SpecReview[]; editors: SpecEditor[]; lenses: 
 export type Facts = {
   number: number; now: number; key: string; flow: string; tier: 'T1' | 'T2' | 'T3';
   worker?: Session; step?: Step; workerIDs?: string[]; workerFallback?: string; merge?: Session; mergeNext?: boolean; requests: Request[];
-  localHead?: string; commitTime?: number; seen: string[];
+  // Completed compactions since the later of the last commit and the step start; undefined is unknown.
+  compactions?: number; localHead?: string; commitTime?: number; seen: string[];
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
   unlanded?: Predecessor[];
@@ -173,6 +174,7 @@ export function progressWakeText(f: Facts, p: ProgressFacts): string {
     `head clock ${minutes(clocks.head)}, step clock ${minutes(clocks.step)}, step start ${isoTime(f.step?.prompt?.at)}`,
     `uncommitted lines ${known(p.lines)}, last edit ${typeof p.edited === 'number' ? isoTime(p.edited) : known(p.edited)}`,
     `commits since step start ${known(p.commits)}`,
+    `compactions since last commit ${known(f.compactions)}`,
     `other messages since step start ${messages}`,
     `dependent Issues ${dependents}`,
     `choose continue, narrow, split, change model or relaunch`,
@@ -182,7 +184,7 @@ export function progressWakeText(f: Facts, p: ProgressFacts): string {
 }
 
 // These candidates also drive the free, local/V2-only read schedule.
-export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime'>) {
+export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime' | 'compactions'>) {
   const notices: { kind: string; key: string | number; text: string }[] = [];
   for (const r of f.requests) notices.push({ kind: 'asks', key: r.id, text: `${r.session}: ${r.text}` });
   const w = f.worker;
@@ -198,11 +200,14 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
     const due = `${periods >= 2 ? '; an order is due' : ''}${periods >= 3 ? '; an architect wake is due' : ''}`;
     // The step start is part of the ID: a new prompt on the same head restarts the periods.
     if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_${periods}`, text: `${w!.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head${due}` });
+    else if (typeof f.compactions === 'number' && f.compactions >= 3) {
+      notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_0`, text: `${w!.id} active; HEAD ${f.localHead}; ${f.compactions} completed compactions since last commit` });
+    }
   }
   return notices.map(n => ({ ...n, id: messageID(f.key, f.number, n.kind, n.key) }));
 }
 
-export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime' | 'seen'>): boolean {
+export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime' | 'compactions' | 'seen'>): boolean {
   if (Math.floor(f.now / 60_000) % 5 === 0) return true;
   if (f.worker?.idle !== undefined && !f.worker.active && f.now >= f.worker.idle && f.now - f.worker.idle < 120_000) return true;
   return noticeCandidates(f).some(n => n.kind === 'asks' && !f.seen.includes(n.id));

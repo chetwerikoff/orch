@@ -74,6 +74,7 @@ function fixture(count = 1, origin = orchOrigin) {
   const trees = [{ path: main, branch: 'main', head: base }];
   // Delivered V2 user messages in chronological order, and the worker worktree's local state.
   const history = new Map<string, { id: string; time: { created: number } }[]>();
+  const compactionMessages = new Map<string, any[]>();
   const local: { numstat: string; tracked: string[]; untracked: string[]; commits: number; unreadable?: boolean } = { numstat: '', tracked: [], untracked: [], commits: 0 };
   const pendingTerminalResets = new Map<string, number>();
   let terminalResetPolls = 0;
@@ -247,6 +248,7 @@ function fixture(count = 1, origin = orchOrigin) {
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
       if (op === 'session.message.list' && params.limit === '1' && !params.type) return json({ data: lastMessages.has(params.sessionID) ? [lastMessages.get(params.sessionID)] : [], cursor: {} });
       if (op === 'session.message.list' && params.type === 'user' && history.has(params.sessionID)) return json({ data: [...history.get(params.sessionID)!].reverse(), cursor: {} });
+      if (op === 'session.message.list' && params.type === 'compaction') return json({ data: compactionMessages.get(params.sessionID) ?? [], cursor: {} });
       if (op === 'session.message.list') return json({ data: params.type === 'idle' ? idleMessages : [...(messages.get(params.sessionID) ?? [])].map(id => ({ id })), cursor: {} });
       if (op === 'session.form.list') return json({ data: forms.get(params.sessionID) ?? [] });
       if (op === 'session.permission.list') return json({ data: permissions.get(params.sessionID) ?? [] });
@@ -337,7 +339,7 @@ function fixture(count = 1, origin = orchOrigin) {
   fakeV2Transport(runner);
   const viewers: Viewer[] = [];
   runner.listViewers = async () => viewers;
-  return { steps, descriptions, project, viewers, runner, history, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
+  return { steps, descriptions, project, viewers, runner, history, compactionMessages, local, calls, output, messages, inboxes, issues, sessions, prs, comments, events, idleMessages, lastMessages, units, statuses, live, trees, forms, permissions, setOpencodeRun: (fn: () => string) => { opencodeRun = fn; },
     commits, remoteRefs, checkRuns, heads, conflicts, pushes, setPushFailure: (fn: (args: string[]) => Error | undefined) => { pushFailure = fn; },
     delayTerminalReset: (polls: number) => { terminalResetPolls = polls; },
     setOpenCodeModels: (models: string[]) => { openCodeModels = models; },
@@ -3292,6 +3294,7 @@ test('widget origin: start names the worker and start message by key and reads a
   assert.equal(body.id, 'msg_widget_1_start_2');
   assert.match(body.text, /^You are the worker for acme\/Widget#1, in your own worktree on orch\/1\. Read this repository's own AGENTS\.md, /);
   assert.ok(body.text.includes(orchPath('docs/flow.md')));
+  assert.ok(body.text.includes('Keep a short notes file at /tmp/orch-widget-1-notes.md (facts found with file:line, decisions, next step): update it before long reads, and after a compaction read this file first and only the parts of sources it still needs. The file is outside the worktree, so it never reaches a commit and never blocks the cleanup.'));
   assert.ok(ghPaths(f).every(p => p.startsWith('repos/acme/Widget/')));
   assert.ok(ghPaths(f).some(p => p.startsWith('repos/acme/Widget/pulls?state=open&head=acme:orch/1')));
 });
@@ -3878,7 +3881,7 @@ test('progress wake text: one line with the facts and the stop command before st
     const [text] = progressSends(f);
     assert.doesNotMatch(text, /\n/);
     assert.match(text, /^orch-notify #1 progress T2 \S+ worker ses_orch_1 model openai\/gpt-6\.1-sol#medium; /);
-    assert.match(text, /step start \d{4}-.*; uncommitted lines 15, last edit \d{4}-[^;]*; commits since step start 2; other messages since step start 0; dependent Issues #7;/);
+    assert.match(text, /step start \d{4}-.*; uncommitted lines 15, last edit \d{4}-[^;]*; commits since step start 2; compactions since last commit 0; other messages since step start 0; dependent Issues #7;/);
     assert.match(text, /cli\.ts say 1 --now "<text>"/);
     assert.match(text, /opencode2 api POST \/api\/session\/ses_orch_1\/interrupt first, then node \S+cli\.ts start 1 --model <model> --reason "<text>"/);
     assert.doesNotMatch(progressMarkers(f)[0], /\/|opencode2|new\.ts/);
@@ -3886,7 +3889,7 @@ test('progress wake text: one line with the facts and the stop command before st
     f.history.delete('ses_orch_1');
     f.comments.delete(1);
     await f.runner.tick(false, wakeMinute(65));
-    assert.match(progressSends(f)[1], /step start unknown; uncommitted lines unknown, last edit unknown; commits since step start unknown;/);
+    assert.match(progressSends(f)[1], /step start unknown; uncommitted lines unknown, last edit unknown; commits since step start unknown; compactions since last commit 0;/);
     assert.match(progressMarkers(f)[0], /\nstep: ses_orch_1\n/);
   } finally { rmSync(dir, { recursive: true }); }
 });
@@ -3907,6 +3910,86 @@ test('progress wake is sent while a busy orchestrator defers its notice', async 
   assert.match(f.output.join('\n'), /#1 deferred: orchestrator busy msg_orch_1_no-progress_/);
   assert.equal(progressSends(f).length, 1);
   assert.equal(progressMarkers(f).length, 1);
+});
+
+const compactionMessage = (id: string, created: number, status = 'completed') => ({ id, type: 'compaction', status, time: { created } });
+const noProgressNotices = (f: ReturnType<typeof fixture>) => (f.inboxes.get('ses_orchestrator') ?? []).filter(m => /_no-progress_/.test(m.id));
+
+test('three completed compactions after the last commit send one early no-progress notice; two send none', async () => {
+  const f = fixture();
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.history.set('ses_orch_1', [{ id: 'msg_orch_1_start_1', time: { created: epoch } }]);
+  f.compactionMessages.set('ses_orch_1', [
+    compactionMessage('old', epoch - 1),
+    compactionMessage('c1', epoch + 60_000),
+    compactionMessage('running', epoch + 90_000, 'running'),
+    compactionMessage('failed', epoch + 100_000, 'failed'),
+    compactionMessage('c2', epoch + 120_000),
+    compactionMessage('c3', epoch + 180_000),
+  ]);
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  const notices = noProgressNotices(f);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].id, `msg_orch_1_no-progress_${sha}_${epoch}_0`);
+  assert.match(notices[0].text, /3 completed compactions since last commit/);
+  await f.runner.tick(false, epoch + 10 * 60_000);
+  assert.equal(noProgressNotices(f).length, 1);
+
+  const g = fixture();
+  g.history.set('ses_orch_1', [{ id: 'msg_orch_1_start_1', time: { created: epoch } }]);
+  g.compactionMessages.set('ses_orch_1', [compactionMessage('c1', epoch + 60_000), compactionMessage('c2', epoch + 120_000)]);
+  await g.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(noProgressNotices(g).length, 0);
+});
+
+test('a commit or a new runner prompt resets the compaction count', async () => {
+  const compactions = [
+    compactionMessage('c1', epoch + 60_000),
+    compactionMessage('c2', epoch + 120_000),
+    compactionMessage('c3', epoch + 180_000),
+  ];
+  const committed = fixture();
+  committed.history.set('ses_orch_1', [{ id: 'msg_orch_1_start_1', time: { created: epoch } }]);
+  committed.compactionMessages.set('ses_orch_1', compactions);
+  const inner = committed.runner.run;
+  committed.runner.run = async (file, args, cwd, input) => {
+    if (file === 'git' && args[0] === 'show' && args.includes('--format=%H %ct')) return `${sha} ${(epoch + 4 * 60_000) / 1000}`;
+    return inner(file, args, cwd, input);
+  };
+  await committed.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(noProgressNotices(committed).length, 0);
+
+  const stepped = fixture();
+  stepped.history.set('ses_orch_1', [
+    { id: 'msg_orch_1_start_1', time: { created: epoch } },
+    { id: 'msg_orch_1_ci_old', time: { created: epoch + 4 * 60_000 } },
+  ]);
+  stepped.compactionMessages.set('ses_orch_1', compactions);
+  await stepped.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(noProgressNotices(stepped).length, 0);
+});
+
+test('progress line names completed compactions, and unknown for an unreadable source with no early notice', async () => {
+  const f = longWorker();
+  f.compactionMessages.set('ses_orch_1', [
+    compactionMessage('old', epoch - 1),
+    compactionMessage('c1', epoch + 60_000),
+    compactionMessage('c2', epoch + 120_000),
+  ]);
+  await f.runner.tick(false, wakeMinute(60));
+  assert.match(progressSends(f)[0], /compactions since last commit 2/);
+
+  const g = longWorker();
+  const inner = g.runner.run;
+  g.runner.run = async (file, args, cwd, input) => {
+    if (file === 'opencode2' && args[1] === 'session.message.list' && args.includes('type=compaction')) throw new Error('compaction source down');
+    return inner(file, args, cwd, input);
+  };
+  await g.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(noProgressNotices(g).length, 0);
+  assert.match(g.output.join('\n'), /#1 compactions unreadable: compaction source down/);
+  await g.runner.tick(false, wakeMinute(60));
+  assert.match(progressSends(g)[0], /compactions since last commit unknown/);
 });
 
 // Issue #2 depends on #1; `admit` leaves #2 without a worktree, session or PR.
@@ -4061,6 +4144,21 @@ function claudeSessions(f: ReturnType<typeof fixture>) {
 }
 const notices = (f: ReturnType<typeof fixture>) => (f.inboxes.get('ses_orchestrator') ?? []).map(m => m.text as string);
 const minutes = (n: number) => n * 60_000;
+
+test('a Claude worker counts completed compaction boundaries after the cutoff on the progress line', async () => {
+  const f = fixture(), c = claudeSessions(f);
+  f.sessions.splice(1, 1);
+  delete f.live.ses_orch_1;
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  const w = c.session('ses_orch_1', `${worker}1`);
+  const boundary = (at: number, uuid: string) => ({ type: 'system', subtype: 'compact_boundary', uuid, timestamp: new Date(at).toISOString() });
+  w.add(promptEntry('msg_orch_1_start_1', epoch), boundary(epoch - minutes(1), 'old'), boundary(epoch + minutes(1), 'b1'), boundary(epoch + minutes(2), 'b2'), boundary(epoch + minutes(3), 'b3'));
+  f.units.add(`orch-claude-${claudeUUID('ses_orch_1')}`);
+  await c.tick(epoch + minutes(5));
+  assert.match(noProgressNotices(f)[0].text, /3 completed compactions since last commit/);
+  await c.tick(wakeMinute(60));
+  assert.match(progressSends(f)[0], /compactions since last commit 3/);
+});
 
 test('a limited Claude worker takes no prompt until one resume per limit; the CI prompt follows the resumed turn', async () => {
   const f = fixture(), c = claudeSessions(f), w = c.session('ses_orch_1', `${worker}1`);

@@ -201,6 +201,36 @@ test('inactive Claude orch-ask without a real question is not a pending request'
   assert.equal((await f.backend().pendingRequests()).length, 1);
 });
 
+test('V2 paginates completed compactions after the cutoff; Claude counts compact boundaries in the transcript', async () => {
+  const pages: number[] = [];
+  const api = async (operation: string, params: Record<string, string> = {}) => {
+    assert.equal(operation, 'session.message.list');
+    assert.equal(params.sessionID, name); assert.equal(params.type, 'compaction');
+    pages.push(params.cursor ? 2 : 1);
+    if (params.cursor) return { data: [{ id: 'c2', type: 'compaction', status: 'completed', time: { created: 200 } }], cursor: {} };
+    return { data: [
+      { id: 'old', type: 'compaction', status: 'completed', time: { created: 50 } },
+      { id: 'done', type: 'compaction', status: 'completed', time: { created: 120 } },
+      { id: 'running', type: 'compaction', status: 'running', time: { created: 130 } },
+      { id: 'failed', type: 'compaction', status: 'failed', time: { created: 140 } },
+      ...Array.from({ length: 96 }, (_, i) => ({ id: `x${i}`, type: 'compaction', status: 'running', time: { created: 1 } })),
+    ], cursor: { next: 'page2' } };
+  };
+  const v2 = new V2Backend(name, 'orch', directory, api);
+  assert.equal(await v2.compactions(120), 2);
+  assert.deepEqual(pages, [1, 2]);
+  const transcript: Transcript = { entries: [
+    { type: 'system', subtype: 'compact_boundary', uuid: 'a', timestamp: new Date(100).toISOString() },
+    { type: 'user', isCompactSummary: true, timestamp: new Date(150).toISOString() },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'b', timestamp: new Date(200).toISOString() },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'c', timestamp: new Date(300).toISOString() },
+    { type: 'system', subtype: 'turn_duration', timestamp: new Date(400).toISOString() },
+  ], mtime: 1 };
+  const claude = new ClaudeBackend(name, 'orch', directory, async () => '', async () => transcript, '/home/test');
+  assert.equal(await claude.compactions(150), 2);
+  assert.equal(await new ClaudeBackend(name, 'orch', directory, async () => '', async () => undefined, '/home/test').compactions(0), undefined);
+});
+
 test('V2 switchModelAfterAttach waits for the TUI variant reset and switches after bounded polls', async () => {
   const operations: string[] = [];
   const waits: number[] = [];

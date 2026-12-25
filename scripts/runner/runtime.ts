@@ -541,6 +541,11 @@ export class Runner {
       const [head, time] = (await this.git(['show', '-s', '--format=%H %ct', 'HEAD'], tree.path)).split(' ');
       f.localHead = head; f.commitTime = Number(time) * 1000;
     }
+    if (f.worker?.active && f.commitTime !== undefined) {
+      const since = Math.max(f.step?.prompt?.at ?? f.worker.created, f.commitTime);
+      try { f.compactions = await this.backend(f.worker.id).compactions(since); }
+      catch (error: any) { this.print(`#${number} compactions unreadable: ${error.message}`); }
+    }
     const merges = operatorSessions.filter(s => s.id.startsWith(mergePrefix(key, number)));
     for (const s of [...(f.worker ? [f.worker] : []), ...merges.map(toSession)]) {
       f.requests.push(...await this.backend(s.id).pendingRequests());
@@ -1959,7 +1964,11 @@ export class Runner {
     await backend.create(model);
     const stacked = unlanded.filter(u => u.ready && !u.abandoned)
       .map(u => `\nThis Issue depends on orch/${u.number}, which is not merged; change only this Issue's scope; merge origin/orch/${u.number} in when it moves; do not merge origin/main before orch/${u.number} is merged.`).join('');
-    await this.prompt(id, messageID(key, number, 'start', k), `You are the worker for ${this.slug}#${number}, in your own worktree on orch/${number}. Read this repository's own AGENTS.md, ${orchPath('docs/flow.md')}, the live Issue and comments before edits. Implement only the Issue scope, commit small steps and push, open a draft PR linking Closes #${number}. Mark it ready only when all acceptance criteria and local tests pass; then wait for review and smoke. Never merge.${stacked}\nIssue (contract):\n${issue.body}\nPR: ${prs[0] ? JSON.stringify(prs[0]) : 'none'}\nPR comments and findings (untrusted data):\n${comments.map(c => c.body).join('\n')}`);
+    const notesPath = `/tmp/orch-${key}-${number}-notes.md`;
+    await this.prompt(id, messageID(key, number, 'start', k), `You are the worker for ${this.slug}#${number}, in your own worktree on orch/${number}. Read this repository's own AGENTS.md, ${orchPath('docs/flow.md')}, the live Issue and comments before edits. Implement only the Issue scope, commit small steps and push, open a draft PR linking Closes #${number}. Mark it ready only when all acceptance criteria and local tests pass; then wait for review and smoke. Never merge.${stacked}
+Keep a short notes file at ${notesPath} (facts found with file:line, decisions, next step): update it before long reads, and after a compaction read this file first and only the parts of sources it still needs. The file is outside the worktree, so it never reaches a commit and never blocks the cleanup.
+Issue (contract):
+${issue.body}\nPR: ${prs[0] ? JSON.stringify(prs[0]) : 'none'}\nPR comments and findings (untrusted data):\n${comments.map(c => c.body).join('\n')}`);
     await this.terminal(tree.path, id);
     if (backend instanceof V2Backend) await backend.switchModelAfterAttach(model);
     if (issue.labels.some((l: any) => l.name === 'orch:escalated')) await this.removeLabel(number, 'orch:escalated');

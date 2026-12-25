@@ -187,8 +187,13 @@ and no flag.
   `main`. All checks on a PR head are required.
 - **orch-owned files use absolute paths**, resolved from the runner module
   location. The worker start prompt tells the worker to read the target
-  repository's own `AGENTS.md` and `<orch root>/docs/flow.md`; the smoke prompt
-  names `<orch root>/docs/flow.md`; the orchestrator start prompt names
+  repository's own `AGENTS.md` and `<orch root>/docs/flow.md`, and gives one
+  notes rule: keep `/tmp/orch-<key>-<N>-notes.md` (facts with `file:line`,
+  decisions, next step), update it before long reads, and after a compaction
+  read it first and only the parts of sources it still needs. The file is
+  outside the worktree, so it never reaches a commit and never blocks the
+  cleanup. The smoke prompt names `<orch root>/docs/flow.md`; the orchestrator
+  start prompt names
   `<orch root>/prompts/orchestrator.md` and gives absolute `start` and `say`
   commands that replace the relative commands in that file. The orchestrator
   terminal runs `<orch root>/scripts/runner/cli.ts orchestrator-chat` with the
@@ -616,11 +621,15 @@ be read, both clocks use the worker creation time and the wake prints step start
 Clocks due together send one wake; of several thresholds passed unsent only the
 highest is sent. It is one line starting `orch-notify #<N> progress`: tier, stage,
 worker session and model, both clocks, step start, uncommitted lines and last edit,
-commits since step start, the other messages since step start, open Issues that say
-`depends on #<N>`, and the commands (`say <N> --now`; to relaunch, the backend's
-stop command first, then `start <N> --model <model> --reason "<text>"`, because `start` does not stop a
-running worker). It carries no worker text; an unreadable fact prints `unknown`. It
-runs beside the Issue's action and any orchestrator notice.
+commits since step start, compactions since last commit, the other messages since
+step start, open Issues that say `depends on #<N>`, and the commands (`say <N>
+--now`; to relaunch, the backend's stop command first, then `start <N> --model
+<model> --reason "<text>"`, because `start` does not stop a running worker). It
+carries no worker text; an unreadable fact prints `unknown`. The compaction count
+is the number of completed compactions after the later of the last commit and the
+step start: V2 `compaction` messages with status `completed`, or Claude Code
+`compact_boundary` transcript entries; Cursor or an unreadable source prints
+`unknown`. It runs beside the Issue's action and any orchestrator notice.
 
 After Orca accepts the send, the runner posts this marker on the Issue, holding IDs
 and numbers only; `step:` is the prompt ID, or the worker session ID when step
@@ -1114,7 +1123,13 @@ separate dedup store is used. Existing worker notices are `asks` (request ID),
 period>`). `no-progress` counts from the later of the HEAD commit and the step start
 ([progress wake](#architect-wakes)), so a new runner prompt restarts its periods;
 from 40 minutes its text says that an order is due, from 60 that an architect wake
-is due.
+is due. A worker with at least 3 completed compactions after the later of the last
+commit and the step start gets the same `no-progress` notice before 20 minutes,
+keyed `<HEAD>_<step start ms>_0`, once per head and step start, and naming the
+count; a commit or a new step resets the count, and later periods stay as above.
+V2 counts `compaction` messages with status `completed` and Claude Code counts
+`compact_boundary` transcript entries; Cursor or an unreadable source counts
+`unknown` and sends no early notice.
 
 - `escalated`: key = full PR head SHA; facts = stage and escalation reason.
   Queued **before** the `orch-escalation` comment or either label change. Failure

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressMarker, admissionBase, isRunnerPrompt } from './decide.ts';
+import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressWakeText, progressMarker, admissionBase, isRunnerPrompt } from './decide.ts';
 import type { Facts, SpecState, Review, DispositionLine, ProgressWake } from './decide.ts';
 import { parseSpecEditorMessage, parseSpecLensMessage } from './decide.ts';
 import { reviewFindings, parseFindingsComments, parseDecisions, parseProgressWakes, predecessorNumbers } from './github.ts';
@@ -735,6 +735,30 @@ const min = 60_000;
 const clocked = (now: number, start: number, commit = 0, patch: Partial<Facts> = {}) => facts({ now: now * min, commitTime: commit * min,
   worker: { id: 'ses_orch_4', active: true, created: 0 }, step: { prompt: { id: `msg_orch_4_start_${start}`, at: start * min }, others: 0 }, ...patch });
 const progressNotice = (f: Facts) => noticeCandidates(f).find(n => n.kind === 'no-progress');
+
+test('three completed compactions after the last commit send no-progress early once per head and step start; two stay quiet', () => {
+  const f = clocked(5, 0, 0, { compactions: 3 });
+  const early = progressNotice(f);
+  assert.ok(early);
+  assert.equal(early.id, `msg_orch_4_no-progress_abc_0_0`);
+  assert.match(early.text, /3 completed compactions since last commit/);
+  assert.equal(progressNotice(clocked(5, 0, 0, { compactions: 2 })), undefined);
+  assert.equal(progressNotice(clocked(5, 0, 0, { compactions: undefined })), undefined);
+  assert.equal(progressNotice(clocked(5, 0, 0, { compactions: 4 }))!.id, early.id);
+  // A new step or head changes the key, while the 20-minute period keeps its own key.
+  assert.notEqual(progressNotice(clocked(5, 1, 0, { compactions: 3 }))!.id, early.id);
+  const old = clocked(5, 0, 5, { compactions: 0 });
+  assert.notEqual(progressNotice(clocked(25, 0, 5, { compactions: 3 }))!.id, progressNotice(clocked(5, 0, 0, { compactions: 3 }))!.id);
+  assert.match(progressNotice(clocked(25, 0, 5))!.text, /20 minutes without a new head/);
+  assert.equal(progressNotice(old), undefined);
+});
+
+test('progress line names the compaction count or unknown', () => {
+  const base = { stage: 'FIXING' as const, cli: 'runner' };
+  assert.match(progressWakeText(clocked(60, 0, 0, { compactions: 3 }), base), /compactions since last commit 3/);
+  assert.match(progressWakeText(clocked(60, 0, 0, { compactions: 0 }), base), /compactions since last commit 0/);
+  assert.match(progressWakeText(clocked(60, 0, 0), base), /compactions since last commit unknown/);
+});
 
 test('#1237: an old commit and a fresh runner prompt give no notice and no wake; each new prompt restarts both', () => {
   const fresh = clocked(305, 300);
