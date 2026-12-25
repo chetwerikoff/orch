@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CursorBackend, promptTime } from './cursor.ts';
-import { stepOf } from './decide.ts';
+import { stepOf, progressWakeText } from './decide.ts';
 import type { Transcript } from './backends.ts';
 import { Runner } from './runtime.ts';
 import type { Run } from './runtime.ts';
@@ -184,6 +184,9 @@ test('runner defers ordinary Cursor prompts until the unit exits', async () => {
   const f = fixture(); f.save(); f.units.add(`orch-cursor-${uuid}`);
   const r = f.runtime();
   const facts = await r.localFacts(1, { path: directory, head: 'abc' }, 12346, {}, []);
+  assert.equal(facts.compactions, undefined);
+  assert.equal(await f.backend().compactions(0), undefined);
+  assert.match(progressWakeText(facts, { stage: 'FIXING', cli: 'runner' }), /compactions since last commit unknown/);
   const decision = { stage: 'FIXING' as const, action: { kind: 'prompt' as const, id: 'ci', text: 'fix CI' } };
   await r.execute(facts, decision, {}, undefined, directory);
   assert.ok(!f.calls.some(c => c.file === 'systemd-run'));

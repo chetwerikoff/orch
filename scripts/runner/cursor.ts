@@ -104,6 +104,7 @@ export class CursorBackend implements WorkerBackend {
       return id ? [{ id, ...(at === undefined ? {} : { at }) }] : [];
     });
   }
+  async compactions() { return undefined; }
   async model() {
     const t = (await this.chat())?.transcript;
     return t ? workerModelLine(text(firstUser(t))) : undefined;

@@ -21,6 +21,8 @@ export interface WorkerBackend {
   smokeStarted(number: number): Promise<boolean>;
   // Delivered messages in chronological order, reaching back at least to the newest runner prompt.
   messages(number: number): Promise<WorkerMessage[]>;
+  // Completed compactions at or after `since`, or undefined when the backend cannot count them.
+  compactions(since: number): Promise<number | undefined>;
   model(): Promise<string | undefined>;
   // The command that stops the running worker before a relaunch.
   stopCommand(): Promise<string>;
@@ -132,6 +134,21 @@ export class V2Backend implements WorkerBackend {
       cursor = page.data.length === 100 ? page.cursor?.next : undefined;
     } while (cursor);
     return messages;
+  }
+  async compactions(since: number) {
+    let count = 0;
+    let cursor: string | undefined;
+    do {
+      const page = await this.api('session.message.list', { sessionID: this.name, type: 'compaction', limit: '100', ...(cursor ? { cursor } : { order: 'desc' }) });
+      for (const m of page.data ?? []) {
+        if (m.type !== 'compaction' || m.status !== 'completed') continue;
+        const at = m.time?.created;
+        if (typeof at !== 'number' || !Number.isFinite(at)) throw new Error(`Compaction message ${m.id ?? 'unknown'} has no creation time.`);
+        if (at >= since) count++;
+      }
+      cursor = (page.data?.length ?? 0) === 100 ? page.cursor?.next : undefined;
+    } while (cursor);
+    return count;
   }
   async model() {
     const model = (await this.get())?.model;
@@ -248,6 +265,18 @@ export class ClaudeBackend implements WorkerBackend {
       const id = entryID(e), at = Date.parse(e.timestamp);
       return id ? [{ id, ...(Number.isFinite(at) ? { at } : {}) }] : [];
     });
+  }
+  async compactions(since: number) {
+    const transcript = await this.read(this.path);
+    if (!transcript) return undefined;
+    let count = 0;
+    for (const e of transcript.entries) {
+      if (e?.type !== 'system' || e.subtype !== 'compact_boundary') continue;
+      const at = Date.parse(e.timestamp);
+      if (!Number.isFinite(at)) throw new Error(`Compaction boundary ${e.uuid ?? 'unknown'} has no timestamp.`);
+      if (at >= since) count++;
+    }
+    return count;
   }
   async model() {
     const first = (await this.read(this.path))?.entries.find(e => e.type === 'user');
