@@ -189,11 +189,13 @@ and no flag.
   location. The worker start prompt tells the worker to read the target
   repository's own `AGENTS.md` and `<orch root>/docs/flow.md`, and gives one
   notes rule: keep `/tmp/orch-<key>-<N>-notes.md` (facts with `file:line`,
-  decisions, next step), update it before long reads, and after a compaction
-  read it first and only the parts of sources it still needs. The file is
-  outside the worktree, so it never reaches a commit and never blocks the
-  cleanup. The smoke prompt names `<orch root>/docs/flow.md`; the orchestrator
-  start prompt names
+  decisions, next step) as a regular file owned by the worker with mode `0600`,
+  rejecting symlinks and verifying ownership and mode before each write or
+  reread (if the path already exists without those properties, do not use it);
+  update it before long reads, and after a compaction read it first and only the
+  parts of sources it still needs. The file is outside the worktree, so it never
+  reaches a commit and never blocks the cleanup. The smoke prompt names
+  `<orch root>/docs/flow.md`; the orchestrator start prompt names
   `<orch root>/prompts/orchestrator.md` and gives absolute `start` and `say`
   commands that replace the relative commands in that file. The orchestrator
   terminal runs `<orch root>/scripts/runner/cli.ts orchestrator-chat` with the
@@ -1127,9 +1129,11 @@ is due. A worker with at least 3 completed compactions after the later of the la
 commit and the step start gets the same `no-progress` notice before 20 minutes,
 keyed `<HEAD>_<step start ms>_0`, once per head and step start, and naming the
 count; a commit or a new step resets the count, and later periods stay as above.
-V2 counts `compaction` messages with status `completed` and Claude Code counts
-`compact_boundary` transcript entries; Cursor or an unreadable source counts
-`unknown` and sends no early notice.
+An unseen early notice drives an off-schedule refresh tick, so the third
+compaction is sent before the 20-minute period. V2 counts `compaction` messages
+with status `completed` and Claude Code counts `compact_boundary` transcript
+entries; Cursor or an unreadable source counts `unknown` and sends no early
+notice. If the step-history read fails, the count stays `unknown`.
 
 - `escalated`: key = full PR head SHA; facts = stage and escalation reason.
   Queued **before** the `orch-escalation` comment or either label change. Failure

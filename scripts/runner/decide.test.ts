@@ -234,7 +234,7 @@ test('all notices dedupe; requests precede stopped; no-progress repeats only nex
   assert.equal(decide(f).action.kind, 'none');
   f.now += 20 * 60_000; assert.equal(decide(f).action.kind, 'notify');
 });
-test('GitHub read schedule: fifth minute, recent idle, unseen request only', () => {
+test('GitHub read schedule: fifth minute, recent idle, unseen request or early compaction only', () => {
   const f = facts(); assert.equal(shouldReadGitHub(f), true);
   f.now += 60_000; assert.equal(shouldReadGitHub(f), false);
   f.worker!.active = false; f.worker!.idle = f.now - 60_000;
@@ -242,6 +242,12 @@ test('GitHub read schedule: fifth minute, recent idle, unseen request only', () 
   f.worker!.idle = f.now - 120_000; assert.equal(shouldReadGitHub(f), false);
   f.requests = [{ id: 'perm', session: 's', text: 'ask' }]; assert.equal(shouldReadGitHub(f), true);
   f.seen.push(messageID('orch', 4, 'asks', 'perm')); assert.equal(shouldReadGitHub(f), false);
+  f.requests = []; assert.equal(shouldReadGitHub(f), false);
+  f.worker!.active = true; delete f.worker!.idle;
+  f.compactions = 3; assert.equal(shouldReadGitHub(f), true);
+  const early = noticeCandidates(f).find(n => n.kind === 'no-progress')!;
+  assert.match(early.text, /3 completed compactions since last commit/);
+  f.seen.push(early.id); assert.equal(shouldReadGitHub(f), false);
 });
 test('a clean last round does not make another review due on a later head', () => {
   const f = facts({ tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus', head: 'old' }] });

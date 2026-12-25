@@ -3294,7 +3294,7 @@ test('widget origin: start names the worker and start message by key and reads a
   assert.equal(body.id, 'msg_widget_1_start_2');
   assert.match(body.text, /^You are the worker for acme\/Widget#1, in your own worktree on orch\/1\. Read this repository's own AGENTS\.md, /);
   assert.ok(body.text.includes(orchPath('docs/flow.md')));
-  assert.ok(body.text.includes('Keep a short notes file at /tmp/orch-widget-1-notes.md (facts found with file:line, decisions, next step): update it before long reads, and after a compaction read this file first and only the parts of sources it still needs. The file is outside the worktree, so it never reaches a commit and never blocks the cleanup.'));
+  assert.ok(body.text.includes('Keep a short notes file at /tmp/orch-widget-1-notes.md (facts found with file:line, decisions, next step): create it as a regular file owned by you with mode 0600, reject symlinks, and verify ownership and mode before each write or reread; if the path already exists without those properties, do not use it. Update it before long reads, and after a compaction read this file first and only the parts of sources it still needs. The file is outside the worktree, so it never reaches a commit and never blocks the cleanup.'));
   assert.ok(ghPaths(f).every(p => p.startsWith('repos/acme/Widget/')));
   assert.ok(ghPaths(f).some(p => p.startsWith('repos/acme/Widget/pulls?state=open&head=acme:orch/1')));
 });
@@ -3942,6 +3942,33 @@ test('three completed compactions after the last commit send one early no-progre
   assert.equal(noProgressNotices(g).length, 0);
 });
 
+test('an unseen early compaction notice triggers an off-schedule tick before 20 minutes', async () => {
+  const f = fixture();
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  const start = epoch - 3 * 60_000;
+  f.history.set('ses_orch_1', [{ id: 'msg_orch_1_start_1', time: { created: start } }]);
+  const inner = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'git' && args[0] === 'show' && args.includes('--format=%H %ct')) return `${sha} ${start / 1000}`;
+    return inner(file, args, cwd, input);
+  };
+  const messages = [
+    compactionMessage('c1', start + 60_000),
+    compactionMessage('c2', start + 120_000),
+  ];
+  f.compactionMessages.set('ses_orch_1', messages);
+  // Scheduled tick at minute 18: two compactions, no notice yet.
+  await f.runner.tick(false, start + 18 * 60_000);
+  assert.equal(noProgressNotices(f).length, 0);
+  // Off-schedule tick at minute 19: the third compaction gets the early notice.
+  messages.push(compactionMessage('c3', start + 18 * 60_000 + 30_000));
+  await f.runner.tick(false, start + 19 * 60_000);
+  const notices = noProgressNotices(f);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].id, `msg_orch_1_no-progress_${sha}_${start}_0`);
+  assert.match(notices[0].text, /3 completed compactions since last commit/);
+});
+
 test('a commit or a new runner prompt resets the compaction count', async () => {
   const compactions = [
     compactionMessage('c1', epoch + 60_000),
@@ -3990,6 +4017,26 @@ test('progress line names completed compactions, and unknown for an unreadable s
   assert.match(g.output.join('\n'), /#1 compactions unreadable: compaction source down/);
   await g.runner.tick(false, wakeMinute(60));
   assert.match(progressSends(g)[0], /compactions since last commit unknown/);
+});
+
+test('a failed step-history read keeps compactions unknown and sends no early notice', async () => {
+  const f = longWorker();
+  f.compactionMessages.set('ses_orch_1', [
+    compactionMessage('c1', epoch + 60_000),
+    compactionMessage('c2', epoch + 120_000),
+    compactionMessage('c3', epoch + 180_000),
+  ]);
+  const inner = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => {
+    if (file === 'opencode2' && args[1] === 'session.message.list' && args.includes('sessionID=ses_orch_1') && args.includes('type=user') && args.includes('order=desc')) throw new Error('step history down');
+    return inner(file, args, cwd, input);
+  };
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.equal(noProgressNotices(f).length, 0);
+  assert.match(f.output.join('\n'), /#1 step start unreadable: step history down/);
+  await f.runner.tick(false, wakeMinute(60));
+  assert.ok(progressSends(f)[0], f.output.join('\n'));
+  assert.match(progressSends(f)[0], /step start unknown; .*compactions since last commit unknown;/);
 });
 
 // Issue #2 depends on #1; `admit` leaves #2 without a worktree, session or PR.

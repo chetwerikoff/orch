@@ -185,8 +185,8 @@ export function progressWakeText(f: Facts, p: ProgressFacts): string {
 
 // These candidates also drive the free, local/V2-only read schedule.
 export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime' | 'compactions'>) {
-  const notices: { kind: string; key: string | number; text: string }[] = [];
-  for (const r of f.requests) notices.push({ kind: 'asks', key: r.id, text: `${r.session}: ${r.text}` });
+  const notices: { kind: string; key: string | number; text: string; urgent?: boolean }[] = [];
+  for (const r of f.requests) notices.push({ kind: 'asks', key: r.id, text: `${r.session}: ${r.text}`, urgent: true });
   const w = f.worker;
   if (w && !w.active && w.idle !== undefined) {
     const failed = w.failure ? `; failed ${w.failure.reason}` : '';
@@ -201,7 +201,7 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
     // The step start is part of the ID: a new prompt on the same head restarts the periods.
     if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_${periods}`, text: `${w!.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head${due}` });
     else if (typeof f.compactions === 'number' && f.compactions >= 3) {
-      notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_0`, text: `${w!.id} active; HEAD ${f.localHead}; ${f.compactions} completed compactions since last commit` });
+      notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_0`, text: `${w!.id} active; HEAD ${f.localHead}; ${f.compactions} completed compactions since last commit`, urgent: true });
     }
   }
   return notices.map(n => ({ ...n, id: messageID(f.key, f.number, n.kind, n.key) }));
@@ -210,7 +210,7 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
 export function shouldReadGitHub(f: Pick<Facts, 'key' | 'number' | 'now' | 'requests' | 'worker' | 'step' | 'workerFallback' | 'localHead' | 'commitTime' | 'compactions' | 'seen'>): boolean {
   if (Math.floor(f.now / 60_000) % 5 === 0) return true;
   if (f.worker?.idle !== undefined && !f.worker.active && f.now >= f.worker.idle && f.now - f.worker.idle < 120_000) return true;
-  return noticeCandidates(f).some(n => n.kind === 'asks' && !f.seen.includes(n.id));
+  return noticeCandidates(f).some(n => n.urgent && !f.seen.includes(n.id));
 }
 
 export type SpecPlan =
