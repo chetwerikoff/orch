@@ -3108,8 +3108,9 @@ test('cursor reviewer works for the T3 spec third reviewer variable', async () =
   assert.deepEqual(cursor[0].args, ['-p', '--mode', 'ask', '--trust', '--model', 'gpt-6.2-sol-medium', '--output-format', 'json']);
   assert.equal(cursor[0].cwd, main);
   const posted = f.comments.get(1)!;
-  assert.equal(posted.length, 3);
+  assert.equal(posted.length, 2);
   assert.ok(posted.some(c => c.body === 'orch-spec-review\nreviewer: third\nround: 1\nmodel: cursor/gpt-6.2-sol-medium\nNO_FINDINGS'));
+  assert.ok(!posted.some(c => /reviewer: opus\n/.test(c.body)));
 });
 test('Cursor reviewer execution errors are one outage and post no review', async () => {
   const cases: [string, () => string, RegExp][] = [
@@ -4728,16 +4729,17 @@ test('review runs and comments show resolved family models; exact reviewer IDs r
     else o.setOpenCodeModels(['openai/gpt-6.1-sol']);
     assert.equal(await o.runner.tick(false, epoch), true, `${mode} ${spec}`);
     const posted = o.comments.get(spec ? 1 : 101)!;
-    assert.equal(posted.length, spec ? 2 : 1, `${mode} ${spec}`);
+    assert.equal(posted.length, 1, `${mode} ${spec}`);
     assert.ok(!posted.some(c => /reviewer: gpt\n/.test(c.body)), `${mode} ${spec}`);
     assert.ok(posted.some(c => /reviewer: (opus|third)\n/.test(c.body)), `${mode} ${spec}`);
+    if (spec) assert.ok(!posted.some(c => /reviewer: opus\n/.test(c.body)), `${mode} ${spec}`);
     const outages = (o.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage'));
     assert.equal(outages.length, 1, `${mode} ${spec}`);
     assert.match(outages[0].text, /ORCH_REVIEW_GPT_MODEL/, `${mode} ${spec}`);
     assert.match(o.output.join('\n'), /Reviewer outage: gpt: .*ORCH_REVIEW_GPT_MODEL/, `${mode} ${spec}`);
   }
 });
-test('spec review comments show resolved GPT, third and fallback family models', async () => {
+test('spec review comments show resolved GPT and third family models', async () => {
   const s = fixture(0);
   s.runner.readTranscript = async () => undefined;
   s.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
@@ -4746,10 +4748,10 @@ test('spec review comments show resolved GPT, third and fallback family models',
   s.runner.env.ORCH_REVIEW_THIRD_MODEL = 'commandcode/deepseek/deepseek-v*-flash#max';
   assert.equal(await s.runner.tick(false, epoch), true);
   const comments = s.comments.get(1)!;
-  assert.equal(comments.length, 3);
+  assert.equal(comments.length, 2);
   assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt-6.10-sol#high\n')));
   assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: third\nround: 1\nmodel: commandcode/deepseek/deepseek-v4.10-flash#max\n')));
-  assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: opus\nround: 1\nmodel: anthropic/opus#high\n')));
+  assert.ok(!comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: opus\n')));
 
   const fb = fixture(0);
   fb.runner.readTranscript = async () => undefined;
@@ -4764,6 +4766,81 @@ test('spec review comments show resolved GPT, third and fallback family models',
   };
   assert.equal(await fb.runner.tick(false, epoch), true);
   assert.ok(fb.comments.get(1)!.some(c => c.body === 'orch-spec-review\nreviewer: gpt\nround: 1\nmodel: cursor/gpt-6.2-sol-medium\nNO_FINDINGS'));
+});
+test('T3 spec round 1 runs GPT and third, never Opus, then editor and lens', async () => {
+  const f = fixture(0), c = claudeSessions(f);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  f.runner.env.ORCH_REVIEW_THIRD_MODEL = 'openai/gpt-6.1-sol#high';
+  const editor = c.session('ses_orch_1_spec_editor_1', main);
+  c.session('ses_orch_1_spec_lens_1', main);
+  await c.tick(epoch);
+  const comments = f.comments.get(1)!;
+  assert.equal(comments.length, 2);
+  assert.ok(comments.some(x => x.body.startsWith('orch-spec-review\nreviewer: gpt\nround: 1\n')));
+  assert.ok(comments.some(x => x.body.startsWith('orch-spec-review\nreviewer: third\nround: 1\n')));
+  assert.ok(!comments.some(x => x.body.includes('\nreviewer: opus\n')));
+  await c.tick(epoch + minutes(5));
+  assert.deepEqual(c.sent.at(-1), { name: 'ses_orch_1_spec_editor_1', id: 'msg_orch_1_spec_editor_1' });
+  editor.add(answerEntry('table\nOperator questions: none', epoch + minutes(6))); editor.stop();
+  await c.tick(epoch + minutes(10));
+  assert.ok(f.comments.get(1)!.some(x => x.body.startsWith('orch-spec-editor\nround: 1\ntable\n')));
+  await c.tick(epoch + minutes(15));
+  assert.deepEqual(c.sent.at(-1), { name: 'ses_orch_1_spec_lens_1', id: 'msg_orch_1_spec_lens_1' });
+});
+test('T3 spec with skipped GPT waits for third, then runs editor and lens', async () => {
+  const f = fixture(0), c = claudeSessions(f);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  f.runner.env.ORCH_REVIEW_THIRD_MODEL = 'openai/gpt-6.1-sol#high';
+  f.comments.set(1, [specComment('orch-spec-review\nreviewer: gpt\nround: 1\nresult: skipped (gpt limit)', 1)]);
+  const editor = c.session('ses_orch_1_spec_editor_1', main);
+  c.session('ses_orch_1_spec_lens_1', main);
+  await c.tick(epoch);
+  const comments = f.comments.get(1)!;
+  assert.equal(comments.length, 2);
+  assert.ok(comments[1].body.startsWith('orch-spec-review\nreviewer: third\nround: 1\nmodel: openai/gpt-6.1-sol#high\n'));
+  assert.ok(!comments.some(x => x.body.includes('\nreviewer: opus\n')));
+  await c.tick(epoch + minutes(5));
+  assert.deepEqual(c.sent.at(-1), { name: 'ses_orch_1_spec_editor_1', id: 'msg_orch_1_spec_editor_1' });
+  editor.add(answerEntry('table\nOperator questions: none', epoch + minutes(6))); editor.stop();
+  await c.tick(epoch + minutes(10));
+  assert.ok(f.comments.get(1)!.some(x => x.body.startsWith('orch-spec-editor\nround: 1\n')));
+  await c.tick(epoch + minutes(15));
+  assert.deepEqual(c.sent.at(-1), { name: 'ses_orch_1_spec_lens_1', id: 'msg_orch_1_spec_lens_1' });
+});
+test('a pre-editor T3 lens marker is ignored and the lens reruns after the editor', async () => {
+  const f = fixture(0), c = claudeSessions(f);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  f.comments.set(1, [
+    specComment('orch-spec-review\nreviewer: gpt\nround: 1\nresult: skipped (gpt limit)', 1),
+    specComment('orch-spec-lens\nround: 1\nresult: ready\nold\nLENS-RESULT ready', 2),
+    specComment('orch-spec-review\nreviewer: third\nround: 1\nmodel: openai/gpt\nNO_FINDINGS', 3),
+    specComment('orch-spec-editor\nround: 1\ntable\nOperator questions: none', 4),
+  ]);
+  c.session('ses_orch_1_spec_lens_1', main);
+  await c.tick(epoch);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:ready'));
+  assert.deepEqual(c.sent, [{ name: 'ses_orch_1_spec_lens_1', id: 'msg_orch_1_spec_lens_1' }]);
+  f.comments.get(1)!.push(specComment('orch-spec-lens\nround: 1\nresult: ready\nfresh\nLENS-RESULT ready', 5));
+  await c.tick(epoch + minutes(5));
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:ready'));
+});
+test('a T3 round with an existing opus review continues and the editor receives it', async () => {
+  const f = fixture(0), c = claudeSessions(f);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  f.runner.env.ORCH_REVIEW_THIRD_MODEL = 'openai/gpt-6.1-sol#high';
+  const opus = 'orch-spec-review\nreviewer: opus\nround: 1\nmodel: anthropic/opus#high\n### F1\n- **severity:** P2\n- **evidence:** old behavior\n- **recommendation:** keep';
+  f.comments.set(1, [
+    specComment('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt\nNO_FINDINGS', 1),
+    specComment(opus, 2),
+    specComment('orch-spec-review\nreviewer: third\nround: 1\nmodel: openai/gpt\nNO_FINDINGS', 3),
+  ]);
+  c.session('ses_orch_1_spec_editor_1', main);
+  await c.tick(epoch);
+  assert.deepEqual(c.sent, [{ name: 'ses_orch_1_spec_editor_1', id: 'msg_orch_1_spec_editor_1' }]);
+  const launch = f.calls.filter(x => x.file === 'systemd-run' && x.args.includes('claude')).at(-1)!;
+  assert.match(launch.args.at(-1)!, /read the live Issue, its comments/);
+  assert.ok(f.comments.get(1)!.some(x => x.body === opus));
+  assert.equal(f.comments.get(1)!.length, 3);
 });
 test('orchestrator fallback patterns resolve for the switch, and resolution failure leaves the session with the plain notice', async () => {
   const f = fixture(0);
@@ -4841,9 +4918,9 @@ test('a T3 third-reviewer pattern failure is an outage while the other spec revi
   f.setOpenCodeModels(['commandcode/deepseek/deepseek-v4.1-flash']);
   assert.equal(await f.runner.tick(false, epoch), true);
   const comments = f.comments.get(1)!;
-  assert.equal(comments.length, 2);
+  assert.equal(comments.length, 1);
   assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: gpt\n')));
-  assert.ok(comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: opus\n')));
+  assert.ok(!comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: opus\n')));
   assert.ok(!comments.some(c => c.body.startsWith('orch-spec-review\nreviewer: third\n')));
   const outages = (f.inboxes.get('ses_orchestrator') ?? []).filter(n => n.text.includes('review-outage'));
   assert.equal(outages.length, 1);

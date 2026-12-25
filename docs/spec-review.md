@@ -10,10 +10,10 @@ text. Reviewers never apply their own findings, except the lens (below).
 | --- | --- |
 | T1 | None. The spec goes straight to a worker. |
 | T2 | GPT review → editor → lens. |
-| T3 | Opus review + GPT review + third-model review (parallel, independent) → editor → lens. |
+| T3 | GPT review + third-model review (parallel, independent) → editor → lens. |
 
 - Parallel reviewers do not see each other's output.
-- There is no separate Opus reviewer in T2: the lens is the Opus pass.
+- There is no separate Opus reviewer in T2 or T3: the lens is the Opus pass.
 
 ## Author
 
@@ -89,9 +89,14 @@ chain script.
   first line is its marker:
   - `orch-spec-review` with `reviewer: gpt|opus|third`, `round: <k>`, `model:
     <used>`, and the reviewer's findings; a GPT usage limit posts `result:
-    skipped (gpt limit)` instead. T2 runs GPT; T3 runs GPT, Opus, and the
-    `ORCH_REVIEW_THIRD_MODEL` reviewer in parallel. A round whose GPT marker is
-    skipped goes straight to the lens.
+    skipped (gpt limit)` instead. T2 runs GPT; T3 runs GPT and the
+    `ORCH_REVIEW_THIRD_MODEL` reviewer in parallel. Existing `reviewer: opus`
+    comments still parse and are given to the editor; a T3 round in progress
+    continues without waiting for a missing Opus review. On T2 a round whose GPT
+    marker is skipped goes straight to the lens; on T3 it counts as that reviewer
+    done, so the round still waits for the third-model review, then runs the
+    editor and the lens. A lens marker posted before its round's editor marker is
+    ignored; the round runs the lens again after the editor.
   - `orch-spec-editor` with `round: <k>` and the editor's final message, which
     ends with `Operator questions: none` or its list.
   - `orch-spec-lens` with `round: <k>`, `result: ready|questions`, and the lens's

@@ -8,8 +8,8 @@ There is no runner state file.
 ## Requirements
 
 - Node **24** (native TypeScript), `git`, authenticated `gh`, `opencode2`,
-  Claude Code (`claude`, for Claude workers and T3 reviews), and the running Orca
-  desktop/CLI.
+  Claude Code (`claude`, for Claude workers, the Opus PR reviewer, editor and
+  lens), and the running Orca desktop/CLI.
   Cursor models (workers and reviewers) require `cursor-agent`. Claude and Cursor workers also require
   user systemd (`systemd-run`, `systemctl`, `journalctl`). Claude worker panes
   also require `jq`.
@@ -98,8 +98,8 @@ There is no runner state file.
     before that comparison; if resolution fails the session is not switched, the
     error names the variable, and the plain `orchestrator-failed` notice still
     goes out. Unset: no switch.
-  The Claude Code Opus roles (architect, Opus reviewer, lens, editor) use `opus`,
-  which no variable owns.
+  The Claude Code Opus roles (architect, Opus PR reviewer, lens, editor) use
+  `opus`, which no variable owns.
 - `ORCH_ORCHESTRATOR_SESSION`: the exact orchestrator session name (V2 ID,
   Cursor first-user `orch-worker:` identity or Claude session name in the operator
   checkout on `main`).
@@ -386,7 +386,7 @@ An `anthropic/<model>[#<effort>]` model selects Claude Code; `cursor/` selects
 Cursor Agent; every other provider uses V2. Claude starts check `claude --version`
 and `systemd-run --version` instead of `opencode2 --version`.
 The executable is the `claude` resolved by the runner's
-PATH, also used by Opus reviews. Merge agents remain V2.
+PATH, also used by Opus PR reviews, the editor and the lens. Merge agents remain V2.
 
 Worker names share suffixes across all three backends: `ses_<key>_<N>`,
 `ses_<key>_<N>_2`, etc. Each fresh process reads the full V2 session list and Cursor

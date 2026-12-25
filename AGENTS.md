@@ -97,7 +97,7 @@ See [recipes and rationale](docs/coworker-delegation.md).
 | Role | Runtime and default model | Notes |
 | --- | --- | --- |
 | Architect / spec author | Claude Code, Opus medium (T3: high) | Specs, defect classes ([prompt](prompts/architect.md)). |
-| Opus reviewer, lens | Claude Code, Opus high | Separate fresh sessions; spec and PR review. |
+| Opus reviewer, lens | Claude Code, Opus high | Separate fresh sessions; PR review and spec lens. |
 | GPT reviewer | `ORCH_REVIEW_GPT_MODEL`; after a usage limit `ORCH_REVIEW_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent, any other provider on OpenCode V2 (`opencode2`) | Fresh session per review; spec and PR review. |
 | Editor | Claude Code, Opus medium (T3: high) | Fresh session; decides and applies reviewer findings. |
 | Worker | T1/T2 `ORCH_WORKER_MODEL`, T3 `ORCH_WORKER_T3_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; another model needs `start --model ... --reason`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |

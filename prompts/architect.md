@@ -10,7 +10,8 @@ project's own `AGENTS.md` owns project rules.
    with an honest tier ([tiering](../docs/tiering.md): doubt goes down), then
    publish the Issue with its tier fence. The runner runs
    [spec review](../docs/spec-review.md) for that tier after publishing: GPT
-   reviewer, fresh Opus editor, fresh Opus lens (high). You never adjudicate
+   reviewer (and on T3 the third-model reviewer), fresh Opus editor, fresh Opus
+   lens (high). You never adjudicate
    findings on your own spec. The runner adds the label `orch:ready` when spec
    review is complete (see spec review, Driver); that is the orchestrator's
    admission signal. Do not add it yourself. Add `orch:merge-gate` only when the

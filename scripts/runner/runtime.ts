@@ -1618,7 +1618,6 @@ export class Runner {
     const configured = new Map<string, { name: string; model: WorkerModel }>();
     if (a.reviewers.includes('gpt')) configured.set('gpt', { name: 'ORCH_REVIEW_GPT_MODEL', model: envModel(this.env, 'ORCH_REVIEW_GPT_MODEL') });
     if (a.reviewers.includes('third')) configured.set('third', { name: 'ORCH_REVIEW_THIRD_MODEL', model: envModel(this.env, 'ORCH_REVIEW_THIRD_MODEL') });
-    configured.set('opus', { name: 'anthropic/opus', model: parseModel('anthropic/opus#high')! });
     await Promise.all(a.reviewers.map(async reviewer => {
       const entry = configured.get(reviewer)!;
       let used: WorkerModel;

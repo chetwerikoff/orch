@@ -218,18 +218,19 @@ export type SpecPlan =
   | { kind: 'escalate'; round: number; text: string }
   | { kind: 'review'; round: number; reviewers: string[] }
   | { kind: 'unit'; stage: 'editor' | 'lens'; round: number };
-// The first missing stage of the current round, in tier order. Round >= 2 and a gpt-limit
-// round are lens-only.
+// The first missing stage of the current round, in tier order. Round >= 2 and a T2
+// gpt-limit round are lens-only. On T3 a skipped GPT review counts as that reviewer done:
+// the round still waits for the third model, then runs the editor and the lens.
 export function specPlan(tier: Facts['tier'], spec: Pick<SpecState, 'reviews' | 'editors' | 'lenses' | 'round'>): SpecPlan {
   if (tier === 'T1') return { kind: 'ready' };
   const round = Math.max(1, spec.round);
   const lens = spec.lenses.find(l => l.round === round);
   const skipped = spec.reviews.some(r => r.round === round && r.reviewer === 'gpt' && r.skipped);
-  if (round >= 2 || skipped) {
+  if (round >= 2 || (tier === 'T2' && skipped)) {
     if (lens) return lens.result === 'ready' ? { kind: 'ready' } : { kind: 'escalate', round, text: lens.text };
     return { kind: 'unit', stage: 'lens', round };
   }
-  const reviewers = tier === 'T3' ? ['gpt', 'opus', 'third'] : ['gpt'];
+  const reviewers = tier === 'T3' ? ['gpt', 'third'] : ['gpt'];
   const missing = reviewers.filter(name => !spec.reviews.some(r => r.round === round && r.reviewer === name));
   if (missing.length) return { kind: 'review', round, reviewers: missing };
   if (!spec.editors.some(e => e.round === round)) return { kind: 'unit', stage: 'editor', round };
