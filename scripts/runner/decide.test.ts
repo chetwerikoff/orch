@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressWakeText, progressMarker, admissionBase, isRunnerPrompt } from './decide.ts';
 import type { Facts, SpecState, Review, DispositionLine, ProgressWake } from './decide.ts';
 import { parseSpecEditorMessage, parseSpecLensMessage } from './decide.ts';
-import { reviewFindings, parseFindingsComments, parseDecisions, parseProgressWakes, predecessorNumbers } from './github.ts';
+import { reviewFindings, parseFindingsComments, parseDecisions, parseSpecComments, parseProgressWakes, predecessorNumbers } from './github.ts';
 
 export function facts(patch: Partial<Facts> = {}): Facts {
   return { number: 4, now: 30 * 60_000, key: 'orch', flow: '/orch/docs/flow.md', tier: 'T2', requests: [], seen: [], ci: 'success', reviews: [], smokes: [], statuses: {},
@@ -128,6 +128,7 @@ test('admitted worker, draft, pending and failing CI', () => {
 test('review outage retries, clean advances, status repair and stale head', () => {
   assert.deepEqual(decide(facts()), decide(facts()));
   assert.deepEqual(decide(facts()).action, { kind: 'review', round: 1, reviewers: ['gpt'] });
+  assert.deepEqual(decide(facts({ tier: 'T3' })).action, { kind: 'review', round: 1, reviewers: ['gpt', 'opus'] });
   assert.equal(decide(facts(reviewed)).stage, 'SMOKE');
   assert.deepEqual(decide(facts({ reviews: [clean] })).action, { kind: 'review', round: 1, reviewers: [] });
   assert.equal(decide(facts({ ...reviewed, tier: 'T3', reviews: [{ ...clean, head: 'old' }, { ...clean, reviewer: 'opus', head: 'old' }] })).stage, 'SMOKE');
@@ -356,17 +357,35 @@ test('spec decide: T1 ready, T2 review -> editor -> lens -> ready/questions', ()
   assert.deepEqual(decide(specFacts('T2', spec({ ...edited, lenses: [{ round: 1, result: 'ready', text: 'ok\nLENS-RESULT ready' }] }))), { stage: 'SPEC', action: { kind: 'spec-ready' } });
   assert.deepEqual(decide(specFacts('T2', spec({ ...edited, lenses: [{ round: 1, result: 'questions', text: 'which?\nLENS-RESULT questions' }] }))), { stage: 'SPEC', action: { kind: 'spec-escalate', round: 1, questions: 'which?\nLENS-RESULT questions' } });
 });
-test('spec decide: T3 runs all three independent reviews before the editor', () => {
-  assert.deepEqual(decide(specFacts('T3', spec())), { stage: 'SPEC', action: { kind: 'spec-review', round: 1, reviewers: ['gpt', 'opus', 'third'] } });
-  const two = spec({ reviews: [gptReview, { reviewer: 'opus', round: 1, text: 'NO_FINDINGS' }] });
-  assert.deepEqual(decide(specFacts('T3', two)), { stage: 'SPEC', action: { kind: 'spec-review', round: 1, reviewers: ['third'] } });
-  const all = spec({ reviews: [...two.reviews, { reviewer: 'third', round: 1, text: 'NO_FINDINGS' }] });
-  assert.deepEqual(decide(specFacts('T3', all)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'editor', round: 1, attempt: 1 } });
+test('spec decide: T3 round 1 requests gpt and third only, then editor, then lens', () => {
+  assert.deepEqual(decide(specFacts('T3', spec())), { stage: 'SPEC', action: { kind: 'spec-review', round: 1, reviewers: ['gpt', 'third'] } });
+  const one = spec({ reviews: [gptReview] });
+  assert.deepEqual(decide(specFacts('T3', one)), { stage: 'SPEC', action: { kind: 'spec-review', round: 1, reviewers: ['third'] } });
+  const two = spec({ reviews: [...one.reviews, { reviewer: 'third', round: 1, text: 'NO_FINDINGS' }] });
+  assert.deepEqual(decide(specFacts('T3', two)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'editor', round: 1, attempt: 1 } });
+  const edited = spec({ ...two, editors: [editorMarker] });
+  assert.deepEqual(decide(specFacts('T3', edited)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });
 });
-test('spec decide: gpt limit skipped goes straight to lens, round 2 is lens-only, active unit waits', () => {
+test('spec decide: existing opus spec review does not gate T3 and is kept for the editor', () => {
+  const opus = { reviewer: 'opus' as const, round: 1, text: 'NO_FINDINGS' };
+  const partial = spec({ reviews: [gptReview, opus] });
+  assert.deepEqual(decide(specFacts('T3', partial)), { stage: 'SPEC', action: { kind: 'spec-review', round: 1, reviewers: ['third'] } });
+  const complete = spec({ reviews: [...partial.reviews, { reviewer: 'third', round: 1, text: 'NO_FINDINGS' }] });
+  assert.deepEqual(decide(specFacts('T3', complete)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'editor', round: 1, attempt: 1 } });
+  const parsed = parseSpecComments([{
+    body: 'orch-spec-review\nreviewer: opus\nround: 1\nmodel: anthropic/opus#high\n### F1\n- **severity:** P2',
+    author_association: 'OWNER',
+  }]);
+  assert.deepEqual(parsed.reviews.map(r => [r.reviewer, r.round, r.model, r.text]), [['opus', 1, 'anthropic/opus#high', '### F1\n- **severity:** P2']]);
+});
+test('spec decide: T2 gpt limit skipped goes straight to lens; T3 waits for third then editor, round 2 is lens-only, active unit waits', () => {
   const skipped = spec({ reviews: [{ reviewer: 'gpt', round: 1, skipped: true, text: '' }] });
   assert.deepEqual(decide(specFacts('T2', skipped)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });
-  assert.deepEqual(decide(specFacts('T3', skipped)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });
+  assert.deepEqual(decide(specFacts('T3', skipped)), { stage: 'SPEC', action: { kind: 'spec-review', round: 1, reviewers: ['third'] } });
+  const withThird = spec({ reviews: [...skipped.reviews, { reviewer: 'third', round: 1, text: 'NO_FINDINGS' }] });
+  assert.deepEqual(decide(specFacts('T3', withThird)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'editor', round: 1, attempt: 1 } });
+  const edited = spec({ ...withThird, editors: [editorMarker] });
+  assert.deepEqual(decide(specFacts('T3', edited)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });
   assert.deepEqual(decide(specFacts('T3', spec({ ...skipped, round: 2 }))), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 2, attempt: 1 } });
   const unit = { id: 'ses_orch_4_spec_editor_1', stage: 'editor' as const, round: 1, exists: true, active: true, attempt2: false };
   assert.deepEqual(decide(specFacts('T2', spec({ reviews: [gptReview], unit }))), { stage: 'SPEC', action: { kind: 'none' } });
