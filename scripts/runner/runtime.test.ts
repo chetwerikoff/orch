@@ -4807,6 +4807,23 @@ test('T3 spec with skipped GPT waits for third, then runs editor and lens', asyn
   await c.tick(epoch + minutes(15));
   assert.deepEqual(c.sent.at(-1), { name: 'ses_orch_1_spec_lens_1', id: 'msg_orch_1_spec_lens_1' });
 });
+test('a pre-editor T3 lens marker is ignored and the lens reruns after the editor', async () => {
+  const f = fixture(0), c = claudeSessions(f);
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });
+  f.comments.set(1, [
+    specComment('orch-spec-review\nreviewer: gpt\nround: 1\nresult: skipped (gpt limit)', 1),
+    specComment('orch-spec-lens\nround: 1\nresult: ready\nold\nLENS-RESULT ready', 2),
+    specComment('orch-spec-review\nreviewer: third\nround: 1\nmodel: openai/gpt\nNO_FINDINGS', 3),
+    specComment('orch-spec-editor\nround: 1\ntable\nOperator questions: none', 4),
+  ]);
+  c.session('ses_orch_1_spec_lens_1', main);
+  await c.tick(epoch);
+  assert.ok(!f.issues.get(1).labels.some((l: any) => l.name === 'orch:ready'));
+  assert.deepEqual(c.sent, [{ name: 'ses_orch_1_spec_lens_1', id: 'msg_orch_1_spec_lens_1' }]);
+  f.comments.get(1)!.push(specComment('orch-spec-lens\nround: 1\nresult: ready\nfresh\nLENS-RESULT ready', 5));
+  await c.tick(epoch + minutes(5));
+  assert.ok(f.issues.get(1).labels.some((l: any) => l.name === 'orch:ready'));
+});
 test('a T3 round with an existing opus review continues and the editor receives it', async () => {
   const f = fixture(0), c = claudeSessions(f);
   f.issues.set(1, { number: 1, state: 'open', body: issueBody.replace('tier: T2', 'tier: T3'), labels: [] });

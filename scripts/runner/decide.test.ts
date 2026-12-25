@@ -378,6 +378,20 @@ test('spec decide: existing opus spec review does not gate T3 and is kept for th
   }]);
   assert.deepEqual(parsed.reviews.map(r => [r.reviewer, r.round, r.model, r.text]), [['opus', 1, 'anthropic/opus#high', '### F1\n- **severity:** P2']]);
 });
+test('spec decide: a lens marker before its round editor is ignored; lens-only rounds keep it', () => {
+  const comment = (body: string) => ({ body, author_association: 'OWNER' });
+  const lens = comment('orch-spec-lens\nround: 1\nresult: ready\nold\nLENS-RESULT ready');
+  const editor = comment('orch-spec-editor\nround: 1\ntable\nOperator questions: none');
+  const skipped = comment('orch-spec-review\nreviewer: gpt\nround: 1\nresult: skipped (gpt limit)');
+  const third = comment('orch-spec-review\nreviewer: third\nround: 1\nmodel: openai/gpt\nNO_FINDINGS');
+  assert.equal(parseSpecComments([lens, editor]).lenses.length, 0);
+  assert.equal(parseSpecComments([editor, lens]).lenses.length, 1);
+  const stale = parseSpecComments([skipped, lens, third, editor]);
+  assert.equal(stale.lenses.length, 0);
+  assert.deepEqual(decide(specFacts('T3', stale)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });
+  const round2 = parseSpecComments([comment('orch-spec-lens\nround: 2\nresult: ready\nok\nLENS-RESULT ready')]);
+  assert.equal(round2.lenses.length, 1);
+});
 test('spec decide: T2 gpt limit skipped goes straight to lens; T3 waits for third then editor, round 2 is lens-only, active unit waits', () => {
   const skipped = spec({ reviews: [{ reviewer: 'gpt', round: 1, skipped: true, text: '' }] });
   assert.deepEqual(decide(specFacts('T2', skipped)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });

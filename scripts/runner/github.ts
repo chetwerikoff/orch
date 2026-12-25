@@ -133,12 +133,16 @@ export function parseProgressWakes(comments: Comment[]): ProgressWake[] {
 
 // Spec review markers live on Issue comments. Only authorized comments count.
 export function parseSpecComments(comments: Comment[]): SpecState {
-  const reviews: SpecReview[] = [], editors: SpecEditor[] = [], lenses: SpecLens[] = [];
+  const reviews: SpecReview[] = [], editors: SpecEditor[] = [];
+  const lensEntries: { lens: SpecLens; order: number }[] = [];
+  const editorOrder = new Map<number, number>();
   let latestSpecEscalation: { round: number; created_at?: string } | undefined;
   const decisions: string[] = [];
   const markerTimes: number[] = [];
+  let order = 0;
   for (const comment of comments) {
     if (!authorizedComment(comment)) continue;
+    order++;
     const { body, created_at } = comment;
     const markerAt = created_at ? Date.parse(created_at) : NaN;
     const lines = body.split(/\r?\n/);
@@ -162,13 +166,14 @@ export function parseSpecComments(comments: Comment[]): SpecState {
       const text = lines.slice(2).join('\n');
       if (round && text.trim()) {
         editors.push({ round, text });
+        editorOrder.set(round, order);
         if (Number.isFinite(markerAt)) markerTimes.push(markerAt);
       }
     } else if (lines[0] === 'orch-spec-lens') {
       const round = Number(/^round: ([1-9]\d*)$/.exec(lines[1] ?? '')?.[1]);
       const result = /^result: (ready|questions)$/.exec(lines[2] ?? '')?.[1] as SpecLens['result'] | undefined;
       if (round && result) {
-        lenses.push({ round, result, text: lines.slice(3).join('\n') });
+        lensEntries.push({ lens: { round, result, text: lines.slice(3).join('\n') }, order });
         if (Number.isFinite(markerAt)) markerTimes.push(markerAt);
       }
     } else if (isSpecEscalation(body)) {
@@ -178,6 +183,14 @@ export function parseSpecComments(comments: Comment[]): SpecState {
       decisions.push(created_at);
     }
   }
+  // A lens marker before its round's editor marker is stale (for example a pre-upgrade
+  // skipped-GPT T3 round); lens-only rounds with no editor keep their lens result.
+  const lenses = lensEntries
+    .filter(({ lens, order }) => {
+      const edited = editorOrder.get(lens.round);
+      return edited === undefined || order > edited;
+    })
+    .map(({ lens }) => lens);
   const maxMarkerRound = Math.max(0, ...[...reviews, ...editors, ...lenses].map(r => r.round));
   let round = Math.max(1, maxMarkerRound);
   if (latestSpecEscalation) {

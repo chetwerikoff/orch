@@ -95,7 +95,8 @@ chain script.
     continues without waiting for a missing Opus review. On T2 a round whose GPT
     marker is skipped goes straight to the lens; on T3 it counts as that reviewer
     done, so the round still waits for the third-model review, then runs the
-    editor and the lens.
+    editor and the lens. A lens marker posted before its round's editor marker is
+    ignored; the round runs the lens again after the editor.
   - `orch-spec-editor` with `round: <k>` and the editor's final message, which
     ends with `Operator questions: none` or its list.
   - `orch-spec-lens` with `round: <k>`, `result: ready|questions`, and the lens's
