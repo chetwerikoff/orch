@@ -52,11 +52,21 @@ A fresh Opus session. Input: the spec, all reviewer outputs, targeted repo reads
   retry, persistent state) requires naming the invariant that breaks without it.
 - Questions about intent or scope are not decided: they are collected for the
   operator.
+- **T2 combined-pass pilot (from 2026-12-26, first five T2 specs).** After the
+  dispositions are applied, reread the whole edited spec, do the four
+  [Lens](#lens) checks on it, and apply the results yourself. Before the operator
+  questions, add a section headed `Combined pass` that lists each of these edits
+  with its evidence, or `none`. The normal lens still runs as the control.
+  The architect judges the first five T2 specs whose editor comment has that
+  section: if no control lens fixed a contradiction, an infeasible condition, or
+  a wrong behaviour or acceptance check, file an Issue to merge the two stages on
+  T2; if any did, keep them separate. Either way, delete this clause.
 
 ## Lens
 
 A fresh Opus session, always last, on the edited spec. Its job is the opposite of
 the reviewers': **cut overengineering and prove the task is feasible as written.**
+Do all checks independently: an editor's `Combined pass` section is not evidence.
 
 1. Contradictions.
 2. Feasibility as written, checked against the live code on `main` (cite
