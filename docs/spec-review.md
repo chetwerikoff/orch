@@ -52,21 +52,28 @@ A fresh Opus session. Input: the spec, all reviewer outputs, targeted repo reads
   retry, persistent state) requires naming the invariant that breaks without it.
 - Questions about intent or scope are not decided: they are collected for the
   operator.
-- **T2 combined-pass pilot (from 2026-12-26, first five T2 specs).** After the
-  dispositions are applied, reread the whole edited spec, do the four
-  [Lens](#lens) checks on it, and apply the results yourself. Before the operator
-  questions, add a section headed `Combined pass` that lists each of these edits
-  with its evidence, or `none`. The normal lens still runs as the control.
-  The architect judges the first five T2 specs whose editor comment has that
-  section: if no control lens fixed a contradiction, an infeasible condition, or
-  a wrong behaviour or acceptance check, file an Issue to merge the two stages on
-  T2; if any did, keep them separate. Either way, delete this clause.
+- **T2 lens-first pilot (from 2026-12-26, first five T2 specs).** Work in this
+  order:
+  1. Read the Issue body and the code, but not the reviewer comments yet. Do the
+     four [Lens](#lens) checks and note your own findings; edit nothing.
+  2. Read the reviewer comments and record the dispositions.
+  3. Apply your own and the accepted edits to the Issue body in one update.
+  4. Reread the whole result for contradictions, feasibility, and added
+     machinery, and fix what you find.
+
+  Before the operator questions, add a section headed `Lens-first pass` that lists
+  your own findings from step 1 and the fixes from step 4 with their evidence, or
+  `none`. The normal lens still runs as the control. The architect judges the
+  first five T2 specs whose editor comment has that section: if no control lens
+  fixed a contradiction, an infeasible condition, or a wrong behaviour or
+  acceptance check, file an Issue to merge the two stages on T2; if any did, keep
+  them separate. Either way, delete this clause.
 
 ## Lens
 
 A fresh Opus session, always last, on the edited spec. Its job is the opposite of
 the reviewers': **cut overengineering and prove the task is feasible as written.**
-Do all checks independently: an editor's `Combined pass` section is not evidence.
+Do all checks independently: an editor's `Lens-first pass` section is not evidence.
 
 1. Contradictions.
 2. Feasibility as written, checked against the live code on `main` (cite
