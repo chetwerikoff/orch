@@ -3452,6 +3452,36 @@ test('SPEC escalation with a newer architect decision removes orch:escalated wit
   assert.ok(!f.calls.some(c => c.file === 'gh' && c.args.includes('POST') && c.args.some(a => a.includes('orch:active'))));
   assert.match(f.output.join('\n'), /#1 SPEC \{"kind":"spec-prompt","stage":"lens","round":2,"attempt":1\}/);
 });
+test('spec prompts: T2 lens adjudicates in four steps, T3 lens does not, T3 editor states three steps', async () => {
+  const { runner } = fixture(0);
+  await runner.identity();
+  const gpt = { reviewer: 'gpt' as const, round: 1, text: 'NO_FINDINGS' };
+  const prompt = (tier: 'T2' | 'T3', stage: 'editor' | 'lens', editors: { round: number; text: string }[] = []) =>
+    runner.specStagePrompt({ number: 1, tier, spec: { reviews: [gpt], editors, lenses: [], round: 1 } } as any, stage, 1, 1);
+  const ordered = (text: string, parts: string[]) => {
+    const at = parts.map(part => text.indexOf(part));
+    assert.ok(at.every((n, i) => n >= 0 && (i === 0 || n > at[i - 1])), text);
+  };
+  ordered(prompt('T2', 'lens'), ['(1) read the Issue body and the code, not the reviewer comments', '(2) read the reviewer comments and give every finding a disposition', '(3) apply your own and the accepted edits', '(4) reread the whole result', 'disposition table', 'LENS-RESULT ready']);
+  assert.doesNotMatch(prompt('T3', 'lens'), /disposition/);
+  assert.doesNotMatch(prompt('T2', 'lens', [{ round: 1, text: 'done' }]), /disposition/);
+  ordered(prompt('T3', 'editor'), ['(1) read the Issue body and the code, not the reviewer comments', 'prompts/draft-review.md', '(2) read the GPT and third-model comments', '(source tag opus)', '(3) apply the accepted edits']);
+});
+test('a T2 round waits for a still-active editor unit, then runs the lens', async () => {
+  const f = fixture(0);
+  f.runner.readTranscript = async () => undefined;
+  f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
+  f.comments.set(1, [trustedComment('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt\nNO_FINDINGS')]);
+  const editor = `orch-claude-${claudeUUID('ses_orch_1_spec_editor_1')}`;
+  const launches = () => f.calls.filter(c => c.file === 'systemd-run' && c.args.includes('claude'));
+  f.units.add(editor);
+  assert.equal(await f.runner.tick(false, epoch), true);
+  assert.equal(launches().length, 0);
+  f.units.delete(editor);
+  assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(launches().length, 1);
+  assert.match(launches()[0].args.at(-1)!, /^orch-msg: msg_orch_1_spec_lens_1\n/);
+});
 test('lens unit stopped without a parseable result is prompted once more, then SPEC escalates', async () => {
   const f = fixture(0);
   f.runner.env.HOME = '/home/test';

@@ -9,16 +9,18 @@ text. Reviewers never apply their own findings, except the lens (below).
 | Tier | Stages (in order) |
 | --- | --- |
 | T1 | None. The spec goes straight to a worker. |
-| T2 | GPT review → editor → lens. |
+| T2 | GPT review → lens. |
 | T3 | GPT review + third-model review (parallel, independent) → editor → lens. |
 
 - Parallel reviewers do not see each other's output.
-- There is no separate Opus reviewer in T2 or T3: the lens is the Opus pass.
+- There is no separate Opus reviewer: on T2 the lens is the Opus pass; on T3 the
+  editor reviews the spec itself before it reads the findings, and the lens
+  follows.
 
 ## Author
 
 Besides the spec body, the author writes a short **Decisions and non-goals**
-section, one line per decision. The editor and the worker both need it.
+section, one line per decision. The editor, the lens and the worker need it.
 
 ## Reviewers
 
@@ -29,7 +31,17 @@ findings with id, severity, evidence, and recommendation.
 
 ## Editor
 
-A fresh Opus session. Input: the spec, all reviewer outputs, targeted repo reads.
+T3 only. A fresh Opus session. Input: the spec, all reviewer outputs, targeted
+repo reads. It works in this order:
+
+1. Read the Issue body and the code, not the reviewer comments, and note its own
+   findings by the check list of
+   [`prompts/draft-review.md`](../prompts/draft-review.md).
+2. Read the GPT and third-model comments and give every finding, its own included
+   (source tag `opus`), a disposition.
+3. Apply the accepted edits in one update.
+
+Disposition rules, also used by the T2 lens:
 
 - Every finding is a proposal, not an instruction. For each one record a
   disposition, one line of reason, and the source tag (`opus`, `gpt`, `third`,
@@ -57,7 +69,7 @@ A fresh Opus session. Input: the spec, all reviewer outputs, targeted repo reads
 
 A fresh Opus session, always last, on the edited spec. Its job is the opposite of
 the reviewers': **cut overengineering and prove the task is feasible as written.**
-Do all checks independently: an editor's `Lens-first pass` section is not evidence.
+Its checks:
 
 1. Contradictions.
 2. Feasibility as written, checked against the live code on `main` (cite
@@ -68,6 +80,19 @@ Do all checks independently: an editor's `Lens-first pass` section is not eviden
    invariant that existing authoritative state cannot protect.
 4. Material gaps (recovery, rollout, acceptance) — added only in the cheapest
    sufficient form.
+
+On T2, when the round has a GPT review and no editor comment, the lens works in
+this order:
+
+1. Read the Issue body and the code, not the reviewer comments, and note its own
+   findings from the checks above.
+2. Read the reviewer comments and give every finding a disposition under the
+   [Editor rules](#editor), rejecting needless ones.
+3. Apply its own and the accepted edits in one update.
+4. Reread the whole result once and fix what it finds.
+
+The disposition table is then part of the lens's final message, before its last
+line `LENS-RESULT ready|questions`.
 
 The lens **applies its own results** to the Issue body: it already holds the live
 code context, and handing it to another agent wastes it. When fixing an
@@ -97,13 +122,15 @@ chain script.
     marker is skipped goes straight to the lens; on T3 it counts as that reviewer
     done, so the round still waits for the third-model review, then runs the
     editor and the lens. A lens marker posted before its round's editor marker is
-    ignored; the round runs the lens again after the editor.
+    ignored; the round runs the lens again after the editor. A T2 round begun with
+    an editor finishes: an active editor unit is waited for, its comment is still
+    read, and the lens runs after it.
   - `orch-spec-editor` with `round: <k>` and the editor's final message, which
     ends with `Operator questions: none` or its list.
   - `orch-spec-lens` with `round: <k>`, `result: ready|questions`, and the lens's
     final message, which ends with `LENS-RESULT ready|questions`.
-  Editor and lens run as fresh detached Claude Code Opus units in the operator
-  checkout on `main` (editor medium, high for T3; lens high). They edit the Issue
+  Editor and lens run as fresh detached Claude Code Opus high units in the
+  operator checkout on `main`. They edit the Issue
   body themselves but post no comments or labels; the runner posts their final
   message and owns labels. A stopped unit with no parseable result is prompted
   once more in the same session, then escalated with `stage: SPEC` and `reason:

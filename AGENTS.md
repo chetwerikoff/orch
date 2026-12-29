@@ -99,7 +99,7 @@ See [recipes and rationale](docs/coworker-delegation.md).
 | Architect / spec author | Claude Code, Opus medium (T3: high) | Specs, defect classes ([prompt](prompts/architect.md)). |
 | Opus reviewer, lens | Claude Code, Opus high | Separate fresh sessions; PR review and spec lens. |
 | GPT reviewer | `ORCH_REVIEW_GPT_MODEL`; after a usage limit `ORCH_REVIEW_FALLBACK_MODEL`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent, any other provider on OpenCode V2 (`opencode2`) | Fresh session per review; spec and PR review. |
-| Editor | Claude Code, Opus medium (T3: high) | Fresh session; decides and applies reviewer findings. |
+| Editor | Claude Code, Opus high | T3 spec review only; fresh session; reviews first, then decides and applies all findings. |
 | Worker | T1/T2 `ORCH_WORKER_MODEL`, T3 `ORCH_WORKER_T3_MODEL`; on usage limit `ORCH_WORKER_FALLBACK_MODEL`; another model needs `start --model ... --reason`; `anthropic/<model>[#<effort>]` runs on Claude Code, `cursor/<model>` on Cursor Agent (no `#variant`), any other provider on OpenCode V2 | Own git worktree, visible Orca terminal (Claude/Cursor: unit journal). |
 | Merge run | Script | Merges, adopts locally, removes the worker worktree ([runner](docs/runner.md#merge-run)). |
 | Merge agent | Fresh agent on `main`, models `ORCH_MERGE_MODELS` in order | Takes over a failed step of the merge run; does the whole merge in a project without `scripts/orch-merge-steps`. |

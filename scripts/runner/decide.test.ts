@@ -348,10 +348,15 @@ const spec = (patch: Partial<SpecState> = {}): SpecState => ({ reviews: [], edit
 const specFacts = (tier: Facts['tier'], state: SpecState) => facts({ tier, spec: state });
 const gptReview = { reviewer: 'gpt' as const, round: 1, model: 'openai/gpt', text: 'NO_FINDINGS' };
 const editorMarker = { round: 1, text: 'table\nOperator questions: none' };
-test('spec decide: T1 ready, T2 review -> editor -> lens -> ready/questions', () => {
+test('spec decide: T1 ready, T2 review -> lens -> ready/questions', () => {
   assert.deepEqual(decide(specFacts('T1', spec())), { stage: 'SPEC', action: { kind: 'spec-ready' } });
   assert.deepEqual(decide(specFacts('T2', spec())), { stage: 'SPEC', action: { kind: 'spec-review', round: 1, reviewers: ['gpt'] } });
-  assert.deepEqual(decide(specFacts('T2', spec({ reviews: [gptReview] }))), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'editor', round: 1, attempt: 1 } });
+  const reviewed = spec({ reviews: [gptReview] });
+  assert.deepEqual(decide(specFacts('T2', reviewed)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });
+  assert.deepEqual(decide(specFacts('T3', spec({ reviews: [gptReview, { reviewer: 'third', round: 1, text: 'NO_FINDINGS' }] }))), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'editor', round: 1, attempt: 1 } });
+  assert.deepEqual(decide(specFacts('T2', spec({ ...reviewed, lenses: [{ round: 1, result: 'ready', text: 'ok\nLENS-RESULT ready' }] }))), { stage: 'SPEC', action: { kind: 'spec-ready' } });
+  assert.deepEqual(decide(specFacts('T2', spec({ ...reviewed, lenses: [{ round: 1, result: 'questions', text: 'which?\nLENS-RESULT questions' }] }))), { stage: 'SPEC', action: { kind: 'spec-escalate', round: 1, questions: 'which?\nLENS-RESULT questions' } });
+  // A round that already has an editor comment still runs the lens.
   const edited = spec({ reviews: [gptReview], editors: [editorMarker] });
   assert.deepEqual(decide(specFacts('T2', edited)), { stage: 'SPEC', action: { kind: 'spec-prompt', stage: 'lens', round: 1, attempt: 1 } });
   assert.deepEqual(decide(specFacts('T2', spec({ ...edited, lenses: [{ round: 1, result: 'ready', text: 'ok\nLENS-RESULT ready' }] }))), { stage: 'SPEC', action: { kind: 'spec-ready' } });
@@ -411,7 +416,9 @@ test('spec decide: stopped editor/lens result records, retries once, then escala
       ? spec({ reviews: [gptReview], unit })
       : spec({ reviews: [gptReview], editors: [editorMarker], unit });
   };
-  assert.deepEqual(decide(specFacts('T2', stopped('editor', { final: 'table\nOperator questions: none' }))),
+  const third = { reviewer: 'third' as const, round: 1, text: 'NO_FINDINGS' };
+  const editing = stopped('editor', { final: 'table\nOperator questions: none' });
+  assert.deepEqual(decide(specFacts('T3', { ...editing, reviews: [gptReview, third] })),
     { stage: 'SPEC', action: { kind: 'spec-record', stage: 'editor', round: 1, text: 'table\nOperator questions: none' } });
   assert.deepEqual(decide(specFacts('T2', stopped('lens', { final: 'ok\nLENS-RESULT ready' }))),
     { stage: 'SPEC', action: { kind: 'spec-record', stage: 'lens', round: 1, text: 'ok\nLENS-RESULT ready', result: 'ready' } });
