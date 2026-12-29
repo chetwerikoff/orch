@@ -270,6 +270,11 @@ function decideSpec(f: Facts): Decision {
   if (plan.kind === 'ready') return { stage: 'SPEC', action: { kind: 'spec-ready' } };
   if (plan.kind === 'escalate') return { stage: 'SPEC', action: { kind: 'spec-escalate', round: plan.round, questions: plan.text } };
   if (plan.kind === 'review') return { stage: 'SPEC', action: { kind: 'spec-review', round: plan.round, reviewers: plan.reviewers } };
+  // A T2 editor started before the stage was dropped may have just finished: record it before the lens.
+  if (plan.stage === 'lens' && spec.unit?.stage === 'editor' && spec.unit.round === plan.round) {
+    const text = parseSpecEditorMessage(spec.unit.final);
+    if (text !== undefined) return { stage: 'SPEC', action: { kind: 'spec-record', stage: 'editor', round: plan.round, text } };
+  }
   const unit = spec.unit && spec.unit.stage === plan.stage && spec.unit.round === plan.round ? spec.unit : undefined;
   if (!unit?.exists) return { stage: 'SPEC', action: { kind: 'spec-prompt', stage: plan.stage, round: plan.round, attempt: 1 } };
   if (unit.limit) {

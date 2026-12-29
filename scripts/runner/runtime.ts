@@ -5,7 +5,7 @@ import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir, mkdir, stat, rename
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, parseSpecEditorMessage, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
 import type { LimitReset, Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor } from './decide.ts';
 import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes, predecessorNumbers } from './github.ts';
 import type { Comment } from './github.ts';
@@ -621,10 +621,10 @@ export class Runner {
     const spec = parseSpecComments(issueComments);
     const plan = specPlan(tier, spec);
     if (plan.kind === 'unit') {
-      // A T2 round that started before its editor was dropped may still have one running: wait for it.
+      // A T2 round that started before its editor was dropped may still have one running (wait for it) or just finished (record it).
       let unit = tier === 'T2' && !spec.editors.some(e => e.round === plan.round)
         ? await this.specUnit(key, f.number, 'editor', plan.round, operator) : undefined;
-      if (!unit?.active) unit = await this.specUnit(key, f.number, plan.stage, plan.round, operator);
+      if (!unit?.active && parseSpecEditorMessage(unit?.final) === undefined) unit = await this.specUnit(key, f.number, plan.stage, plan.round, operator);
       f.spec = { ...spec, unit };
     } else f.spec = spec;
     return f;

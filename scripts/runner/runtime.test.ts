@@ -3467,18 +3467,27 @@ test('spec prompts: T2 lens adjudicates in four steps, T3 lens does not, T3 edit
   assert.doesNotMatch(prompt('T2', 'lens', [{ round: 1, text: 'done' }]), /disposition/);
   ordered(prompt('T3', 'editor'), ['(1) read the Issue body and the code, not the reviewer comments', 'prompts/draft-review.md', '(2) read the GPT and third-model comments', '(source tag opus)', '(3) apply the accepted edits']);
 });
-test('a T2 round waits for a still-active editor unit, then runs the lens', async () => {
+test('a T2 round waits for a still-active editor unit, records its result, then runs the lens', async () => {
   const f = fixture(0);
   f.runner.readTranscript = async () => undefined;
   f.issues.set(1, { number: 1, state: 'open', body: issueBody, labels: [] });
   f.comments.set(1, [trustedComment('orch-spec-review\nreviewer: gpt\nround: 1\nmodel: openai/gpt\nNO_FINDINGS')]);
   const editor = `orch-claude-${claudeUUID('ses_orch_1_spec_editor_1')}`;
   const launches = () => f.calls.filter(c => c.file === 'systemd-run' && c.args.includes('claude'));
+  const final = 'table\nOperator questions: none';
+  f.runner.readTranscript = async path => path.includes(claudeUUID('ses_orch_1_spec_editor_1'))
+    ? { entries: [
+      { type: 'user', uuid: 'u1', timestamp: '2026-12-21T00:00:00Z', message: { content: 'orch-msg: msg_orch_1_spec_editor_1\nwork' } },
+      { type: 'assistant', uuid: 'a1', timestamp: '2026-12-21T00:01:00Z', message: { content: [{ type: 'text', text: final }] } },
+    ] } : undefined;
   f.units.add(editor);
   assert.equal(await f.runner.tick(false, epoch), true);
   assert.equal(launches().length, 0);
   f.units.delete(editor);
   assert.equal(await f.runner.tick(false, epoch + 5 * 60_000), true);
+  assert.equal(launches().length, 0);
+  assert.ok(f.comments.get(1)!.some(c => c.body === `orch-spec-editor\nround: 1\n${final}`));
+  assert.equal(await f.runner.tick(false, epoch + 10 * 60_000), true);
   assert.equal(launches().length, 1);
   assert.match(launches()[0].args.at(-1)!, /^orch-msg: msg_orch_1_spec_lens_1\n/);
 });
