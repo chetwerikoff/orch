@@ -429,10 +429,10 @@ export class Runner {
       if (items.length < 100) return all;
     }
   }
-  async api(operation: string, params: Record<string, string> = {}, body?: unknown, absentTags: string[] = []): Promise<any> {
+  async api(operation: string, params: Record<string, string> = {}, body?: unknown, absentTags: string[] = [], timeoutMs?: number): Promise<any> {
     await this.ensureService();
     try {
-      return await this.v2Api(operation, params, body);
+      return await this.v2Api(operation, params, body, timeoutMs);
     }
     catch (error: any) {
       let tag: string | undefined;
@@ -1956,11 +1956,6 @@ export class Runner {
       if (!tree) throw new Error('Orca did not create the exact requested orch branch; inspect the returned worktree before retrying.');
     }
     const sessions = await this.discover(number, tree.path);
-    // One worktree takes one worker: earlier sessions stop before the new one exists.
-    for (const earlier of sessions) {
-      try { await this.backend(earlier).stop(this.wait); }
-      catch (error: any) { throw new Error(`start #${number}: could not stop earlier worker ${earlier}; no session was created. ${error?.message ?? String(error)}`); }
-    }
     const pattern = workerPattern(key, number);
     const k = Math.max(0, ...sessions.map(id => Number(pattern.exec(id)?.[1] ?? 1))) + 1;
     const id = workerSession(key, number, k);
@@ -1968,6 +1963,11 @@ export class Runner {
     const comments = prs[0] ? await this.pages(`${this.repos}/issues/${prs[0].number}/comments`) : [];
     const backend = isCursor ? this.cursor(id, tree.path) : isClaude ? this.claude(id, tree.path) : this.v2(id, tree.path);
     this.workers.set(id, backend);
+    // One worktree takes one worker: earlier sessions stop before the new one exists.
+    for (const earlier of sessions) {
+      try { await this.backend(earlier).stop(this.wait); }
+      catch (error: any) { throw new Error(`start #${number}: could not stop earlier worker ${earlier}; no session was created. ${error?.message ?? String(error)}`); }
+    }
     await backend.create(model);
     const stacked = unlanded.filter(u => u.ready && !u.abandoned)
       .map(u => `\nThis Issue depends on orch/${u.number}, which is not merged; change only this Issue's scope; merge origin/orch/${u.number} in when it moves; do not merge origin/main before orch/${u.number} is merged.`).join('');

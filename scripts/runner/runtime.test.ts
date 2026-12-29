@@ -4460,6 +4460,22 @@ test('start fails, names the worker and creates nothing when it stays active aft
   assert.ok(!f.calls.some(c => c.args[1] === 'session.create'));
 });
 
+test('start gives each stop request only the time left of the 60 seconds, so a slow status read ends the wait', async t => {
+  const f = fixture(); f.prs.get(1).draft = true; f.runner.wait = async () => {};
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const inner = f.runner.v2Api.bind(f.runner), limits: number[] = [];
+  let interrupted = false;
+  f.runner.v2Api = async (operation, params, body, timeoutMs) => {
+    if (operation === 'session.interrupt') { interrupted = true; limits.push(timeoutMs!); return undefined; }
+    if (operation === 'session.active' && interrupted) { limits.push(timeoutMs!); now += 61_000; }
+    return inner(operation, params, body);
+  };
+  await assert.rejects(f.runner.start(1, v2Model), /still active 60 seconds/);
+  assert.deepEqual(limits, [60_000, 60_000]);
+  assert.ok(!f.calls.some(c => c.args[1] === 'session.create'));
+});
+
 test('start sends no stop operation when every earlier worker is inactive', async () => {
   const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
   f.inboxes.set('ses_orch_1', [{ id: 'msg_a' }]);

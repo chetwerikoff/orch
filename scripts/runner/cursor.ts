@@ -111,7 +111,7 @@ export class CursorBackend implements WorkerBackend {
   }
   async stop(wait?: Wait) {
     const unit = await this.unit();
-    if (!await unitStopped(this.run, unit)) await stopUnit(this.run, unit, wait, RELAUNCH_STOP_TIMEOUT_MS);
+    if (!await unitStopped(this.run, unit, RELAUNCH_STOP_TIMEOUT_MS)) await stopUnit(this.run, unit, wait, RELAUNCH_STOP_TIMEOUT_MS);
   }
   async state() {
     const t = (await this.chat())?.transcript;
