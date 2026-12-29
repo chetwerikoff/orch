@@ -160,7 +160,7 @@ export const progressMarker = (w: ProgressWake) => [
 ].join('\n');
 // A fact left undefined could not be read.
 export type ProgressFacts = {
-  stage: Stage; cli: string; model?: string; lines?: number; edited?: number | 'none'; commits?: number; dependents?: number[]; stop?: string;
+  stage: Stage; cli: string; model?: string; lines?: number; edited?: number | 'none'; commits?: number; dependents?: number[];
 };
 const known = (value: string | number | undefined) => value ?? 'unknown';
 const isoTime = (at: number | undefined) => at === undefined ? 'unknown' : new Date(at).toISOString();
@@ -179,7 +179,7 @@ export function progressWakeText(f: Facts, p: ProgressFacts): string {
     `dependent Issues ${dependents}`,
     `choose continue, narrow, split, change model or relaunch`,
     `to steer: ${p.cli} say ${f.number} --now "<text>"`,
-    `to relaunch or change model: ${known(p.stop)} first, then ${p.cli} start ${f.number} --model <model> --reason "<text>"`,
+    `to relaunch or change model: ${p.cli} start ${f.number} --model <model> --reason "<text>"`,
   ].join('; ').replace(/[\r\n]+/g, ' ');
 }
 

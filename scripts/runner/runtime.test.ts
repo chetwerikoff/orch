@@ -246,6 +246,11 @@ function fixture(count = 1, origin = orchOrigin) {
       }
       if (op === 'session.message.get') return messages.get(params.sessionID)?.has(params.messageID) ? json({ data: { id: params.messageID } }) : fail('MessageNotFoundError');
       if (op === 'session.inbox.list') return json({ data: inboxes.get(params.sessionID) ?? [] });
+      if (op === 'session.interrupt') { delete live[params.sessionID]; return ''; }
+      if (op === 'session.inbox.cancel') {
+        inboxes.set(params.sessionID, (inboxes.get(params.sessionID) ?? []).filter(m => m.id !== params.inboxID));
+        return '';
+      }
       if (op === 'session.message.list' && params.limit === '1' && !params.type) return json({ data: lastMessages.has(params.sessionID) ? [lastMessages.get(params.sessionID)] : [], cursor: {} });
       if (op === 'session.message.list' && params.type === 'user' && history.has(params.sessionID)) return json({ data: [...history.get(params.sessionID)!].reverse(), cursor: {} });
       if (op === 'session.message.list' && params.type === 'compaction') return json({ data: compactionMessages.get(params.sessionID) ?? [], cursor: {} });
@@ -261,6 +266,7 @@ function fixture(count = 1, origin = orchOrigin) {
       if (args.at(-1) === 'orch-claude-*') return [...units].filter(u => u.startsWith('orch-claude-')).map(u => `Id=${u}.service\nDescription=${descriptions.get(u) ?? u}\nActiveState=active\n`).join('\n');
       if (args.includes('--property=Description')) return `Description=${descriptions.get(args.at(-1)!) ?? args.at(-1)}\nActiveState=${units.has(args.at(-1)!) ? 'active' : 'inactive'}\n`;
       if (args[1] === 'show') return units.has(args.at(-1)!) ? 'active\n' : 'inactive\n';
+      if (args[1] === 'stop') { units.delete(args.at(-1)!); return ''; }
       if (units.has(args.at(-1)!)) return 'active\n';
       throw Object.assign(new Error('inactive'), { stdout: 'inactive\n', code: 3 });
     }
@@ -3905,7 +3911,7 @@ test('progress wake: a failed send is retried, a failed marker post resends, a m
   assert.equal(progressSends(f).length, 2);
 });
 
-test('progress wake text: one line with the facts and the stop command before start; unreadable facts are unknown', async () => {
+test('progress wake text: one line with the facts and the relaunch command; unreadable facts are unknown', async () => {
   const f = longWorker();
   const dir = mkdtempSync(join(tmpdir(), 'orch-wake-'));
   try {
@@ -3923,7 +3929,7 @@ test('progress wake text: one line with the facts and the stop command before st
     assert.match(text, /^orch-notify #1 progress T2 \S+ worker ses_orch_1 model openai\/gpt-6\.1-sol#medium; /);
     assert.match(text, /step start \d{4}-.*; uncommitted lines 15, last edit \d{4}-[^;]*; commits since step start 2; compactions since last commit 0; other messages since step start 0; dependent Issues #7;/);
     assert.match(text, /cli\.ts say 1 --now "<text>"/);
-    assert.match(text, /opencode2 api POST \/api\/session\/ses_orch_1\/interrupt first, then node \S+cli\.ts start 1 --model <model> --reason "<text>"/);
+    assert.match(text, /to relaunch or change model: node \S+cli\.ts start 1 --model <model> --reason "<text>"/);
     assert.doesNotMatch(progressMarkers(f)[0], /\/|opencode2|new\.ts/);
     f.local.unreadable = true;
     f.history.delete('ses_orch_1');
@@ -4392,16 +4398,16 @@ test('relaunch closes the earlier worker pane after the new one opens, to Claude
   }
 });
 
-test('relaunch reads activity fresh and keeps the panes of running workers', async () => {
+test('relaunch reads activity fresh after stopping the earlier workers and closes their panes', async () => {
   const f = fixture(); f.prs.get(1).draft = true; // ses_orch_1 is in session.active
   f.sessions.push({ id: 'ses_orch_1_2', location: { directory: `${worker}1` }, time: { created: epoch } });
   f.viewers.push(openCodePane('ses_orch_1', 'term_running'), openCodePane('ses_orch_1_2', 'term_idle'));
   await f.runner.start(1, claudeWorker, 'test');
-  assert.deepEqual(closedPanes(f), ['term_idle']);
-  // The Claude worker just started is a running unit: a further relaunch keeps its pane.
+  assert.deepEqual(closedPanes(f).sort(), ['term_idle', 'term_running']);
+  // The Claude worker just started is a running unit: a further relaunch stops it too.
   f.viewers.splice(0, 2, journalPane('ses_orch_1_3', 'term_claude'));
   await f.runner.start(1, v2Model);
-  assert.deepEqual(closedPanes(f), ['term_idle']);
+  assert.deepEqual(closedPanes(f).sort(), ['term_claude', 'term_idle', 'term_running']);
 });
 
 test('relaunch closes nothing when worker activity is unreadable', async () => {
@@ -4409,7 +4415,7 @@ test('relaunch closes nothing when worker activity is unreadable', async () => {
   f.viewers.push(openCodePane('ses_orch_1', 'term_old'));
   const inner = f.runner.run;
   f.runner.run = async (file, args, cwd, input) => {
-    if (file === 'opencode2' && args[1] === 'session.active') throw new Error('server\nunreachable');
+    if (file === 'opencode2' && args[1] === 'session.active' && f.calls.some(c => c.args[1] === 'session.create')) throw new Error('server\nunreachable');
     return inner(file, args, cwd, input);
   };
   await f.runner.start(1, v2Model);
@@ -4441,21 +4447,80 @@ test('merged PR keeps orch:active and the merge pane while the merge session run
 });
 
 // A unit that `is-active` already reports as not active while its process is still running.
-function stopping(f: ReturnType<typeof fixture>, id: string) {
+function stopping(f: ReturnType<typeof fixture>, id: string, afterCreate = false) {
   const unit = `orch-claude-${claudeUUID(id)}`, inner = f.runner.run, read = f.runner.readTranscript;
   f.units.delete(unit);
   // Its transcript is what still makes the session exist.
   f.runner.readTranscript = async path => path.includes(claudeUUID(id)) ? { entries: [{ type: 'user', uuid: 'u1', timestamp: '2026-12-24T00:00:00Z', message: { content: 'orch-msg: m\nwork' } }], mtime: 1 } : read(path);
-  f.runner.run = async (file, args, cwd, input) => file === 'systemctl' && args[1] === 'show' && args.at(-1) === unit ? 'deactivating\n' : inner(file, args, cwd, input);
+  const from = f.calls.length;
+  f.runner.run = async (file, args, cwd, input) => file === 'systemctl' && args[1] === 'show' && args.at(-1) === unit && (!afterCreate || f.calls.slice(from).some(c => c.args[1] === 'session.create'))
+    ? 'deactivating\n' : inner(file, args, cwd, input);
 }
 
 test('a stopping unit keeps its worker pane', async () => {
   const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
   await f.runner.start(1, claudeWorker, 'test');
   f.viewers.push(openCodePane('ses_orch_1', 'term_v2'), journalPane('ses_orch_1_2', 'term_stopping'));
-  stopping(f, 'ses_orch_1_2');
+  stopping(f, 'ses_orch_1_2', true);
   await f.runner.start(1, v2Model);
   assert.deepEqual(closedPanes(f), ['term_v2']);
+});
+
+const stopOps = (f: ReturnType<typeof fixture>) => f.calls.filter(c => ['session.interrupt', 'session.inbox.cancel'].includes(c.args[1]) || (c.file === 'systemctl' && c.args[1] === 'stop'));
+
+test('start interrupts an active V2 worker, cancels its queued messages and confirms it inactive before creating the next', async () => {
+  const f = fixture(); f.prs.get(1).draft = true;
+  f.inboxes.set('ses_orch_1', [{ id: 'msg_a' }, { id: 'msg_b' }]);
+  await f.runner.start(1, v2Model);
+  const ops = f.calls.map(c => c.args[1]);
+  const create = ops.indexOf('session.create');
+  assert.deepEqual(ops.slice(0, create).filter(op => ['session.active', 'session.interrupt', 'session.inbox.list', 'session.inbox.cancel'].includes(op)),
+    ['session.active', 'session.interrupt', 'session.inbox.list', 'session.inbox.cancel', 'session.inbox.cancel', 'session.active']);
+  assert.deepEqual(f.inboxes.get('ses_orch_1'), []);
+  assert.equal(stopOps(f).length, 3);
+});
+
+test('start stops exactly the unit of an active Claude worker before creating the next', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
+  await f.runner.start(1, claudeWorker, 'test');
+  const from = f.calls.length;
+  await f.runner.start(1, v2Model);
+  const calls = f.calls.slice(from);
+  const stops = calls.filter(c => c.file === 'systemctl' && c.args[1] === 'stop');
+  assert.deepEqual(stops.map(c => c.args), [['--user', 'stop', '--no-block', `orch-claude-${claudeUUID('ses_orch_1_2')}`]]);
+  assert.ok(calls.indexOf(stops[0]) < calls.findIndex(c => c.args[1] === 'session.create'));
+});
+
+test('start fails, names the worker and creates nothing when it stays active after the interrupt', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; f.runner.wait = async () => {};
+  const inner = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => args[1] === 'session.interrupt' ? '' : inner(file, args, cwd, input);
+  await assert.rejects(f.runner.start(1, v2Model), /could not stop earlier worker ses_orch_1; no session was created\..*still active 60 seconds/);
+  assert.ok(!f.calls.some(c => c.args[1] === 'session.create'));
+});
+
+test('start gives each stop request only the time left of the 60 seconds, so a slow status read ends the wait', async t => {
+  const f = fixture(); f.prs.get(1).draft = true; f.runner.wait = async () => {};
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const inner = f.runner.v2Api.bind(f.runner), limits: number[] = [];
+  let interrupted = false;
+  f.runner.v2Api = async (operation, params, body, timeoutMs) => {
+    if (operation === 'session.interrupt') { interrupted = true; limits.push(timeoutMs!); return undefined; }
+    if (operation === 'session.active' && interrupted) { limits.push(timeoutMs!); now += 61_000; }
+    return inner(operation, params, body);
+  };
+  await assert.rejects(f.runner.start(1, v2Model), /still active 60 seconds/);
+  assert.deepEqual(limits, [60_000, 60_000]);
+  assert.ok(!f.calls.some(c => c.args[1] === 'session.create'));
+});
+
+test('start sends no stop operation when every earlier worker is inactive', async () => {
+  const f = fixture(); f.prs.get(1).draft = true; delete f.live.ses_orch_1;
+  f.inboxes.set('ses_orch_1', [{ id: 'msg_a' }]);
+  await f.runner.start(1, v2Model);
+  assert.deepEqual(stopOps(f), []);
+  assert.equal(f.inboxes.get('ses_orch_1')!.length, 1);
 });
 
 test('a stopping merge unit keeps its pane and orch:active', async () => {

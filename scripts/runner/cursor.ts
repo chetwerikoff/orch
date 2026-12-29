@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readTranscript, stopUnit, workerModelLine } from './backends.ts';
+import { readTranscript, RELAUNCH_STOP_TIMEOUT_MS, stopUnit, unitStopped, workerModelLine } from './backends.ts';
 import type { ReadTranscript, Transcript, Wait, WorkerBackend } from './backends.ts';
 import { chatPattern } from './project.ts';
 import { isSmokeStart } from './decide.ts';
@@ -109,7 +109,10 @@ export class CursorBackend implements WorkerBackend {
     const t = (await this.chat())?.transcript;
     return t ? workerModelLine(text(firstUser(t))) : undefined;
   }
-  async stopCommand() { return `systemctl --user stop ${await this.unit()}`; }
+  async stop(wait?: Wait) {
+    const unit = await this.unit();
+    if (!await unitStopped(this.run, unit, RELAUNCH_STOP_TIMEOUT_MS)) await stopUnit(this.run, unit, wait, RELAUNCH_STOP_TIMEOUT_MS);
+  }
   async state() {
     const t = (await this.chat())?.transcript;
     if (!t?.birthtime) throw new Error(`Missing Cursor transcript birth time for ${this.name}`);

@@ -55,6 +55,8 @@ const V2_ROUTES: Record<string, V2Route> = {
   'session.switchModel': { method: 'POST', path: '/api/session/:sessionID/model', pathParams: ['sessionID'] },
   'session.prompt': { method: 'POST', path: '/api/session/:sessionID/prompt', pathParams: ['sessionID'] },
   'session.inbox.list': { method: 'GET', path: '/api/session/:sessionID/inbox', pathParams: ['sessionID'] },
+  'session.inbox.cancel': { method: 'DELETE', path: '/api/session/:sessionID/inbox/:inboxID', pathParams: ['sessionID', 'inboxID'] },
+  'session.interrupt': { method: 'POST', path: '/api/session/:sessionID/interrupt', pathParams: ['sessionID'] },
   'session.message.get': { method: 'GET', path: '/api/session/:sessionID/message/:messageID', pathParams: ['sessionID', 'messageID'] },
   'session.message.list': { method: 'GET', path: '/api/session/:sessionID/message', pathParams: ['sessionID'] },
   'session.form.list': { method: 'GET', path: '/api/session/:sessionID/form', pathParams: ['sessionID'] },
@@ -427,10 +429,10 @@ export class Runner {
       if (items.length < 100) return all;
     }
   }
-  async api(operation: string, params: Record<string, string> = {}, body?: unknown, absentTags: string[] = []): Promise<any> {
+  async api(operation: string, params: Record<string, string> = {}, body?: unknown, absentTags: string[] = [], timeoutMs?: number): Promise<any> {
     await this.ensureService();
     try {
-      return await this.v2Api(operation, params, body);
+      return await this.v2Api(operation, params, body, timeoutMs);
     }
     catch (error: any) {
       let tag: string | undefined;
@@ -1037,7 +1039,6 @@ export class Runner {
       model: await read(() => backend.model()),
       commits: await read(async () => Number(await git(['rev-list', '--count', '--first-parent', `--since=@${Math.floor(workerClocks(f)!.start / 1000)}`, 'HEAD']))),
       dependents: openIssues?.filter(i => !i.pull_request && predecessorNumbers(i.body).includes(f.number)).map(i => i.number),
-      stop: await read(() => backend.stopCommand()),
     });
     await this.wakeArchitect(text, dryRun);
     if (!dryRun) await this.writeGitHub(comments, 'POST', { body: progressMarker(wake) });
@@ -1975,6 +1976,11 @@ export class Runner {
     const comments = prs[0] ? await this.pages(`${this.repos}/issues/${prs[0].number}/comments`) : [];
     const backend = isCursor ? this.cursor(id, tree.path) : isClaude ? this.claude(id, tree.path) : this.v2(id, tree.path);
     this.workers.set(id, backend);
+    // One worktree takes one worker: earlier sessions stop before the new one exists.
+    for (const earlier of sessions) {
+      try { await this.backend(earlier).stop(this.wait); }
+      catch (error: any) { throw new Error(`start #${number}: could not stop earlier worker ${earlier}; no session was created. ${error?.message ?? String(error)}`); }
+    }
     await backend.create(model);
     const stacked = unlanded.filter(u => u.ready && !u.abandoned)
       .map(u => `\nThis Issue depends on orch/${u.number}, which is not merged; change only this Issue's scope; merge origin/orch/${u.number} in when it moves; do not merge origin/main before orch/${u.number} is merged.`).join('');

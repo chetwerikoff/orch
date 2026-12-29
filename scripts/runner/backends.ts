@@ -24,10 +24,11 @@ export interface WorkerBackend {
   // Completed compactions at or after `since`, or undefined when the backend cannot count them.
   compactions(since: number): Promise<number | undefined>;
   model(): Promise<string | undefined>;
-  // The command that stops the running worker before a relaunch.
-  stopCommand(): Promise<string>;
+  // Before a relaunch: stop an active worker and wait until it reads inactive,
+  // else throw. An inactive worker is not touched.
+  stop(wait?: Wait): Promise<void>;
 }
-type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[]) => Promise<any>;
+type API = (operation: string, params?: Record<string, string>, body?: unknown, absentTags?: string[], timeoutMs?: number) => Promise<any>;
 // A V2 usage limit is a failed idle whose error type is `provider.<...>limit...` or `provider.quota`,
 // or whose `provider.`-prefixed error message reports exhausted credits (CommandCode's HTTP 400).
 const providerErrorType = (type: unknown): type is string => typeof type === 'string' && type.startsWith('provider.');
@@ -154,7 +155,22 @@ export class V2Backend implements WorkerBackend {
     const model = (await this.get())?.model;
     return model ? modelText(model) : undefined;
   }
-  async stopCommand() { return `opencode2 api POST /api/session/${this.name}/interrupt`; }
+  async stop(wait: Wait = delay) {
+    // Every request gets only the time left, so a slow one cannot stretch the limit.
+    const deadline = Date.now() + RELAUNCH_STOP_TIMEOUT_MS;
+    const call = (operation: string, params?: Record<string, string>) => this.api(operation, params, undefined, [], Math.max(1, deadline - Date.now()));
+    const running = async () => Boolean((await call('session.active')).data[this.name]);
+    if (!await running()) return;
+    await call('session.interrupt', { sessionID: this.name });
+    // A queued message must not start a new turn in the replaced session.
+    for (const m of (await call('session.inbox.list', { sessionID: this.name })).data) {
+      await call('session.inbox.cancel', { sessionID: this.name, inboxID: m.id });
+    }
+    for (let elapsed = 0; await running(); elapsed += STOP_POLL_MS) {
+      if (elapsed >= RELAUNCH_STOP_TIMEOUT_MS || Date.now() >= deadline) throw new Error(`Session ${this.name} is still active 60 seconds after the interrupt.`);
+      await wait(STOP_POLL_MS);
+    }
+  }
   async smokeStarted(number: number) {
     if ((await this.api('session.inbox.list', { sessionID: this.name })).data.some((m: any) => isSmokeStart(this.key, number, m.id))) return true;
     let cursor: string | undefined;
@@ -169,18 +185,21 @@ export class V2Backend implements WorkerBackend {
 
 const STOP_POLL_MS = 2000;
 const STOP_TIMEOUT_MS = 2 * 60_000;
+export const RELAUNCH_STOP_TIMEOUT_MS = 60_000;
 // `is-active` already fails while a unit is `deactivating`, so only ActiveState
 // proves its process exited. An absent unit reads `inactive`.
-export async function unitStopped(run: Run, unit: string) {
-  const state = (await run('systemctl', ['--user', 'show', '--property=ActiveState', '--value', unit])).trim();
+export async function unitStopped(run: Run, unit: string, timeoutMs?: number) {
+  const state = (await run('systemctl', ['--user', 'show', '--property=ActiveState', '--value', unit], undefined, undefined, timeoutMs)).trim();
   return state === 'inactive' || state === 'failed';
 }
 // Stop one worker unit and wait until it is gone.
-export async function stopUnit(run: Run, unit: string, wait: Wait = delay) {
-  await run('systemctl', ['--user', 'stop', '--no-block', unit]);
+export async function stopUnit(run: Run, unit: string, wait: Wait = delay, timeoutMs = STOP_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  const left = () => Math.max(1, deadline - Date.now());
+  await run('systemctl', ['--user', 'stop', '--no-block', unit], undefined, undefined, left());
   for (let elapsed = 0; ; elapsed += STOP_POLL_MS) {
-    if (await unitStopped(run, unit)) return;
-    if (elapsed >= STOP_TIMEOUT_MS) throw new Error(`Timed out waiting 2 minutes for ${unit} to stop; nothing was sent.`);
+    if (await unitStopped(run, unit, left())) return;
+    if (elapsed >= timeoutMs || Date.now() >= deadline) throw new Error(`Timed out waiting ${timeoutMs / 1000} seconds for ${unit} to stop; nothing was sent.`);
     await wait(STOP_POLL_MS);
   }
 }
@@ -282,7 +301,9 @@ export class ClaudeBackend implements WorkerBackend {
     const first = (await this.read(this.path))?.entries.find(e => e.type === 'user');
     return first ? workerModelLine(entryText(first)) : undefined;
   }
-  async stopCommand() { return `systemctl --user stop ${this.unit}`; }
+  async stop(wait?: Wait) {
+    if (!await unitStopped(this.run, this.unit, RELAUNCH_STOP_TIMEOUT_MS)) await stopUnit(this.run, this.unit, wait, RELAUNCH_STOP_TIMEOUT_MS);
+  }
   async state() {
     const t = await this.read(this.path);
     const first = t?.entries.find(e => e.type === 'user');
