@@ -40,6 +40,7 @@ function fixture() {
     }
     if (file === 'opencode2') {
       if (args[1] === 'session.list') return JSON.stringify({ data: v2 });
+      if (args[1] === 'session.active') return '{"data":{}}';
       if (args[1] === 'session.create') { v2.push(JSON.parse(args[args.indexOf('--data') + 1])); return '{}'; }
       if (args[1] === 'session.message.get') throw Object.assign(new Error('missing'), { stdout: '{"_tag":"MessageNotFoundError"}' });
       if (args[1] === 'session.inbox.list') return '{"data":[]}';
@@ -204,6 +205,14 @@ test('say --now stops an active Cursor unit, then resumes it once with the text'
   assert.equal(effects[1].args.at(-1), 'orch-msg: msg_orch_1_say_123\npush now');
 });
 
+test('start stops exactly the unit of an active Cursor worker before creating the next', async () => {
+  const f = fixture(), unit = `orch-cursor-${uuid}`; f.save(); f.units.add(unit);
+  await f.runtime().start(1, { providerID: 'openai', id: 'model' }, 'test');
+  const stops = f.calls.filter(c => c.args[1] === 'stop');
+  assert.deepEqual(stops.map(c => c.args), [['--user', 'stop', '--no-block', unit]]);
+  assert.ok(f.calls.indexOf(stops[0]) < f.calls.findIndex(c => c.args[1] === 'session.create'));
+});
+
 test('say --now does not stop an inactive Cursor unit', async () => {
   const f = fixture(); f.save();
   await f.runtime().say(1, 'reply', 123, undefined, true);
@@ -233,7 +242,9 @@ test('Cursor step start applies the prompt UTC offset; a prompt without a timest
   f.save(uuid, [initial(), stamped('1:00 PM (UTC+7)', 'msg_orch_1_ci_abc'), stamped('2:00 PM (UTC+7)', 'msg_orch_1_say_1')]);
   assert.deepEqual(stepOf('orch', 1, await f.backend().messages()), { prompt: { id: 'msg_orch_1_ci_abc', at: Date.UTC(2026, 10, 7, 6) }, others: 1, newest: Date.UTC(2026, 10, 7, 7) });
   assert.equal(await f.backend().model(), `cursor/${model.id}`);
-  assert.equal(await f.backend().stopCommand(), `systemctl --user stop orch-cursor-${uuid}`);
+  f.units.add(`orch-cursor-${uuid}`);
+  await f.backend().stop(async () => {});
+  assert.deepEqual(f.calls.filter(c => c.args[1] === 'stop').map(c => c.args), [['--user', 'stop', '--no-block', `orch-cursor-${uuid}`]]);
   // An untimed step prompt leaves the step start unknown.
   const untimed = user(`orch-msg: msg_orch_1_start_1\norch-worker: ${name}\nwork`);
   f.save(uuid, [untimed, stamped('2:00 PM (UTC+7)', 'msg_orch_1_say_1')]);

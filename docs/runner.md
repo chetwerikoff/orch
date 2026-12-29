@@ -242,7 +242,8 @@ node --test scripts/runner
 it creates the Orca worktree with `--no-parent` if absent (never inheriting the
 calling terminal's worktree lineage; base and refusal per
 [dependent Issues](flow.md#dependent-issues)), verifies
-the exact `orch/<N>` branch, creates the worker session, queues the Issue prompt,
+the exact `orch/<N>` branch, stops any active earlier worker (below),
+creates the worker session, queues the Issue prompt,
 opens a visible backend terminal (V2: `opencode2 --session <id>`), removes
 `orch:escalated`, and adds `orch:active`. An existing worktree is reused.
 Each explicit repeat creates
@@ -255,6 +256,15 @@ When the Issue's PR is open and non-draft and `decide` on the same facts as a ti
 `READY: the runner starts the merge on the next tick`, and starts no worker. For any other
 stage it prints the stage (`#<N> <STAGE>[ with a pending worker ask]: not READY, starting a worker`)
 and starts a worker as before.
+
+Before it creates the new session, `start` stops every earlier worker session of
+the Issue that is active, through that session's backend: V2 interrupt, then
+cancel of its queued inbox messages; `systemctl --user stop` of the exact unit for
+Claude and Cursor. It waits up to 60 seconds for each to read inactive. If one is
+still active, `start` fails, names the session, and creates no new session.
+Inactive sessions and merge, train, review and orchestrator sessions are not
+touched. Uncommitted work stays in the worktree for the new worker.
+
 Without `--model`, the model is `ORCH_WORKER_T3_MODEL` for a T3 Issue and
 `ORCH_WORKER_MODEL` for T1 and T2. An explicit `--model` applies to both the first
 start and relaunch; without `#variant`, no variant is sent. Each value may be an
@@ -450,9 +460,8 @@ every step, not only the final answer. The visible Orca terminal runs
 lines per text, tool call, and tool result, with paths relative to the worktree;
 systemd noise is hidden except a failed unit. Formatting is local and costs no
 tokens. Raw events stay in the journal.
-Interrupt a hung worker and send its next step with `say <N> --now`, or stop it
-with `systemctl --user stop orch-claude-<uuid>` and explicitly relaunch with
-`start <N> --model anthropic/... --reason "<text>"`.
+Interrupt a hung worker and send its next step with `say <N> --now`, or
+explicitly relaunch with `start <N> --model anthropic/... --reason "<text>"`.
 Never open interactive `claude --resume` on a worker: two processes must not
 write one session.
 
@@ -501,8 +510,8 @@ question as `asks` on a stopped notice.
 
 The visible Orca terminal follows `journalctl --user -f -u orch-cursor-<chat-id>`.
 Read the transcript for last messages. Interrupt and send the next step with
-`say <N> --now`, or stop with `systemctl --user stop orch-cursor-<chat-id>` and
-relaunch with `start <N> --model cursor/<model> --reason "<text>"`.
+`say <N> --now`, or relaunch with
+`start <N> --model cursor/<model> --reason "<text>"`.
 Print-mode transcripts and `--resume` continuation were confirmed on
 cursor-agent 2026.10.22. If an installed version stops supporting either, stop
 and report it in the PR; do not add a store.
@@ -625,8 +634,7 @@ highest is sent. It is one line starting `orch-notify #<N> progress`: tier, stag
 worker session and model, both clocks, step start, uncommitted lines and last edit,
 commits since step start, compactions since last commit, the other messages since
 step start, open Issues that say `depends on #<N>`, and the commands (`say <N>
---now`; to relaunch, the backend's stop command first, then `start <N> --model
-<model> --reason "<text>"`, because `start` does not stop a running worker). It
+--now`; to relaunch, `start <N> --model <model> --reason "<text>"`). It
 carries no worker text; an unreadable fact prints `unknown`. The compaction count
 is the number of completed compactions after the later of the last commit and the
 step start: V2 `compaction` messages with status `completed`, or Claude Code

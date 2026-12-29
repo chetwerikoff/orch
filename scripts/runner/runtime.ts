@@ -55,6 +55,8 @@ const V2_ROUTES: Record<string, V2Route> = {
   'session.switchModel': { method: 'POST', path: '/api/session/:sessionID/model', pathParams: ['sessionID'] },
   'session.prompt': { method: 'POST', path: '/api/session/:sessionID/prompt', pathParams: ['sessionID'] },
   'session.inbox.list': { method: 'GET', path: '/api/session/:sessionID/inbox', pathParams: ['sessionID'] },
+  'session.inbox.cancel': { method: 'DELETE', path: '/api/session/:sessionID/inbox/:inboxID', pathParams: ['sessionID', 'inboxID'] },
+  'session.interrupt': { method: 'POST', path: '/api/session/:sessionID/interrupt', pathParams: ['sessionID'] },
   'session.message.get': { method: 'GET', path: '/api/session/:sessionID/message/:messageID', pathParams: ['sessionID', 'messageID'] },
   'session.message.list': { method: 'GET', path: '/api/session/:sessionID/message', pathParams: ['sessionID'] },
   'session.form.list': { method: 'GET', path: '/api/session/:sessionID/form', pathParams: ['sessionID'] },
@@ -1030,7 +1032,6 @@ export class Runner {
       model: await read(() => backend.model()),
       commits: await read(async () => Number(await git(['rev-list', '--count', '--first-parent', `--since=@${Math.floor(workerClocks(f)!.start / 1000)}`, 'HEAD']))),
       dependents: openIssues?.filter(i => !i.pull_request && predecessorNumbers(i.body).includes(f.number)).map(i => i.number),
-      stop: await read(() => backend.stopCommand()),
     });
     await this.wakeArchitect(text, dryRun);
     if (!dryRun) await this.writeGitHub(comments, 'POST', { body: progressMarker(wake) });
@@ -1955,6 +1956,11 @@ export class Runner {
       if (!tree) throw new Error('Orca did not create the exact requested orch branch; inspect the returned worktree before retrying.');
     }
     const sessions = await this.discover(number, tree.path);
+    // One worktree takes one worker: earlier sessions stop before the new one exists.
+    for (const earlier of sessions) {
+      try { await this.backend(earlier).stop(this.wait); }
+      catch (error: any) { throw new Error(`start #${number}: could not stop earlier worker ${earlier}; no session was created. ${error?.message ?? String(error)}`); }
+    }
     const pattern = workerPattern(key, number);
     const k = Math.max(0, ...sessions.map(id => Number(pattern.exec(id)?.[1] ?? 1))) + 1;
     const id = workerSession(key, number, k);

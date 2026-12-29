@@ -402,7 +402,15 @@ test('Claude step start is the newest runner prompt entry, also when a say is ne
     at('msg_orch_1_say_1', '2026-11-07T02:00:00Z')]);
   assert.deepEqual(stepOf('orch', 1, await b.messages()), { prompt: { id: 'msg_orch_1_ci_abc', at: Date.parse('2026-11-07T01:00:00Z') }, others: 1, newest: Date.parse('2026-11-07T02:00:00Z') });
   assert.equal(await b.model(), 'anthropic/sonnet#high');
-  assert.equal(await b.stopCommand(), `systemctl --user stop ${b.unit}`);
+  const stops: string[][] = [];
+  let state = 'active';
+  b.run = async (_file, args) => {
+    if (args[1] === 'stop') { stops.push(args); state = 'inactive'; }
+    return `${state}\n`;
+  };
+  await b.stop();
+  await b.stop();
+  assert.deepEqual(stops, [['--user', 'stop', '--no-block', b.unit]]);
 });
 
 test('only a Claude usage limit that resets within six hours of its entry is waited for', () => {
