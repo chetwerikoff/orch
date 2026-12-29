@@ -197,9 +197,9 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
   const clocks = workerClocks(f);
   if (clocks) {
     const periods = Math.floor(clocks.head / period);
-    const due = `${periods >= 2 ? '; an order is due' : ''}${periods >= 3 ? '; an architect wake is due' : ''}`;
+    const due = `; an order is due${periods >= 3 ? '; an architect wake is due' : ''}`;
     // The step start is part of the ID: a new prompt on the same head restarts the periods.
-    if (periods >= 1) notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_${periods}`, text: `${w!.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head${due}` });
+    if (periods >= 2) notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_${periods}`, text: `${w!.id} active; HEAD ${f.localHead}; ${periods * 20} minutes without a new head${due}` });
     else if (typeof f.compactions === 'number' && f.compactions >= 3) {
       notices.push({ kind: 'no-progress', key: `${f.localHead}_${clocks.start}_0`, text: `${w!.id} active; HEAD ${f.localHead}; ${f.compactions} completed compactions since last commit`, urgent: true });
     }
