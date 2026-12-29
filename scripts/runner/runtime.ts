@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, parseSpecEditorMessage, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
-import type { LimitReset, Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor } from './decide.ts';
+import type { LimitReset, Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor, Landing } from './decide.ts';
 import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes, predecessorNumbers } from './github.ts';
 import type { Comment } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
@@ -513,18 +513,37 @@ export class Runner {
     await this.identity();
     return this.backend(sessionID).smokeStarted(number);
   }
-  // The predecessors named by an Issue body that have not landed, from live facts.
-  async unlandedPredecessors(body: string | null): Promise<Predecessor[]> {
+  // The predecessors named by an Issue body, from live facts: those that have not landed,
+  // and the merged PRs of the others.
+  async predecessors(body: string | null): Promise<{ unlanded: Predecessor[]; landed: Landing[] }> {
     const { owner } = await this.identity();
-    const unlanded: Predecessor[] = [];
+    const unlanded: Predecessor[] = [], landed: Landing[] = [];
     for (const number of predecessorNumbers(body)) {
       const prs = await this.pages(`${this.repos}/pulls?state=all&head=${owner}:orch/${number}`);
-      if (prs.some(p => p.merged_at)) continue;
+      const merged = prs.filter(p => p.merged_at);
+      if (merged.length) {
+        landed.push(...merged.map(p => ({ number, head: p.head.sha, merge: p.merge_commit_sha })));
+        continue;
+      }
       const closed = (await this.gh(`${this.repos}/issues/${number}`)).state === 'closed';
       if (closed && !prs.length) continue;
-      unlanded.push({ number, abandoned: closed && prs.every(p => p.state === 'closed'), ready: prs.some(p => p.state === 'open' && !p.draft) });
+      const ready = prs.find(p => p.state === 'open' && !p.draft);
+      unlanded.push({ number, abandoned: closed && prs.every(p => p.state === 'closed'), ready: Boolean(ready), head: ready?.head.sha });
     }
-    return unlanded;
+    return { unlanded, landed };
+  }
+  // The base of a new worktree (docs/flow.md, Dependent Issues). `missing` names the landed
+  // predecessors whose PR head the open predecessor's branch lacks.
+  async admission({ unlanded, landed }: { unlanded: Predecessor[]; landed: Landing[] }): Promise<{ base?: string; missing: number[] }> {
+    const base = admissionBase(unlanded);
+    const missing = new Set<number>();
+    if (base && unlanded.length) {
+      for (const l of landed) {
+        const { status } = await this.gh(`${this.repos}/compare/${l.head}...${unlanded[0].head}`);
+        if (status !== 'ahead' && status !== 'identical') missing.add(l.number);
+      }
+    }
+    return { base: missing.size ? undefined : base, missing: [...missing] };
   }
   async localFacts(number: number, tree: Worktree | undefined, now: number, active: Record<string, any>, operatorSessions: any[]): Promise<Facts> {
     const { key } = await this.identity();
@@ -565,10 +584,31 @@ export class Runner {
     f.escalated = issue.labels.some((l: any) => l.name === 'orch:escalated');
     f.mergeGate = issue.labels.some((l: any) => l.name === 'orch:merge-gate');
     const candidate = await this.branchPR(f.number);
-    if (!candidate) return;
-    const p = await this.gh(`${this.repos}/pulls/${candidate.number}`);
-    f.pr = { number: p.number, head: p.head.sha, draft: p.draft, merged: Boolean(p.merged_at), behind: p.mergeable_state === 'behind', conflict: p.mergeable === false };
-    if (!f.pr.draft && !f.pr.merged) f.unlanded = await this.unlandedPredecessors(issue.body);
+    const p = candidate && await this.gh(`${this.repos}/pulls/${candidate.number}`);
+    if (p) f.pr = { number: p.number, head: p.head.sha, draft: p.draft, merged: Boolean(p.merged_at), behind: p.mergeable_state === 'behind', conflict: p.mergeable === false };
+    // A non-draft PR is held by open predecessors; before that an idle worker may lack landed ones.
+    const nonDraft = Boolean(p && !p.draft);
+    const idle = Boolean(f.worker && !f.worker.active && f.localHead);
+    if (!f.pr?.merged && (nonDraft || idle)) {
+      try {
+        const { unlanded, landed } = await this.predecessors(issue.body);
+        if (nonDraft) f.unlanded = unlanded;
+        else if (!unlanded.length) {
+          const lacks = new Set<number>();
+          for (const l of landed) {
+            // A merge commit that is not in the local clone is missing from the branch.
+            if (l.merge && !await this.contains(f.localHead!, l.merge)) lacks.add(l.number);
+          }
+          if (lacks.size) f.lacks = [...lacks].sort((a, b) => a - b);
+        }
+      } catch (error: any) {
+        // A hold depends on this read; an idle worker's prompt and notices do not.
+        if (nonDraft) throw error;
+        this.print(`#${f.number} predecessors unreadable: ${error.message}`);
+      }
+      if (f.lacks) await this.remember(f, f.worker!.id, [workerPromptID(f, 'landed', f.lacks.join('-'))]);
+    }
+    if (!p) return;
     let attempts = await this.agentAttempts(mergeSession(f.key, f.number, p.head.sha), operator, operatorSessions);
     if (attempts.length && await this.mergeSteps()) attempts = await this.promptedAttempts(attempts, k => messageID(f.key, f.number, 'merge', attemptSuffix(p.head.sha, k)));
     if (this.merging?.issue === f.number && !f.pr.merged) f.merge = { id: mergeUnit(f.key), active: true, created: f.now };
@@ -882,8 +922,8 @@ export class Runner {
         for (const issue of queueCandidates(await this.pages(`${this.repos}/issues?state=open&labels=orch%3Aready`))) {
           if (!localTrees.some(t => t.branch === `orch/${issue.number}`)) {
             try {
-              const unlanded = await this.unlandedPredecessors(issue.body);
-              if (!admissionBase(unlanded) && !unlanded.some(u => u.abandoned)) continue;
+              const found = await this.predecessors(issue.body);
+              if (!(await this.admission(found)).base && !found.unlanded.some(u => u.abandoned)) continue;
             } catch (error) { failIssue(issue.number, error); }
           }
           ready.push(issue);
@@ -1323,6 +1363,11 @@ export class Runner {
   async isAncestor(a: string, b: string): Promise<boolean> {
     try { await this.run('git', ['merge-base', '--is-ancestor', a, b], this.cwd); return true; }
     catch (error: any) { if (error.code === 1) return false; throw error; }
+  }
+
+  // As isAncestor, but a commit that the local clone does not have is not contained.
+  async contains(head: string, commit: string): Promise<boolean> {
+    return this.isAncestor(commit, head).catch(error => { if (error.code === 128) return false; throw error; });
   }
 
   async trainCI(sha: string): Promise<Pick<Facts, 'ci' | 'ciFailures'>> {
@@ -1955,14 +2000,21 @@ export class Runner {
     }
     const trees = parseWorktrees(await this.git(['worktree', 'list', '--porcelain']));
     let tree = trees.find(t => t.branch === `orch/${number}`);
-    const unlanded = await this.unlandedPredecessors(issue.body);
+    const found = await this.predecessors(issue.body);
+    const { unlanded } = found;
     if (!tree) {
-      const baseBranch = admissionBase(unlanded);
+      const { base: baseBranch, missing } = await this.admission(found);
       if (!baseBranch) {
-        const blocking = unlanded.map(u => `#${u.number} (${u.abandoned ? 'abandoned' : u.ready ? 'open, PR ready' : 'open, no non-draft PR'})`).join(', ');
-        throw new Error(`start refused for #${number}: blocked by predecessor ${blocking}. A new worktree needs every predecessor merged, or exactly one open one with a non-draft PR.`);
+        const lacks = missing.length ? `, lacks landed predecessor ${missing.map(n => `#${n}`).join(', ')}` : '';
+        const blocking = unlanded.map(u => `#${u.number} (${u.abandoned ? 'abandoned' : u.ready ? 'open, PR ready' : 'open, no non-draft PR'}${lacks})`).join(', ');
+        throw new Error(`start refused for #${number}: blocked by predecessor ${blocking}. A new worktree needs every predecessor merged, or exactly one open one with a non-draft PR whose branch contains the landed ones.`);
       }
-      if (unlanded.length) await this.git(['fetch', 'origin', `orch/${unlanded[0].number}`]);
+      await this.git(['fetch', 'origin', baseBranch.slice('origin/'.length)]);
+      // The branch may have been rewritten since the compare.
+      const checked = unlanded[0]?.head;
+      if (checked && found.landed.length && !await this.contains(await this.git(['rev-parse', `refs/remotes/${baseBranch}`]).then(out => out.trim()), checked)) {
+        throw new Error(`start refused for #${number}: ${baseBranch} no longer contains the checked head ${checked}; nothing was created, run start again.`);
+      }
       const result = JSON.parse(await this.run(this.orca(), ['worktree', 'create', '--name', `issue-${number}`, '--issue', String(number), '--branch', `orch/${number}`, '--base-branch', baseBranch, '--no-parent', '--json'], this.cwd));
       if (!result.ok) throw new Error(`Orca worktree creation failed: ${JSON.stringify(result.error)}`);
       tree = parseWorktrees(await this.git(['worktree', 'list', '--porcelain'])).find(t => t.branch === `orch/${number}`);

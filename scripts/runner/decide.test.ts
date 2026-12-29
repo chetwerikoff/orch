@@ -94,7 +94,7 @@ test('draft CI-done is idle-only, once per head, and precedes stopped notices', 
   }
 });
 test('draft CI-done still respects pending questions', () => {
-  const f = facts({ worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 },
+  const f = facts({ now: 10 * 60_000, worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 },
     requests: [{ id: 'form_1', session: 'ses_orch_4', text: 'question' }] });
   f.pr!.draft = true;
   assert.equal(decide(f).action.kind, 'notify');
@@ -195,7 +195,7 @@ test('not-applicable smoke goes straight to READY but preserves CI, review and b
   assert.equal(decide(facts({ smokeNotApplicable: true, reviews: [{ ...clean, result: 'FINDINGS' }], statuses: { 'orch-review/gpt': 'failure' } })).stage, 'FIXING');
 });
 test('worker inability is an asks/stopped notice, never a runner escalation', () => {
-  const f = facts({ ci: 'failure',
+  const f = facts({ ci: 'failure', now: 10 * 60_000,
     worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 }, seen: [messageID('orch', 4, 'ci', 'abc')] });
   let d = decide(f);
   assert.equal(d.stage, 'FIXING'); assert.equal(d.action.kind, 'notify');
@@ -219,7 +219,7 @@ test('a prompt to a relaunched worker carries the worker attempt in its id; atte
   assert.equal(decide(f).action.kind, 'none');
 });
 test('all notices dedupe; requests precede stopped; no-progress repeats only next period', () => {
-  const f = facts({ pr: undefined, worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 } });
+  const f = facts({ now: 10 * 60_000, pr: undefined, worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 } });
   let d = decide(f); assert.equal(d.action.kind, 'notify');
   if (d.action.kind === 'notify') f.seen.push(d.action.id);
   assert.equal(decide(f).action.kind, 'none');
@@ -279,7 +279,7 @@ test('idle workers receive unsent CI, findings and smoke work before stopped sup
   const cases = [facts({ ci: 'failure' }),
     facts({ ...reviewed, smokes: [{ head: 'abc', result: 'FAIL', text: 'failed' }] }), facts(reviewed)];
   for (const f of cases) {
-    f.worker = { id: 'ses_orch_4', active: false, created: 0, idle: 100 };
+    f.now = 10 * 60_000; f.worker = { id: 'ses_orch_4', active: false, created: 0, idle: 100 };
     const work = decide(f).action;
     assert.equal(work.kind, 'prompt');
     if (work.kind !== 'prompt') continue;
@@ -944,4 +944,50 @@ test('a usage-limited worker holds runner prompts, then is resumed only where it
   }
   assert.deepEqual(decide({ ...after, pr: { ...after.pr!, merged: true } }).action, { kind: 'finish' });
   assert.deepEqual(decide({ ...after, escalated: true }).action, { kind: 'finish' });
+});
+
+test('a worker idle for 15 minutes with no runner action gets one more stopped notice', () => {
+  const at = (minutes: number) => 100 + minutes * 60_000;
+  const f = facts({ pr: undefined, now: at(14), worker: { id: 'ses_orch_4', active: false, created: 0, idle: 100 } });
+  const first = decide(f).action;
+  assert.equal(first.kind, 'notify');
+  if (first.kind === 'notify') f.seen.push(first.id);
+  assert.equal(decide(f).action.kind, 'none');
+  f.now = at(15);
+  const late = decide(f).action;
+  assert.ok(late.kind === 'notify');
+  assert.equal(late.id, messageID('orch', 4, 'stopped', '100_15'));
+  assert.match(late.text, /idle 15 minutes/);
+  f.seen.push(late.id); f.now = at(60);
+  assert.equal(decide(f).action.kind, 'none');
+  // A noticed question does not suppress it; an unnoticed one goes first.
+  const asked = facts({ pr: undefined, now: at(20), worker: f.worker, seen: [messageID('orch', 4, 'asks', 'form_1')],
+    requests: [{ id: 'form_1', session: 'ses_orch_4', text: 'question' }] });
+  const waiting = decide(asked).action;
+  assert.ok(waiting.kind === 'notify' && waiting.id === late.id);
+  asked.seen.push(late.id);
+  assert.equal(decide(asked).action.kind, 'none');
+  // A worker that waits for a usage-limit reset gets none.
+  const limited = facts({ pr: undefined, now: at(20), seen: [messageID('orch', 4, 'stopped', 100)],
+    worker: { ...f.worker!, failure: { reason: 'usage limit', limit: true, reset: { at: at(90), entry: 'e' } } } });
+  assert.equal(decide(limited).action.kind, 'none');
+});
+
+test('an idle worker whose branch lacks a landed predecessor is prompted once per attempt, unless it asks', () => {
+  const idle = { id: 'ses_orch_4', active: false, created: 0, idle: 100 };
+  for (const pr of [undefined, { ...facts().pr!, draft: true }]) {
+    const f = facts({ now: 5 * 60_000, pr, worker: idle, lacks: [1, 2] });
+    const d = decide(f);
+    assert.ok(d.action.kind === 'prompt');
+    assert.equal(d.stage, 'WORKING');
+    assert.equal(d.action.id, messageID('orch', 4, 'landed', '1-2'));
+    assert.match(d.action.text, /#1, #2 landed on main; .*merge origin\/main and go on/);
+    assert.notEqual((decide({ ...f, seen: [d.action.id] }).action as { id?: string }).id, d.action.id);
+    assert.equal(decide({ ...f, requests: [{ id: 'form_1', session: 'ses_orch_4', text: 'q' }] }).action.kind, 'notify');
+    const relaunched = decide({ ...f, seen: [d.action.id], worker: { ...idle, id: 'ses_orch_4_2' } }).action;
+    assert.ok(relaunched.kind === 'prompt' && relaunched.id === messageID('orch', 4, 'landed', '1-2_2'));
+    assert.equal(decide({ ...f, worker: { ...idle, active: true } }).action.kind, 'none');
+  }
+  // A non-draft PR takes no such prompt.
+  assert.doesNotMatch(JSON.stringify(decide(facts({ worker: idle, lacks: [1], ...reviewed }))), /_landed_/);
 });

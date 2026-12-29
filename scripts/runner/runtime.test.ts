@@ -5041,3 +5041,87 @@ test('orchestrator-start resolves its pattern before any side effect and fails n
   assert.ok(!f.calls.some(c => c.file === '/orca-cli' && c.args[0] === 'terminal'));
   assert.ok(!f.calls.some(c => c.file === 'git'));
 });
+
+// Predecessor #1 landed through PR 101; `status` is GitHub's compare of its head with #3's head.
+function landedBesideOpen(status: string) {
+  const f = admit(3);
+  f.issues.get(2).body += ' depends on #3';
+  Object.assign(f.prs.get(1), { merged_at: 'now', state: 'closed', merge_commit_sha: shaFor('merge-1'), head: { sha: shaFor('head-1') } });
+  f.commits.set(sha, { parents: [base], time: epoch });
+  const run = f.runner.run;
+  f.runner.run = async (file, args, cwd, input) => file === 'gh' && args.some(a => a.includes('/compare/'))
+    ? (f.calls.push({ file, args, cwd }), JSON.stringify({ status })) : run(file, args, cwd, input);
+  return f;
+}
+
+test('start stacks on an open predecessor only when its branch contains the landed PR head', async () => {
+  const good = landedBesideOpen('ahead');
+  await good.runner.start(2, v2Model);
+  assert.ok(good.calls.some(c => c.file === 'gh' && c.args.some(a => a.endsWith(`/compare/${shaFor('head-1')}...${sha}`))));
+  assert.ok(good.calls.some(c => c.file === 'git' && c.args.join(' ') === 'fetch origin orch/3'));
+  assert.ok(good.calls.some(c => c.file === '/orca-cli' && c.args.includes('origin/orch/3')));
+
+  const bad = landedBesideOpen('diverged');
+  await assert.rejects(bad.runner.start(2, v2Model), /#3 \(open, PR ready, lacks landed predecessor #1\)/);
+  assert.equal(bad.created().length, 0);
+  assert.ok(!bad.calls.some(c => c.file === 'gh' && c.args.includes('POST')));
+  bad.issues.set(7, { number: 7, title: 'Next', state: 'open', body: 'depends on #1 depends on #3', labels: [{ name: 'orch:ready' }] });
+  await bad.runner.tick(false, epoch);
+  assert.ok(!(bad.inboxes.get('ses_orchestrator') ?? []).some(m => m.text.startsWith('orch-notify #0 queue')));
+});
+
+test('start fetches main before it creates the worktree', async () => {
+  const f = admit(); f.prs.get(1).merged_at = 'now';
+  await f.runner.start(2, v2Model);
+  const fetched = f.calls.findIndex(c => c.file === 'git' && c.args.join(' ') === 'fetch origin main');
+  const created = f.calls.findIndex(c => c.file === '/orca-cli' && c.args.includes('create'));
+  assert.ok(fetched >= 0 && fetched < created);
+});
+
+test('a tick prompts an idle worker once after its last open predecessor lands', async () => {
+  const merge = shaFor('merge-1');
+  for (const draft of [false, true]) {
+    const f = dependent();
+    f.live.ses_orch_2 = undefined;
+    if (draft) f.prs.get(2).draft = true; else f.prs.delete(2);
+    const landedPrompts = () => (f.inboxes.get('ses_orch_2') ?? []).filter(m => m.id.startsWith('msg_orch_2_landed_1'));
+    await f.runner.tick(false, epoch);
+    assert.equal(landedPrompts().length, 0, 'the predecessor is still open');
+    Object.assign(f.prs.get(1), { merged_at: 'now', state: 'closed', merge_commit_sha: merge });
+    f.commits.set(merge, { parents: [base], time: epoch });
+    f.commits.set(sha, { parents: [base], time: epoch });
+    await f.runner.tick(false, epoch + 5 * 60_000);
+    await f.runner.tick(false, epoch + 10 * 60_000);
+    assert.deepEqual(landedPrompts().map(m => m.id), ['msg_orch_2_landed_1']);
+    assert.ok(!(f.inboxes.get('ses_orch_2') ?? []).some(m => m.id.includes('cidone')) || draft);
+  }
+  const merged = dependent();
+  merged.live.ses_orch_2 = undefined; merged.prs.delete(2);
+  Object.assign(merged.prs.get(1), { merged_at: 'now', state: 'closed', merge_commit_sha: merge });
+  merged.commits.set(merge, { parents: [base], time: epoch });
+  merged.commits.set(sha, { parents: [merge], time: epoch });
+  await merged.runner.tick(false, epoch);
+  assert.ok(!(merged.inboxes.get('ses_orch_2') ?? []).some(m => m.id.includes('landed')));
+});
+
+test('start refuses when the fetched predecessor branch lost the checked head', async () => {
+  const f = landedBesideOpen('ahead');
+  const rewritten = shaFor('rewritten');
+  f.commits.set(rewritten, { parents: [base], time: epoch });
+  f.remoteRefs.set('refs/heads/orch/3', rewritten);
+  await assert.rejects(f.runner.start(2, v2Model), /origin\/orch\/3 no longer contains the checked head/);
+  assert.equal(f.created().length, 0);
+  assert.ok(!f.calls.some(c => c.file === 'gh' && c.args.includes('POST')));
+});
+
+test('an unreadable predecessor keeps the idle worker\'s notices', async () => {
+  const f = dependent();
+  f.live.ses_orch_2 = undefined; f.prs.get(2).draft = true;
+  f.sessions.find(s => s.id === 'ses_orch_2').time.idle = 100;
+  f.issues.get(2).body += ' depends on #99';
+  await f.runner.tick(false, epoch);
+  // The first tick sends the CI-done prompt, which goes before the notice.
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.match(f.output.join('\n'), /#2 predecessors unreadable/);
+  assert.ok((f.inboxes.get('ses_orchestrator') ?? []).some(m => m.text.startsWith('orch-notify #2 stopped')));
+});

@@ -44,6 +44,10 @@ rules do not settle go to the architect (duty 4).
      question in its last message is an `asks`, even without a form.
      Claude and Cursor workers: [runner](../docs/runner.md) owns reading,
      `say`, and interrupt.
+     At the `_15` notice (same worker, still idle), give the worker its next step;
+     when it only waits for an open predecessor that the Issue body names, send
+     nothing: the runner prompts it after the landing, and each message would
+     start a new idle period with new notices.
    - `asks`: answer when the Issue, the repo, or AGENTS.md settle it; otherwise
      escalate (duty 4). Grant a permission only when it is inside the Issue scope.
    - A session active with no new output for 20 minutes is hung: `opencode2 api
