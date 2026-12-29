@@ -229,7 +229,7 @@ test('all notices dedupe; requests precede stopped; no-progress repeats only nex
   assert.equal(decide(f).action.kind, 'none');
   f.requests = [{ id: 'perm_1', session: 'worker', text: 'shell resources' }];
   assert.equal(decide(f).action.kind, 'notify');
-  f.requests = []; f.worker!.active = true; f.worker!.created = 0; f.commitTime = 0;
+  f.requests = []; f.worker!.active = true; f.worker!.created = 0; f.commitTime = 0; f.now = 40 * 60_000;
   d = decide(f); assert.equal(d.action.kind, 'notify');
   if (d.action.kind === 'notify') f.seen.push(d.action.id);
   assert.equal(decide(f).action.kind, 'none');
@@ -784,12 +784,25 @@ test('three completed compactions after the last commit send no-progress early o
   assert.equal(progressNotice(clocked(5, 0, 0, { compactions: 2 })), undefined);
   assert.equal(progressNotice(clocked(5, 0, 0, { compactions: undefined })), undefined);
   assert.equal(progressNotice(clocked(5, 0, 0, { compactions: 4 }))!.id, early.id);
-  // A new step or head changes the key, while the 20-minute period keeps its own key.
+  // A new step or head changes the key, while the 40-minute notice keeps its own key.
   assert.notEqual(progressNotice(clocked(5, 1, 0, { compactions: 3 }))!.id, early.id);
   const old = clocked(5, 0, 5, { compactions: 0 });
-  assert.notEqual(progressNotice(clocked(25, 0, 5, { compactions: 3 }))!.id, progressNotice(clocked(5, 0, 0, { compactions: 3 }))!.id);
-  assert.match(progressNotice(clocked(25, 0, 5))!.text, /20 minutes without a new head/);
+  assert.notEqual(progressNotice(clocked(45, 0, 5, { compactions: 3 }))!.id, progressNotice(clocked(5, 0, 0, { compactions: 3 }))!.id);
   assert.equal(progressNotice(old), undefined);
+});
+
+test('no-progress starts at 40 minutes; the early compaction notice covers every clock below it', () => {
+  for (const now of [20, 39]) {
+    assert.equal(progressNotice(clocked(now, 0, 0, { compactions: 0 })), undefined);
+    assert.equal(progressNotice(clocked(now, 0, 0, { compactions: 3 }))!.id, 'msg_orch_4_no-progress_abc_0_0');
+  }
+  for (const [now, periods, due] of [[40, 2, ''], [60, 3, '; an architect wake is due']] as const) {
+    for (const compactions of [0, 3]) {
+      const n = progressNotice(clocked(now, 0, 0, { compactions }))!;
+      assert.equal(n.id, `msg_orch_4_no-progress_abc_0_${periods}`);
+      assert.equal(n.text, `ses_orch_4 active; HEAD abc; ${now} minutes without a new head; an order is due${due}`);
+    }
+  }
 });
 
 test('progress line names the compaction count or unknown', () => {
@@ -803,8 +816,8 @@ test('#1237: an old commit and a fresh runner prompt give no notice and no wake;
   const fresh = clocked(305, 300);
   assert.equal(progressNotice(fresh), undefined);
   assert.equal(progressWake(fresh, []), undefined);
-  const first = progressNotice(clocked(320, 300))!;
-  const again = progressNotice(clocked(420, 400))!;
+  const first = progressNotice(clocked(340, 300))!;
+  const again = progressNotice(clocked(440, 400))!;
   assert.notEqual(first.id, again.id);
   const sent: ProgressWake[] = [progressWake(clocked(360, 300), [])!];
   assert.deepEqual(sent[0], { head: 'abc', step: 'msg_orch_4_start_300', headClock: 60 });
@@ -813,7 +826,7 @@ test('#1237: an old commit and a fresh runner prompt give no notice and no wake;
 });
 
 test('#1247: head wakes at 60 and 120 minutes, notices say what is due, and only the highest passed threshold is sent', () => {
-  assert.doesNotMatch(progressNotice(clocked(20, 0))!.text, /due/);
+  assert.equal(progressNotice(clocked(39, 0)), undefined);
   assert.match(progressNotice(clocked(40, 0))!.text, /40 minutes without a new head; an order is due$/);
   assert.match(progressNotice(clocked(60, 0))!.text, /an order is due; an architect wake is due$/);
   assert.equal(progressWake(clocked(59, 0), []), undefined);

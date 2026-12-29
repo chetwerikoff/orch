@@ -49,15 +49,14 @@ rules do not settle go to the architect (duty 4).
    - A session active with no new output for 20 minutes is hung: `opencode2 api
      POST /api/session/<id>/interrupt`, then queue one message with its state and
      next step.
-   - `no-progress`: read what the worker did in the last 20 minutes. Looping on
-     one test, off task, or rebuilding something out of scope: say so and give
-     the next step. Still no progress at the next notice: relaunch it once with
-     the Issue, the PR, and the open findings; after that escalate.
-   - `no-progress` at 40 minutes or more: "it is working" is not an answer. Send
-     one order per head: commit the present state and push it to the draft PR now,
-     then name the blocker and the remaining steps in a PR comment. Plain `say`
-     waits for the end of the turn, so send the order with `say <N> --now`. No new
-     head at the next notice: escalate. Clean worktree and a test or smoke command still
+   - `no-progress` (40 minutes without a new head, or 3 compactions before that):
+     read what the worker did in the last 40 minutes. Looping on one test, off task,
+     or rebuilding something out of scope: say so and give the next step. At 40
+     minutes or more "it is working" is not an answer. Send one order per head:
+     commit the present state and push it to the draft PR now, then name the
+     blocker and the remaining steps in a PR comment. Plain `say` waits for the
+     end of the turn, so send the order with `say <N> --now`. No new head at the
+     next notice: escalate. Clean worktree and a test or smoke command still
      running: let it finish.
    - Two steps you gave for the same problem without effect: escalate, no third
      attempt.

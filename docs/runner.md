@@ -1124,13 +1124,13 @@ separate dedup store is used. Existing worker notices are `asks` (request ID),
 `stopped` (idle timestamp), and `no-progress` (`<HEAD>_<step start ms>_<20-minute
 period>`). `no-progress` counts from the later of the HEAD commit and the step start
 ([progress wake](#architect-wakes)), so a new runner prompt restarts its periods;
-from 40 minutes its text says that an order is due, from 60 that an architect wake
-is due. A worker with at least 3 completed compactions after the later of the last
-commit and the step start gets the same `no-progress` notice before 20 minutes,
+the first time-based notice comes at 40 minutes and says that an order is due;
+from 60 it also says that an architect wake is due. A worker with at least 3 completed compactions after the later of the last
+commit and the step start gets the same `no-progress` notice before 40 minutes,
 keyed `<HEAD>_<step start ms>_0`, once per head and step start, and naming the
 count; a commit or a new step resets the count, and later periods stay as above.
 An unseen early notice drives an off-schedule refresh tick, so the third
-compaction is sent before the 20-minute period. V2 counts `compaction` messages
+compaction is sent before the 40-minute notice. V2 counts `compaction` messages
 with status `completed` and Claude Code counts `compact_boundary` transcript
 entries; Cursor or an unreadable source counts `unknown` and sends no early
 notice. If the step-history read fails, the count stays `unknown`.

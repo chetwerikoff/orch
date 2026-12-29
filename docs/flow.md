@@ -148,8 +148,8 @@ any       --running, step clock 120m/240m-->     architect wake
 - **Worker supervision** is the orchestrator's judgment, not the runner's. The
   runner only notices facts and notifies the orchestrator: the worker owes work
   (WORKING, FIXING, SMOKE) but its session stopped without a question; it waits
-  on a question or a permission; or it runs with no new head for 20 minutes
-  (the head clock below). The
+  on a question or a permission; or it runs with no new head for 40 minutes
+  (the head clock below) or after 3 compactions before that. The
   orchestrator looks at what the worker is doing (looping on one test, off task)
   and decides: continue, relaunch, or escalate to the operator. The runner never
   sends `continue` or relaunches a worker on its own.
