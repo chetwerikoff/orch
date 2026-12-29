@@ -5047,6 +5047,7 @@ function landedBesideOpen(status: string) {
   const f = admit(3);
   f.issues.get(2).body += ' depends on #3';
   Object.assign(f.prs.get(1), { merged_at: 'now', state: 'closed', merge_commit_sha: shaFor('merge-1'), head: { sha: shaFor('head-1') } });
+  f.commits.set(sha, { parents: [base], time: epoch });
   const run = f.runner.run;
   f.runner.run = async (file, args, cwd, input) => file === 'gh' && args.some(a => a.includes('/compare/'))
     ? (f.calls.push({ file, args, cwd }), JSON.stringify({ status })) : run(file, args, cwd, input);
@@ -5101,4 +5102,26 @@ test('a tick prompts an idle worker once after its last open predecessor lands',
   merged.commits.set(sha, { parents: [merge], time: epoch });
   await merged.runner.tick(false, epoch);
   assert.ok(!(merged.inboxes.get('ses_orch_2') ?? []).some(m => m.id.includes('landed')));
+});
+
+test('start refuses when the fetched predecessor branch lost the checked head', async () => {
+  const f = landedBesideOpen('ahead');
+  const rewritten = shaFor('rewritten');
+  f.commits.set(rewritten, { parents: [base], time: epoch });
+  f.remoteRefs.set('refs/heads/orch/3', rewritten);
+  await assert.rejects(f.runner.start(2, v2Model), /origin\/orch\/3 no longer contains the checked head/);
+  assert.equal(f.created().length, 0);
+  assert.ok(!f.calls.some(c => c.file === 'gh' && c.args.includes('POST')));
+});
+
+test('an unreadable predecessor keeps the idle worker\'s notices', async () => {
+  const f = dependent();
+  f.live.ses_orch_2 = undefined; f.prs.get(2).draft = true;
+  f.sessions.find(s => s.id === 'ses_orch_2').time.idle = 100;
+  f.issues.get(2).body += ' depends on #99';
+  await f.runner.tick(false, epoch);
+  // The first tick sends the CI-done prompt, which goes before the notice.
+  await f.runner.tick(false, epoch + 5 * 60_000);
+  assert.match(f.output.join('\n'), /#2 predecessors unreadable/);
+  assert.ok((f.inboxes.get('ses_orchestrator') ?? []).some(m => m.text.startsWith('orch-notify #2 stopped')));
 });

@@ -590,21 +590,23 @@ export class Runner {
     const nonDraft = Boolean(p && !p.draft);
     const idle = Boolean(f.worker && !f.worker.active && f.localHead);
     if (!f.pr?.merged && (nonDraft || idle)) {
-      const { unlanded, landed } = await this.predecessors(issue.body);
-      if (nonDraft) f.unlanded = unlanded;
-      else if (!unlanded.length) {
-        const lacks = new Set<number>();
-        for (const l of landed) {
-          if (!l.merge) continue;
-          // Exit 128: the merge commit is not in the local clone, so the branch lacks it.
-          const contained = await this.isAncestor(l.merge, f.localHead!).catch(error => { if (error.code === 128) return false; throw error; });
-          if (!contained) lacks.add(l.number);
+      try {
+        const { unlanded, landed } = await this.predecessors(issue.body);
+        if (nonDraft) f.unlanded = unlanded;
+        else if (!unlanded.length) {
+          const lacks = new Set<number>();
+          for (const l of landed) {
+            // A merge commit that is not in the local clone is missing from the branch.
+            if (l.merge && !await this.contains(f.localHead!, l.merge)) lacks.add(l.number);
+          }
+          if (lacks.size) f.lacks = [...lacks].sort((a, b) => a - b);
         }
-        if (lacks.size) {
-          f.lacks = [...lacks].sort((a, b) => a - b);
-          await this.remember(f, f.worker!.id, [workerPromptID(f, 'landed', f.lacks.join('-'))]);
-        }
+      } catch (error: any) {
+        // A hold depends on this read; an idle worker's prompt and notices do not.
+        if (nonDraft) throw error;
+        this.print(`#${f.number} predecessors unreadable: ${error.message}`);
       }
+      if (f.lacks) await this.remember(f, f.worker!.id, [workerPromptID(f, 'landed', f.lacks.join('-'))]);
     }
     if (!p) return;
     let attempts = await this.agentAttempts(mergeSession(f.key, f.number, p.head.sha), operator, operatorSessions);
@@ -1363,6 +1365,11 @@ export class Runner {
     catch (error: any) { if (error.code === 1) return false; throw error; }
   }
 
+  // As isAncestor, but a commit that the local clone does not have is not contained.
+  async contains(head: string, commit: string): Promise<boolean> {
+    return this.isAncestor(commit, head).catch(error => { if (error.code === 128) return false; throw error; });
+  }
+
   async trainCI(sha: string): Promise<Pick<Facts, 'ci' | 'ciFailures'>> {
     const checks = await this.pages(`${this.repos}/commits/${sha}/check-runs`, 'check_runs');
     return ciFacts(checks, []);
@@ -2003,6 +2010,11 @@ export class Runner {
         throw new Error(`start refused for #${number}: blocked by predecessor ${blocking}. A new worktree needs every predecessor merged, or exactly one open one with a non-draft PR whose branch contains the landed ones.`);
       }
       await this.git(['fetch', 'origin', baseBranch.slice('origin/'.length)]);
+      // The branch may have been rewritten since the compare.
+      const checked = unlanded[0]?.head;
+      if (checked && found.landed.length && !await this.contains(await this.git(['rev-parse', `refs/remotes/${baseBranch}`]).then(out => out.trim()), checked)) {
+        throw new Error(`start refused for #${number}: ${baseBranch} no longer contains the checked head ${checked}; nothing was created, run start again.`);
+      }
       const result = JSON.parse(await this.run(this.orca(), ['worktree', 'create', '--name', `issue-${number}`, '--issue', String(number), '--branch', `orch/${number}`, '--base-branch', baseBranch, '--no-parent', '--json'], this.cwd));
       if (!result.ok) throw new Error(`Orca worktree creation failed: ${JSON.stringify(result.error)}`);
       tree = parseWorktrees(await this.git(['worktree', 'list', '--porcelain'])).find(t => t.branch === `orch/${number}`);
