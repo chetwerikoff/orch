@@ -1129,7 +1129,9 @@ All notices queue into `ORCH_ORCHESTRATOR_SESSION` with delivery `queue`, ID
 `msg_<key>_<N>_<kind>_<suffix>`, and text `orch-notify #<N> <kind> <suffix>` followed by
 one facts line. An ID already in the session's messages or inbox is skipped; no
 separate dedup store is used. Existing worker notices are `asks` (request ID),
-`stopped` (idle timestamp), and `no-progress` (`<HEAD>_<step start ms>_<20-minute
+`stopped` (idle timestamp; after 15 idle minutes one more, key
+`<idle timestamp>_15`, with the idle time, also behind an already noticed `asks`;
+none while a usage-limit reset is awaited), and `no-progress` (`<HEAD>_<step start ms>_<20-minute
 period>`). `no-progress` counts from the later of the HEAD commit and the step start
 ([progress wake](#architect-wakes)), so a new runner prompt restarts its periods;
 the first time-based notice comes at 40 minutes and says that an order is due;
@@ -1182,6 +1184,9 @@ the PR ready when the Issue is done". Its ID is
 `msg_<key>_<N>_cidone_<head sha>`, sent once per head (checked in messages and inbox).
 It is not sent while CI is pending or the worker is active, and takes precedence
 over a `stopped` notice on that tick. Pending questions still take priority.
+The landed-predecessor prompt ([flow](flow.md#dependent-issues)) has ID
+`msg_<key>_<N>_landed_<numbers joined by ->`, plus the worker attempt suffix, and
+goes before the CI-done prompt.
 Both this prompt and the non-draft CI-red prompt include up to 10 failure lines:
 check run `name | conclusion | details_url` and commit status
 `context | state | target_url`, using the existing CI reads.

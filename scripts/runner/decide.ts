@@ -33,6 +33,8 @@ export type Facts = {
   pr?: { number: number; head: string; draft: boolean; merged: boolean; behind: boolean; conflict: boolean };
   ci: 'pending' | 'success' | 'failure'; ciFailures?: string[]; reviews: Review[]; smokes: Smoke[];
   unlanded?: Predecessor[];
+  // Landed predecessors whose merge commit the idle worker's branch lacks; set only once all have landed.
+  lacks?: number[];
   statuses: Record<string, string>; escalated?: boolean; mergeGate?: boolean; mergeReleases?: string[]; escalatedSmokeReports?: number[]; smokeStarted?: boolean; smokeNotApplicable?: boolean;
   findingsComments?: FindingsComment[]; decisions?: DecisionComment[]; architectWakes?: string[];
   spec?: SpecState;
@@ -99,7 +101,9 @@ export function orchestratorWakeText(w: OrchestratorWake): string {
 }
 export type QueueIssue = { number: number; title: string; state: string; labels: { name: string }[]; pull_request?: unknown };
 // A predecessor that has not landed (docs/flow.md, Dependent Issues); `ready` means it has a non-draft open PR.
-export type Predecessor = { number: number; abandoned: boolean; ready: boolean };
+export type Predecessor = { number: number; abandoned: boolean; ready: boolean; head?: string };
+// A merged PR of a predecessor: its head and its merge commit.
+export type Landing = { number: number; head: string; merge?: string };
 // The base of a new worker worktree, or `undefined` when `start` must refuse it.
 export function admissionBase(unlanded: Predecessor[]): string | undefined {
   if (!unlanded.length) return 'origin/main';
@@ -192,7 +196,13 @@ export function noticeCandidates(f: Pick<Facts, 'key' | 'number' | 'now' | 'requ
     const failed = w.failure ? `; failed ${w.failure.reason}` : '';
     const relaunch = w.failure?.limit && f.workerFallback ? `; usage limit: relaunch with start ${f.number} --model ${shellWord(f.workerFallback)} --reason "<text>"` : '';
     const resets = w.failure?.reset ? `; limit resets ${new Date(w.failure.reset.at).toISOString()}` : '';
-    notices.push({ kind: 'stopped', key: w.idle, text: `${w.id} idle since ${w.idle}${failed}${relaunch}${resets}` });
+    const text = `${w.id} idle since ${w.idle}${failed}${relaunch}${resets}`;
+    notices.push({ kind: 'stopped', key: w.idle, text });
+    // One more for a worker that stays idle, unless it waits for a known usage-limit reset.
+    const idle = f.now - w.idle;
+    if (idle >= 15 * minute && !(w.failure?.reset && f.now < w.failure.reset.at)) {
+      notices.push({ kind: 'stopped', key: `${w.idle}_15`, text: `${text}; idle ${Math.floor(idle / minute)} minutes` });
+    }
   }
   const clocks = workerClocks(f);
   if (clocks) {
@@ -515,7 +525,10 @@ export function decide(f: Facts): Decision {
   if (f.escalated) return out('ESCALATED', { kind: 'finish' });
   let analysis = emptyDeclineAnalysis();
   if (!p || p.draft) {
-    d = p && f.worker && !f.worker.active && f.ci !== 'pending'
+    const landed = f.lacks?.length && f.worker && !f.worker.active ? workerPromptID(f, 'landed', f.lacks.join('-')) : undefined;
+    d = landed && !f.seen.includes(landed)
+      ? out('WORKING', { kind: 'prompt', id: landed, text: `${f.lacks!.map(n => `#${n}`).join(', ')} landed on main; run git fetch origin, merge origin/main and go on with the Issue.` })
+      : p && f.worker && !f.worker.active && f.ci !== 'pending'
       ? prompt('WORKING', 'cidone', `CI ${f.ci} on draft PR #${p.number}, head ${p.head}; fix it, or mark the PR ready when the Issue is done.${failures ? `\n${failures}` : ''}`)
       : out('WORKING');
   } else {
@@ -618,8 +631,11 @@ export function decide(f: Facts): Decision {
   const notices = noticeCandidates(f);
   // A pending question blocks the ordinary action even after it was noticed.
   const asks = notices.filter(n => n.kind === 'asks');
-  const eligible = asks.length ? asks : notices.filter(n => n.kind === 'no-progress' || (n.kind === 'stopped' && d.action.kind === 'none' && owes));
-  const n = eligible.find(n => !f.seen.includes(n.id));
+  const unseen = (list: typeof notices) => list.find(n => !f.seen.includes(n.id));
+  // Behind a noticed question the runner does nothing, so the late `stopped` notice still goes.
+  const n = asks.length
+    ? unseen(asks) ?? (owes ? unseen(notices.filter(n => n.kind === 'stopped' && String(n.key).endsWith('_15'))) : undefined)
+    : unseen(notices.filter(n => n.kind === 'no-progress' || (n.kind === 'stopped' && d.action.kind === 'none' && owes)));
   if (n) return withWake(out(d.stage, { kind: 'notify', id: n.id, text: `orch-notify #${f.number} ${n.kind} ${n.key}\n${n.text}` }));
   if (asks.length) return withWake(out(d.stage));
   return withWake(d);

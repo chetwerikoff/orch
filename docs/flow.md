@@ -152,7 +152,9 @@ any       --running, step clock 120m/240m-->     architect wake
   (the head clock below) or after 3 compactions before that. The
   orchestrator looks at what the worker is doing (looping on one test, off task)
   and decides: continue, relaunch, or escalate to the operator. The runner never
-  sends `continue` or relaunches a worker on its own.
+  sends `continue` or relaunches a worker on its own. A worker idle for 15
+  minutes with no runner action gets one more `stopped` notice
+  ([runner.md](runner.md#orchestrator-notices)).
 - **Worker clocks.** A **step start** is the time of the newest runner prompt
   delivered to the worker (any of its `msg_<key>_<N>_…` IDs except `say`). The
   **head clock** runs from the later of step start and the HEAD commit, the
@@ -175,10 +177,16 @@ PR leaves draft; its review and merge wait for the predecessor to land.
 - **Admission** applies only when `start` has to create the worktree. With every
   predecessor landed the base is `origin/main`. With exactly one open
   predecessor that has a non-draft open PR, and none abandoned, the base is
-  `origin/orch/M`. Otherwise `start` refuses before any effect and names the
-  blocking Issues. An existing worktree is reused without a check. The `queue`
-  notice leaves out the Issues `start` would refuse over an open predecessor;
-  one with an abandoned predecessor stays listed.
+  `origin/orch/M`, only if that branch contains the PR head of every landed
+  predecessor (GitHub `compare` of the two PR heads; a predecessor closed without
+  a PR adds no check). The head, not the merge commit: a stacked `orch/M` has the
+  code without it. The runner does not merge `main` into M; the Issue becomes
+  admissible when M gets that code or lands. Otherwise `start` refuses before any
+  effect and names the blocking Issues and the missing predecessors. `start`
+  fetches the base, `main` included, before it creates the worktree. An existing
+  worktree is reused without a check. The `queue` notice leaves out the Issues
+  `start` would refuse over an open predecessor; one with an abandoned
+  predecessor stays listed.
 - **Worker.** While an open predecessor has a non-draft PR, the start prompt says
   to merge `origin/orch/M` when it moves and not to merge `origin/main` before
   `orch/M` is merged.
@@ -191,6 +199,14 @@ PR leaves draft; its review and merge wait for the predecessor to land.
 - **Release** is derived: once the predecessor has landed, the next scheduled tick
   takes the normal path. This relies on PRs landing as merge commits, so
   `origin/main...<head>` then shows only this Issue's changes, without a rebase.
+- **Prompt after a landing.** For an `orch:active` Issue whose PR is missing or
+  a draft, whose worker is idle and whose predecessors have all landed, the
+  runner prompts the worker when its worktree HEAD lacks the merge commit of at
+  least one of them: merge `origin/main` and go on. One prompt names all of them,
+  once per worker session. A merge commit missing from the local clone counts as
+  missing from the branch; a predecessor that landed without a PR is ignored. It
+  goes before the CI-done prompt and any `stopped` notice; a usage-limit hold or
+  resume goes before it, and a pending worker question blocks it.
 - **Abandoned predecessor:** a non-draft PR with green CI escalates instead of
   holding; so does one that conflicts with `main` without red CI, because a
   conflicting PR gets no CI run. The architect orders any rework, removes the `depends on #M` text from
