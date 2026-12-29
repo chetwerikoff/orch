@@ -50,7 +50,7 @@ rules do not settle go to the architect (duty 4).
      POST /api/session/<id>/interrupt`, then queue one message with its state and
      next step.
    - `no-progress` (40 minutes without a new head, or 3 compactions before that):
-     read what the worker did since the last head. Looping on one test, off task,
+     read what the worker did in the last 40 minutes. Looping on one test, off task,
      or rebuilding something out of scope: say so and give the next step. At 40
      minutes or more "it is working" is not an answer. Send one order per head:
      commit the present state and push it to the draft PR now, then name the
