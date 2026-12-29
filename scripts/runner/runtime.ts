@@ -5,7 +5,7 @@ import { readFile, lstat, mkdtemp, writeFile, unlink, rmdir, mkdir, stat, rename
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
+import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, parseSpecEditorMessage, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
 import type { LimitReset, Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor } from './decide.ts';
 import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes, predecessorNumbers } from './github.ts';
 import type { Comment } from './github.ts';
@@ -621,20 +621,27 @@ export class Runner {
     const spec = parseSpecComments(issueComments);
     const plan = specPlan(tier, spec);
     if (plan.kind === 'unit') {
-      const id = specSession(key, f.number, plan.stage, plan.round);
-      const backend = this.claude(id, operator, false);
-      this.workers.set(id, backend);
-      const exists = await backend.exists();
-      const active = exists ? await backend.active() : false;
-      const final = exists ? await backend.lastAssistantText() : undefined;
-      const limit = exists ? await backend.limit() : undefined;
-      const attempt2 = exists && await backend.hasMessage(specPromptID(key, f.number, plan.stage, plan.round, 2));
-      const unit: NonNullable<SpecState['unit']> = { id, stage: plan.stage, round: plan.round, exists, active, attempt2 };
-      if (final !== undefined) unit.final = final;
-      if (limit) unit.limit = limit;
+      // A T2 round that started before its editor was dropped may still have one running (wait for it) or just finished (record it).
+      let unit = tier === 'T2' && !spec.editors.some(e => e.round === plan.round)
+        ? await this.specUnit(key, f.number, 'editor', plan.round, operator) : undefined;
+      if (!unit?.active && parseSpecEditorMessage(unit?.final) === undefined) unit = await this.specUnit(key, f.number, plan.stage, plan.round, operator);
       f.spec = { ...spec, unit };
     } else f.spec = spec;
     return f;
+  }
+  async specUnit(key: string, number: number, stage: 'editor' | 'lens', round: number, operator: string) {
+    const id = specSession(key, number, stage, round);
+    const backend = this.claude(id, operator, false);
+    this.workers.set(id, backend);
+    const exists = await backend.exists();
+    const active = exists ? await backend.active() : false;
+    const final = exists ? await backend.lastAssistantText() : undefined;
+    const limit = exists ? await backend.limit() : undefined;
+    const attempt2 = exists && await backend.hasMessage(specPromptID(key, number, stage, round, 2));
+    const unit: NonNullable<SpecState['unit']> = { id, stage, round, exists, active, attempt2 };
+    if (final !== undefined) unit.final = final;
+    if (limit) unit.limit = limit;
+    return unit;
   }
   // The PR of an Issue's worker branch: the open one, else the merged one.
   async branchPR(number: number) {
@@ -1593,21 +1600,27 @@ export class Runner {
   }
   specStagePrompt(f: Facts, stage: 'editor' | 'lens', round: number, attempt: 1 | 2) {
     const section = stage === 'editor' ? 'Editor' : 'Lens';
+    // A T2 lens also adjudicates the GPT review of its round, unless an editor already did.
+    const adjudicates = stage === 'lens' && f.tier === 'T2' && !f.spec!.editors.some(e => e.round === round)
+      && f.spec!.reviews.some(r => r.round === round && r.reviewer === 'gpt' && !r.skipped);
+    const steps = stage === 'editor'
+      ? ' Work in this order: (1) read the Issue body and the code, not the reviewer comments, and note your own findings by the check list of ' + orchPath('prompts/draft-review.md') + '; (2) read the GPT and third-model comments and give every finding, your own included (source tag opus), a disposition; (3) apply the accepted edits in one update.'
+      : adjudicates
+        ? ' Work in this order: (1) read the Issue body and the code, not the reviewer comments, and note your own findings from the Lens checks; (2) read the reviewer comments and give every finding a disposition under the Editor rules, rejecting needless ones; (3) apply your own and the accepted edits in one update; (4) reread the whole result once and fix what you find. Put the disposition table in your final message, before the LENS-RESULT line.'
+        : '';
     const ending = stage === 'editor'
       ? 'End your final message with the disposition table and a final line "Operator questions: none", or "Operator questions:" followed by the operator questions list.'
       : 'End your final message with a separate last line "LENS-RESULT ready" or "LENS-RESULT questions".';
-    const apply = stage === 'editor' ? 'Apply accepted edits to the live Issue body yourself with gh' : 'Apply your own edits to the live Issue body yourself with gh';
+    const apply = stage === 'editor' ? 'Apply accepted edits to the live Issue body yourself with gh' : adjudicates ? 'Apply your own and the accepted edits to the live Issue body yourself with gh' : 'Apply your own edits to the live Issue body yourself with gh';
     const lead = attempt === 2 ? 'Your previous run produced no parseable result. Run again. ' : '';
-    return `${lead}You are the spec ${stage} for ${this.slug} Issue #${f.number}, round ${round}. Follow the ${section} section of ${orchPath('docs/spec-review.md')}; read the live Issue, its comments and this checkout; never connect to a database, never read .env, no usernames or private data; do not modify files in this checkout. ${apply}; do not post Issue comments or labels (the runner owns markers and labels). ${ending}`;
+    return `${lead}You are the spec ${stage} for ${this.slug} Issue #${f.number}, round ${round}. Follow the ${section} section of ${orchPath('docs/spec-review.md')}.${steps} Also: read the live Issue, its comments and this checkout; never connect to a database, never read .env, no usernames or private data; do not modify files in this checkout. ${apply}; do not post Issue comments or labels (the runner owns markers and labels). ${ending}`;
   }
   async specPrompt(f: Facts, stage: 'editor' | 'lens', round: number, attempt: 1 | 2, operator: string) {
     const { key } = await this.identity();
     const id = specSession(key, f.number, stage, round);
     const backend = this.claude(id, operator, false);
     this.workers.set(id, backend);
-    const model = parseModel(stage === 'editor'
-      ? `anthropic/opus#${f.tier === 'T3' ? 'high' : 'medium'}`
-      : 'anthropic/opus#high')!;
+    const model = parseModel('anthropic/opus#high')!;
     await backend.create(model);
     await backend.prompt(specPromptID(key, f.number, stage, round, attempt), this.specStagePrompt(f, stage, round, attempt));
   }
