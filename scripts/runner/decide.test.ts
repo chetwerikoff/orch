@@ -793,7 +793,7 @@ test('three completed compactions after the last commit send no-progress early o
 
 test('no-progress starts at 40 minutes; the early compaction notice covers every clock below it', () => {
   for (const now of [20, 39]) {
-    assert.equal(progressNotice(clocked(now, 0)), undefined);
+    assert.equal(progressNotice(clocked(now, 0, 0, { compactions: 0 })), undefined);
     assert.equal(progressNotice(clocked(now, 0, 0, { compactions: 3 }))!.id, 'msg_orch_4_no-progress_abc_0_0');
   }
   for (const [now, periods, due] of [[40, 2, ''], [60, 3, '; an architect wake is due']] as const) {
