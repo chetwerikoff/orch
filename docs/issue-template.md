@@ -36,6 +36,20 @@ Out: <what must not change, if not obvious>
   and GitHub ([architect](../prompts/architect.md)).
 - **Dependencies:** write `depends on #M` once per predecessor;
   `depends on #1 and #2` names only #1 ([flow](flow.md#dependent-issues)).
+- **Hold:** a plain `depends on #M` already delays the start. Add a `hold` fence
+  only when the spec must not go to review yet, because its content depends on a
+  result of the predecessor. Keep the tier fence in place and delete the hold
+  fence to release the Issue:
+
+  ````
+  ```hold
+  reason: <what must be known or done before release>
+  ```
+  ````
+
+  It needs a `depends on #M` line, or the runner never
+  [wakes the architect](runner.md#architect-wakes). It acts only before
+  `orch:ready`; free text such as "On hold" means nothing to the runner.
 - **Smoke** scenarios describe executable behaviour; the worker runs them and
   publishes the report ([flow](flow.md#smoke)). For documentation, policy,
   prompt, or skill text only, the fence holds `not-applicable: true` and a
