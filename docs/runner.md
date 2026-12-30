@@ -660,11 +660,13 @@ again.
 
 **Held Issue.** An open Issue with a [`hold` fence](issue-template.md), without
 `orch:ready`, `orch:active` or `orch:escalated`, wakes the architect when it
-names at least one `depends on #<M>` and none of those numbers is in the
+names at least one `depends on #<M>` outside fenced blocks and none of those numbers is in the
 scheduled tick's open-Issue list. The wake is one line:
 `orch-notify #<N> held-released-deps <numbers>; held Issue #<N>: dependencies
 closed, release it (delete the hold fence) or write in the fence why it still
-waits; reason: <fence text, shortened to one line>`. After Orca accepts the send,
+waits; reason: <fence text, shortened to one line>`. The fence text is sent only
+when the Issue author is an owner, member or collaborator; otherwise the reason
+reads `read it in the Issue (untrusted author)`. After Orca accepts the send,
 the runner posts this marker on the Issue, with the sorted dependency numbers:
 
 ```text
@@ -672,8 +674,10 @@ orch-held-wake
 deps: 12 15
 ```
 
-Only authorized comments count. The same set never wakes twice; a changed set
+Only authorized comments count. A recorded set never wakes again; a changed set
 wakes again. A failed send posts no marker and the next scheduled tick retries.
+Delivery is at least once: if the comment fails after an accepted send, the next
+scheduled tick sends the wake again.
 
 **Resume.** Before either wake, the same scan checks for an authorized (`OWNER`, `MEMBER`,
 `COLLABORATOR`) Issue or PR comment whose first line is `orch-architect-decision` or

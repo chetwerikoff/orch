@@ -248,13 +248,16 @@ export function tierOf(body: string): Facts['tier'] {
   return tier;
 }
 
+// A top-level fenced block, backtick or tilde; an unclosed one runs to the end.
+const fences = /^ {0,3}(([`~])\2{2,})([^\r\n]*)\r?\n([\s\S]*?)(?:^ {0,3}\1\2*[^\S\n]*$|(?![\s\S]))/gm;
 // The text of a top-level `hold` fence, undefined without one. Fences are consumed in
-// order, so an example quoted inside a longer fence does not hold the Issue.
+// order, so an example quoted inside a longer or tilde fence does not hold the Issue.
 export function holdReason(body: string | null | undefined): string | undefined {
-  for (const [, , info, text] of (body ?? '').matchAll(/^ {0,3}(`{3,})([^`\r\n]*)\r?\n([\s\S]*?)(?:^ {0,3}\1`*[^\S\n]*$|(?![\s\S]))/gm)) {
-    if (info.trim() === 'hold') return text.replace(/^\s*reason:/, '').trim();
+  for (const [, , char, info, text] of (body ?? '').matchAll(fences)) {
+    if (char === '`' && info.trim() === 'hold') return text.replace(/^\s*reason:/, '').trim();
   }
 }
+export const unfenced = (body: string | null | undefined) => (body ?? '').replace(fences, '');
 
 export function smokeNotApplicable(body: string): boolean {
   const plan = /^```smoke-test-plan[^\S\r\n]*\r?\n([\s\S]*?)^```[^\S\r\n]*\r?$/m.exec(body)?.[1];

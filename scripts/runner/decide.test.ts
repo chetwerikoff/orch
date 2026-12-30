@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressWakeText, progressMarker, admissionBase, isRunnerPrompt } from './decide.ts';
 import type { Facts, SpecState, Review, DispositionLine, ProgressWake } from './decide.ts';
 import { parseSpecEditorMessage, parseSpecLensMessage } from './decide.ts';
-import { reviewFindings, parseFindingsComments, parseDecisions, parseSpecComments, parseProgressWakes, predecessorNumbers, holdReason } from './github.ts';
+import { unfenced, reviewFindings, parseFindingsComments, parseDecisions, parseSpecComments, parseProgressWakes, predecessorNumbers, holdReason } from './github.ts';
 
 export function facts(patch: Partial<Facts> = {}): Facts {
   return { number: 4, now: 30 * 60_000, key: 'orch', flow: '/orch/docs/flow.md', tier: 'T2', requests: [], seen: [], ci: 'success', reviews: [], smokes: [], statuses: {},
@@ -997,5 +997,7 @@ test('only a top-level hold fence holds an Issue', () => {
   assert.equal(holdReason('```hold\nreason: unclosed'), 'unclosed');
   assert.equal(holdReason('  ````\n  ```hold\n  reason: example\n  ```\n  ````\n'), undefined);
   assert.equal(holdReason('````\n```hold\n```\n````\nOn hold'), undefined);
+  assert.equal(holdReason('~~~\n```hold\nreason: example\n```\n~~~\n'), undefined);
+  assert.equal(unfenced('depends on #1\n```hold\nreason: depends on #2\n```\n~~~~\ndepends on #3\n~~~~~\n').trim(), 'depends on #1');
   assert.equal(holdReason('```ts\nx\n```\n\n```hold\nreason: after\n```'), 'after');
 });

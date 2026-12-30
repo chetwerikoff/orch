@@ -5129,7 +5129,7 @@ test('an unreadable predecessor keeps the idle worker\'s notices', async () => {
 const heldBody = `${issueBody}\ndepends on #12\ndepends on #11\n\`\`\`hold\nreason: check the result\nof !\`#11\`\n\`\`\`\n`;
 const heldFixture = (body: string) => {
   const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
-  f.issues.set(7, { number: 7, state: 'open', body, labels: [] });
+  f.issues.set(7, { number: 7, state: 'open', body, labels: [], author_association: 'OWNER' });
   for (const n of [11, 12]) f.issues.set(n, { number: n, state: 'closed', body: '', labels: [] });
   return f;
 };
@@ -5153,7 +5153,8 @@ test('no held wake with an open dependency, without depends on, or without a hol
   open.issues.get(12).state = 'open';
   const bare = heldFixture(heldBody.replaceAll('depends on', 'after'));
   const text = heldFixture('## Goal\nOn hold\ndepends on #11\n');
-  for (const f of [open, bare, text]) {
+  const quoted = heldFixture(heldBody.replaceAll('depends on', 'after').replace('of !', 'depends on #11 !'));
+  for (const f of [open, bare, text, quoted]) {
     await f.runner.tick(false, epoch);
     assert.equal(architectSends(f).length, 0);
     assert.equal(f.comments.get(7), undefined);
@@ -5169,5 +5170,26 @@ test('a failed held wake posts no marker and the next scheduled tick retries', a
   f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
   await f.runner.tick(false, epoch);
   assert.equal(architectSends(f).length, 1);
+  assert.equal(f.comments.get(7)!.length, 1);
+});
+
+test('a held wake omits the reason of an unauthorized author', async () => {
+  const f = heldFixture(heldBody);
+  f.issues.get(7).author_association = 'NONE';
+  await f.runner.tick(false, epoch);
+  assert.match(architectSends(f)[0].args.at(-1)!, /; reason: read it in the Issue \(untrusted author\)$/);
+});
+
+test('a marker write that fails after an accepted send is sent again', async () => {
+  const f = heldFixture(heldBody);
+  const run = f.runner.run;
+  let reject = true;
+  f.runner.run = async (file, args, ...rest) => {
+    if (reject && args.includes('POST') && args.some(a => a.endsWith('issues/7/comments'))) { reject = false; throw new Error('rejected'); }
+    return run(file, args, ...rest);
+  };
+  assert.equal(await f.runner.tick(false, epoch), false);
+  await f.runner.tick(false, epoch); await f.runner.tick(false, epoch);
+  assert.equal(architectSends(f).length, 2);
   assert.equal(f.comments.get(7)!.length, 1);
 });
