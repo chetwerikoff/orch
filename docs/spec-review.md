@@ -106,7 +106,10 @@ chain script.
 
 - **Candidates.** On each scheduled tick the runner lists open Issues and takes
   those with a valid `complexity-tier` fence and none of `orch:ready`,
-  `orch:active`, `orch:escalated` (PRs are dropped). A T1 candidate gets
+  `orch:active`, `orch:escalated` (PRs are dropped). An Issue with a
+  [`hold` fence](issue-template.md) is not a candidate, whatever its tier: no
+  spec stage and no `orch:ready` until the fence is deleted
+  ([wake](runner.md#architect-wakes)). A T1 candidate gets
   `orch:ready`. Every other candidate is at its tier's first missing stage of
   the current round: round 1 runs the tier's stages in order, and round k ≥ 2 is
   lens-only. `tick --dry-run` prints each candidate's stage and proposed action

@@ -7,7 +7,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decide, noticeCandidates, shouldReadGitHub, messageID, resumePrompt, attemptSuffix, workerPromptID, specPromptID, specPlan, parseSpecEditorMessage, notice, queueNotice, trainCandidate, admissionBase, queueCandidates, orchestratorStartID, orchestratorWakeText, missingWindow, inAgeWindow, declineNeedsIssue, declinePromptID, reviewStatus, reviewMissingPromptID, stepOf, workerClocks, progressWake, progressMarker, progressWakeText } from './decide.ts';
 import type { LimitReset, Facts, Session, Action, Decision, SpecState, DeclineWake, Stage, Predecessor, Landing } from './decide.ts';
-import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes, predecessorNumbers } from './github.ts';
+import { parseComments, parseSpecComments, authorizedComment, escalatedSmokeReports, mergeReleases, ciFacts, tierOf, tierOfOptional, smokeNotApplicable, reviewerResult, specReviewerResult, isSpecEscalation, parseFindingsComments, parseDecisions, parseArchitectWakeBases, parseProgressWakes, predecessorNumbers, holdReason } from './github.ts';
 import type { Comment } from './github.ts';
 import { parseOrigin, workerSession, workerPattern, mergePrefix, mergeSession, specSession, trainSession, orchPath, orchCli, shellWord } from './project.ts';
 import type { Project } from './project.ts';
@@ -939,7 +939,7 @@ export class Runner {
     }
     // Published but unadmitted Issues with a tier fence are the spec-review candidates.
     // One extra open-Issue list per scheduled tick; PRs are dropped.
-    const candidateIssues: any[] = [];
+    const candidateIssues: any[] = [], heldIssues: any[] = [];
     let openIssues: any[] | undefined;
     if (scheduled) {
       try {
@@ -949,6 +949,7 @@ export class Runner {
           if (issue.pull_request || issue.state !== 'open') continue;
           const labels = (issue.labels ?? []).map((l: any) => l.name ?? l);
           if (labels.some((name: string) => ['orch:ready', 'orch:active', 'orch:escalated'].includes(name))) continue;
+          if (holdReason(issue.body) !== undefined) { heldIssues.push(issue); continue; }
           if (!tierOfOptional(issue.body ?? '')) continue;
           candidateIssues.push(issue);
         }
@@ -1028,6 +1029,10 @@ export class Runner {
         catch (error) { failIssue(f.number, error); }
       }
     }
+    for (const issue of heldIssues) {
+      try { await this.wakeHeld(issue, openIssues!, dryRun); }
+      catch (error) { failIssue(issue.number, error); }
+    }
     if (!issues.length && !candidateIssues.length && !failedIssues.size) this.print('No GitHub refresh due or no active Issues.');
     this.print(`GitHub REST calls: ${this.calls}`);
     return failedIssues.size === 0;
@@ -1040,6 +1045,18 @@ export class Runner {
     const terminal = await resolveArchitectTerminal(configured, this.cwd, this.orca(), this.run);
     const result = JSON.parse(await this.run(this.orca(), ['terminal', 'send', '--terminal', terminal, '--enter', '--json', '--text', text], this.cwd));
     if (result.ok !== true) throw new Error('Architect terminal send was not accepted; architect must refresh ORCH_ARCHITECT_TERMINAL.');
+  }
+  // The one wake for a held Issue whose dependencies all closed, once per dependency set.
+  async wakeHeld(issue: any, openIssues: any[], dryRun: boolean) {
+    const deps = predecessorNumbers(issue.body).sort((a, b) => a - b);
+    if (!deps.length || openIssues.some(i => deps.includes(i.number))) return;
+    const comments = `${this.repos}/issues/${issue.number}/comments`;
+    const marker = `orch-held-wake\ndeps: ${deps.join(' ')}`;
+    if ((await this.pages(comments)).some(c => authorizedComment(c) && c.body.trim().replace(/\r\n/g, '\n') === marker)) return;
+    // Issue text goes to a terminal: one short line without control or shell-mode characters.
+    const reason = holdReason(issue.body)!.replace(/[\s\x00-\x1f\x7f`!]+/g, ' ').trim().slice(0, 200);
+    await this.wakeArchitect(`orch-notify #${issue.number} held-released-deps ${deps.join(' ')}; held Issue #${issue.number}: dependencies closed, release it (delete the hold fence) or write in the fence why it still waits; reason: ${reason || 'none'}`, dryRun);
+    if (!dryRun) await this.writeGitHub(comments, 'POST', { body: marker });
   }
   async executeWake(f: Facts, wake: DeclineWake) {
     await this.wakeArchitect(wake.text, false);

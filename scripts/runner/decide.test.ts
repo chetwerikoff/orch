@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { decide, shouldReadGitHub, messageID, queueNotice, trainCandidate, workerPromptID, reviewMissingPromptID, declinePromptID, reviewStatus, stepOf, noticeCandidates, progressWake, progressWakeText, progressMarker, admissionBase, isRunnerPrompt } from './decide.ts';
 import type { Facts, SpecState, Review, DispositionLine, ProgressWake } from './decide.ts';
 import { parseSpecEditorMessage, parseSpecLensMessage } from './decide.ts';
-import { reviewFindings, parseFindingsComments, parseDecisions, parseSpecComments, parseProgressWakes, predecessorNumbers } from './github.ts';
+import { reviewFindings, parseFindingsComments, parseDecisions, parseSpecComments, parseProgressWakes, predecessorNumbers, holdReason } from './github.ts';
 
 export function facts(patch: Partial<Facts> = {}): Facts {
   return { number: 4, now: 30 * 60_000, key: 'orch', flow: '/orch/docs/flow.md', tier: 'T2', requests: [], seen: [], ci: 'success', reviews: [], smokes: [], statuses: {},
@@ -990,4 +990,12 @@ test('an idle worker whose branch lacks a landed predecessor is prompted once pe
   }
   // A non-draft PR takes no such prompt.
   assert.doesNotMatch(JSON.stringify(decide(facts({ worker: idle, lacks: [1], ...reviewed }))), /_landed_/);
+});
+
+test('only a top-level hold fence holds an Issue', () => {
+  assert.equal(holdReason('```hold\r\nreason: wait\r\n```\r\n'), 'wait');
+  assert.equal(holdReason('```hold\nreason: unclosed'), 'unclosed');
+  assert.equal(holdReason('  ````\n  ```hold\n  reason: example\n  ```\n  ````\n'), undefined);
+  assert.equal(holdReason('````\n```hold\n```\n````\nOn hold'), undefined);
+  assert.equal(holdReason('```ts\nx\n```\n\n```hold\nreason: after\n```'), 'after');
 });

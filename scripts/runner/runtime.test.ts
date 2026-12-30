@@ -5125,3 +5125,49 @@ test('an unreadable predecessor keeps the idle worker\'s notices', async () => {
   assert.match(f.output.join('\n'), /#2 predecessors unreadable/);
   assert.ok((f.inboxes.get('ses_orchestrator') ?? []).some(m => m.text.startsWith('orch-notify #2 stopped')));
 });
+
+const heldBody = `${issueBody}\ndepends on #12\ndepends on #11\n\`\`\`hold\nreason: check the result\nof !\`#11\`\n\`\`\`\n`;
+const heldFixture = (body: string) => {
+  const f = fixture(0); f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  f.issues.set(7, { number: 7, state: 'open', body, labels: [] });
+  for (const n of [11, 12]) f.issues.set(n, { number: n, state: 'closed', body: '', labels: [] });
+  return f;
+};
+
+test('a held Issue wakes the architect once per closed dependency set and gets no spec stage or orch:ready', async () => {
+  const f = heldFixture(heldBody.replace('tier: T2', 'tier: T1'));
+  await f.runner.tick(false, epoch); await f.runner.tick(false, epoch);
+  assert.deepEqual(architectSends(f).map(c => c.args.at(-1)), ['orch-notify #7 held-released-deps 11 12; held Issue #7: dependencies closed, release it (delete the hold fence) or write in the fence why it still waits; reason: check the result of #11']);
+  assert.deepEqual(f.comments.get(7)!.map(c => c.body), ['orch-held-wake\ndeps: 11 12']);
+  assert.deepEqual(f.issues.get(7).labels, []);
+  f.issues.get(7).body += 'depends on #13\n';
+  await f.runner.tick(false, epoch);
+  assert.equal(architectSends(f).length, 2);
+  f.issues.get(7).body = f.issues.get(7).body.replace(/```hold[\s\S]*?```\n/, '');
+  await f.runner.tick(false, epoch);
+  assert.deepEqual(f.issues.get(7).labels, [{ name: 'orch:ready' }]);
+});
+
+test('no held wake with an open dependency, without depends on, or without a hold fence', async () => {
+  const open = heldFixture(heldBody);
+  open.issues.get(12).state = 'open';
+  const bare = heldFixture(heldBody.replaceAll('depends on', 'after'));
+  const text = heldFixture('## Goal\nOn hold\ndepends on #11\n');
+  for (const f of [open, bare, text]) {
+    await f.runner.tick(false, epoch);
+    assert.equal(architectSends(f).length, 0);
+    assert.equal(f.comments.get(7), undefined);
+    assert.deepEqual(f.issues.get(7).labels, []);
+  }
+});
+
+test('a failed held wake posts no marker and the next scheduled tick retries', async () => {
+  const f = heldFixture(heldBody);
+  delete f.runner.env.ORCH_ARCHITECT_TERMINAL;
+  assert.equal(await f.runner.tick(false, epoch), false);
+  assert.equal(f.comments.get(7), undefined);
+  f.runner.env.ORCH_ARCHITECT_TERMINAL = 'terminal-exact';
+  await f.runner.tick(false, epoch);
+  assert.equal(architectSends(f).length, 1);
+  assert.equal(f.comments.get(7)!.length, 1);
+});

@@ -248,6 +248,14 @@ export function tierOf(body: string): Facts['tier'] {
   return tier;
 }
 
+// The text of a top-level `hold` fence, undefined without one. Fences are consumed in
+// order, so an example quoted inside a longer fence does not hold the Issue.
+export function holdReason(body: string | null | undefined): string | undefined {
+  for (const [, , info, text] of (body ?? '').matchAll(/^ {0,3}(`{3,})([^`\r\n]*)\r?\n([\s\S]*?)(?:^ {0,3}\1`*[^\S\n]*$|(?![\s\S]))/gm)) {
+    if (info.trim() === 'hold') return text.replace(/^\s*reason:/, '').trim();
+  }
+}
+
 export function smokeNotApplicable(body: string): boolean {
   const plan = /^```smoke-test-plan[^\S\r\n]*\r?\n([\s\S]*?)^```[^\S\r\n]*\r?$/m.exec(body)?.[1];
   return plan !== undefined && /^[\t ]*not-applicable:[\t ]*true[\t ]*\r?$/m.test(plan);
